@@ -38,6 +38,7 @@
 #include "kernels/ihc/ihc.h"
 #include "kernels/indexpool/indexpool.h"
 #include "kernels/linear/linear.h"
+#include "kernels/lp/lp.h"
 #include "kernels/moe/moe.h"
 #include "kernels/sample/sample.h"
 #include "model/vision.h"
@@ -143,6 +144,10 @@ class Engine {
   // rows 0 … rows − 1 — the residual R [rows][4][3072] bf16, the last FFN's normed output [rows][3072] bf16 and its post
   // weights [rows][4] fp32 (a prompt chunk: every row; with P261 the head's gather made them whole on each rank)
   std::string hidden_hash(int rows);
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it (hc_head + model.norm, lm_head BF16 fp32;
+  // every prompt step computes every row's head inputs: no prompt_lp_next)
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
 
   // ---- P146 prefix_ckpt (needs P125) ---------------------------------------------------------------------------------
   // What a slot holds beyond its positional rows only moves forward: the 30 SWA rings (positions Q − R … Q − 1 by
@@ -310,6 +315,8 @@ class Engine {
   bf16 *Rg_, *fg_, *hbuf_;
   float *pg_, *lgh_, *lg_;
   int last_rows_ = 0, last_M_ = 0;
+  bool r_post_ = false;          // the last step was tapped: its head op applied the last FFN's iHC post to R_ in place
+  std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made by kv_pool_init before the pool is sized, else at its first call)
   std::vector<int> last_lrows_;  // the last step's logit rows (step-local)
 
   // DFly sources: per slot the final hidden of the row that produced its last token and the 5 layers' selections

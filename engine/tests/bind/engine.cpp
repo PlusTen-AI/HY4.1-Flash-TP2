@@ -28,6 +28,7 @@
 #include "core/log.h"
 #include "iface_bind.h"
 #include "kernels/sample/sample.h"
+#include "lp_bind.h"
 #include "model/dfly_len.h"
 #include "model/model.h"
 #include "model/patches.h"
@@ -213,9 +214,9 @@ void reset(int slot) {
 }
 
 // ---- P125: the server's paths once each before the pool takes the room left -------------------------------------
-// (a prefill chunk of max_rows, a 100-row step, decode through run() greedy with penalties and sampled, a logit_rows-row
-// all-logits step, every slot together, and with DFly a greedy and a sampled round over every slot), then every slot
-// reset. Same calls on every rank.
+// (a prefill chunk of max_rows and prompt_lp over its rows, a 100-row step, decode through run() greedy with penalties
+// and sampled, a logit_rows-row all-logits step, every slot together, and with DFly a greedy and a sampled round over
+// every slot), then every slot reset. Same calls on every rank.
 void warm_up() {
   const hy41::EngineCfg& c = g_e->cfg();
   const int S = c.slots, LR = c.logit_rows, R = std::max(1, std::min(c.max_rows, c.ctx - 2 * LR - 64));
@@ -235,6 +236,7 @@ void warm_up() {
   fill(ids(m, 0), seq(0, m), {0}, {0, m});
   reset(0);
   fill(ids(R, 0), seq(0, R), {0}, {0, R});
+  g_e->prompt_lp(0, std::vector<int>(R, -1), hy41::kLpTop);  // (its records for a prompt step's rows: taken now)
   int p = R;
   int t = run({ids(1, p)[0]}, {p}, {0}, {0, 1}, {0.0}, {0}, {1.0}, {0.0}, {1}, {p + 1}, {1.1}, {0.0}, {0.0})[0];
   p++;
@@ -381,6 +383,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   });
   m.def("spec_verified", []() { return g_e->spec_verified(); });
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  hy41::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return g_e->prompt_lp(row0, t, top); });
   // P146 prefix_ckpt (model.h): n buffers all slots share; a restored or shared slot's speculative sequence starts again
   m.def("ckpt_on", []() { return g_e->ckpt_on(); });
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());

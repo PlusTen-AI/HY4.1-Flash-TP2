@@ -51,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 2.0.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -165,9 +165,10 @@ checked clean).
 
 ## API
 
-`/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions`, `/v1/models`, `/tokenize`,
-`/detokenize`, `/version`, `/health`, `/metrics` (vLLM's names). Errors and limits are shaped like vLLM's. A request
-that sends no sampling fields gets Tencent's recommended values: temperature 0.9, top_p 1.0, no top_k.
+`/v1/chat/completions` (streaming, thinking, tools, images), `/v1/completions` (prompt log-probabilities: `echo` +
+`logprobs`, `prompt_logprobs`, up to 20 a position), `/v1/models`, `/tokenize`, `/detokenize`, `/version`, `/health`,
+`/metrics` (vLLM's names). Errors and limits are shaped like vLLM's. A request that sends no sampling fields gets
+Tencent's recommended values: temperature 0.9, top_p 1.0, no top_k.
 
 **Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). The template knows two
 modes, `high` and `no_think`; the effort names map onto them:

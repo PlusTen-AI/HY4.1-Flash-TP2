@@ -849,6 +849,8 @@ std::vector<double> Engine::mem_free_gib() {
 
 size_t Engine::kv_pool_init(double reserve_gib, double max_gib) {
   if (!pool_on_) return 0;
+  // prompt_lp's tile (kernels/lp: [128][this rank's vocabulary half] fp32) now, before the pool takes the room left
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabHalf, c_.rank * kVocabHalf);
   for (int s = 0; s < c_.slots; s++) reset(s);
   CUDA_CHECK(cudaDeviceSynchronize());
   malloc_trim(0);
@@ -1214,6 +1216,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // among its own groups), so a graph takes max_pos rounded up to a bucket of kGraphBucket positions
   if (graph) max_pos = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
   M_ = M, B_ = B, NR_ = R, maxpos_ = max_pos;
+  r_post_ = nt != 0;  // (taps: the head op posts R_ in place — prompt_lp then reads it posted)
   // P2412 (decode / verify, no taps): each sublayer's output norm done by the next iHC pre (not before an Engram layer's
   // post or the head)
   dn_ = !nt && M <= 64 && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);

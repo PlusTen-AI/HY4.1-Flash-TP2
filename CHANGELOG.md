@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.4 — 2026-12-26
+- prompt log-probabilities on `/v1/completions` (vLLM's `echo` + `logprobs` and `prompt_logprobs`, up to 20 a position; was a 400): the engine's hook on the common pass — the model's own head over the prompt rows (`hc_head` + `model.norm`, `lm_head` BF16, fp32 logits; at TP2 each rank its vocabulary half, one gather), the log-softmax in double; a request that does not ask runs as before
+
 ## 2.0.3 — 2026-12-26
 - common: scheduler: an engine's last_ckpt reads the last prompt piece and its planned checkpoint as one step (DeepSeek-V4.1 only; other engines unchanged)
 - image `hy41-plus:3c31b541` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
