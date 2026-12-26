@@ -13,7 +13,7 @@ Reads every *.safetensors header the index names and writes one row per tensor, 
   lin     '-' (every tensor is plain: a quantized linear's parts — FP8 weight + weight_scale, INT4 packed + scale —
           carry their own rules, the same split on both)
 
-TP = 2 plan (HY4's, models/hy4-flash/docs/design.md; docs/model.md):
+TP = 2 plan (HY4's, docs/design.md on branch HY4; docs/model.md):
 - DSA layers (0, 1, 5, …, 41): MLA latent KV and indexer keys split by token position. Each rank computes all 32 heads
   over its own positions, exchanges (o, lse), merges, then keeps 16 heads for W_UV · gate · o_proj. So q_a, kv_a, q_b,
   the W_UK part of kv_b, the sinks and the whole indexer are replicated; the W_UV part of kv_b, linear_gate (out) and

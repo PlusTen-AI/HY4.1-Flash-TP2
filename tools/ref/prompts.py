@@ -2,7 +2,7 @@
 """prompts.py — Hy4.1 flash prompts as token ids: the checkpoint's own chat_template.jinja (byte-identical to Hy4 flash's)
 rendered with jinja2 (as transformers' apply_chat_template does: sandboxed env, trim_blocks, lstrip_blocks, loopcontrols,
 tojson with ensure_ascii=False) and encoded with tokenizer.json (no special tokens added). reasoning_effort high
-(thinking on). Carried over from models/hy4-flash/tools/ref/prompts.py.
+(thinking on). Carried over from HY4's tools/ref/prompts.py (branch HY4).
   python3 tools/ref/prompts.py <model_dir> <out.json> [gate|kl]
 gate (default): ko_short (~100 tokens), en_tools (~1K: tools, a past tool call and its result) and doc_long (~4K: past
 the indexer's 2,048 + the 512 window, so IndexPool really selects).

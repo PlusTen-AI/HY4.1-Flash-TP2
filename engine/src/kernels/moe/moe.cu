@@ -1,6 +1,6 @@
 // moe.cu — Hy4.1 LatentMoE on this rank (contract: moe.h).
 //
-// Router: HY4's kernels (models/hy4-flash kernels/moe: k_logits_dec, k_logits_pf, k_topk, P2603 p243, P2604 p272) with
+// Router: HY4's kernels (branch HY4 kernels/moe: k_logits_dec, k_logits_pf, k_topk, P2603 p243, P2604 p272) with
 // the router weight type a template parameter — half is HY4's code path (the test's comparison), bf16 is Hy4.1's.
 //
 // Flow of moe_experts (P = 16·T (token, slot) pairs, pair i = 16·t + k; plan position p = the pair's place in the plan):

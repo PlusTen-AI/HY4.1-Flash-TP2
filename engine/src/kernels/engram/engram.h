@@ -1,6 +1,6 @@
 // engram.h — the token embedding and the Engram layers (docs/model.md "Engram") with the rounding points of vLLM's
 // Triton kernels (vllm/models/hy_v4_flash/common/engram_ops.py, c5b74da) and the answer key tools/ref/hy41_ref.py
-// (EngramTables, fp8_rows, engram). Ported from models/hy4-flash's family: the hash and the update keep HY4's verified
+// (EngramTables, fp8_rows, engram). Ported from HY4's family (branch HY4): the hash and the update keep HY4's verified
 // arithmetic; the EXL3 ring codecs are gone (Hy4.1's embedding and Engram rows are BF16 as stored); the projection runs
 // on the common BF16 linear in the caller (P = bf16(P_0 + P_1) after the all-reduce, bias on rank 0).
 //

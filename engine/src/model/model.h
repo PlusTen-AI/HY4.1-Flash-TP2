@@ -1,5 +1,5 @@
 // model.h — one step of Hy4.1 flash on this rank (TP=2; docs/model.md, docs/design.md), kernels from src/kernels/*.
-// Ported from HY4 (models/hy4-flash, the same target architecture): its step, caches, IndexPool / attention / iHC
+// Ported from HY4 (this repo's branch HY4, the same target architecture): its step, caches, IndexPool / attention / iHC
 // kernels and DFly interface; the linears on the checkpoint's own formats (consts.h).
 // A step takes M = Σ_b T_b rows: rows of sequence b are consecutive positions starting at the slot's history length
 // (caches are positional; the caller continues a slot's sequence or resets it). Every rank makes the same calls in the

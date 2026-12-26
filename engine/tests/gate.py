@@ -2,7 +2,7 @@
 """gate.py — the correctness gate of Hy4.1 flash: the engine (TP2, both ranks) against the reference forward
 (tools/ref/hy41_ref.py --dump: vLLM main @ c5b74da + humming W4A8 + DeepGEMM UE8M0 in plain PyTorch, TP2 partial
 roundings emulated) layer by layer, and its DFly2.1 rounds against tools/ref/dfly21_ref.py. HY4's gate
-(models/hy4-flash/engine/tests/gate.py) on the iface-1 calls, with Flash's prefill-rule judgement and a noise-floor bar.
+(engine/tests/gate.py on branch HY4) on the iface-1 calls, with Flash's prefill-rule judgement and a noise-floor bar.
 Run through tools/tp2.sh (it appends --rank and --head-ip):
   HY41_TREE=<t> tools/tp2.sh gate python3 engine/tests/gate.py [--ref /work/ref] [--names a,b] [--engram fp8|bf16]
                                                                 [--pf both|off|on|as-is]

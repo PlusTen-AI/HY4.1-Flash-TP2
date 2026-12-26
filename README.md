@@ -51,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 2.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 

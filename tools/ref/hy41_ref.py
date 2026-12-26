@@ -5,7 +5,7 @@ correctness gate, and the instrument of the Engram BF16-vs-FP8 KL (design decisi
 Written from the official serving code, not from an engine: vLLM main @ c5b74da (vllm/models/hy_v4_flash/*,
 vllm/models/hy_v4/*; Hy4.1 = PR #77374) for the model, humming-kernels 0.1.21.post1 (@ 4d4bbbf) for the INT4 W4A8
 expert arithmetic and DeepGEMM's UE8M0 path for the block-FP8 linears (docs/model.md §Linear layers). Ported from
-models/hy4-flash/tools/ref/hy4_ref.py (same target model; the EXL3 parts replaced by the INT4 checkpoint's formats):
+HY4's tools/ref/hy4_ref.py (branch HY4; same target model; the EXL3 parts replaced by the INT4 checkpoint's formats):
   routed experts  INT4 g128 (uint4b8 nibbles, low nibble first, gate ‖ up rows) × e4m3 activations per token
                   (s = max(amax / 448, 1e-30), q = e4m3(x · (1 / s))): per 128-k group P_g = Σ q·w (fp32), acc =
                   fma(P_g, s_w, acc) in ascending g, y = acc · s (humming mainloop_arith.cuh / quantization.cuh). The
@@ -38,7 +38,7 @@ KL is printed as a reference line. Writes <out>/kl.json (per prompt and overall:
   python3 tools/ref/hy41_ref.py --model <ckpt> --prompts <ids.json> --out <dir> --dump [--arms fp8,floor,bf16:ko_short]
                                 [--decode N --decode-names ko_short,en_tools] [--names a,b] [--layers N]
 
---dump: the correctness gate's answer key (HY4's dump, models/hy4-flash/tools/ref/hy4_ref.py — the same keys, which
+--dump: the correctness gate's answer key (HY4's dump, tools/ref/hy4_ref.py on branch HY4 — the same keys, which
 engine/tests/gate.py and the engine binding's taps share). Every (prompt, arm) is one stream; all of them go through one
 batched prefill (rows of different streams never meet: caches, IndexPool and Engram hashes are per stream). Arms:
   fp8    Engram rows in the served FP8 form (design decision 5, the gate's default)   → <out>/<name>.safetensors

@@ -12,7 +12,7 @@ only, `ref/COMMITS.txt`):
 - Cross-checks: SGLang main @ `ec48e9e` (its Blackwell INT4 path differs: W4A16, §Linear layers), transformers
   PR #50903 (training-aligned).
 - Checkpoint `tencent/Hy4.1-flash-INT4` @ `511b3709` (compressed-tensors, mixed precision). Target architecture = Hy4
-  flash (our `models/hy4-flash/docs/model.md`, vLLM @ `c58be70`): every `text_config` key is the same except
+  flash (HY4's `docs/model.md` on this repo's branch HY4, vLLM @ `c58be70`): every `text_config` key is the same except
   `engram_fp8_embedding` (true → **false**: BF16 Engram tables). The drafter (DFly2.1) and the formats are new.
 
 The target sections below (iHC, Engram, attention, IndexPool, MoE routing) are Hy4's math, re-read against `c5b74da`

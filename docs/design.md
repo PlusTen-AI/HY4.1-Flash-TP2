@@ -1,8 +1,8 @@
 # Engine design — Hy4.1 flash on two GB10 (TP = 2)
 
 The model's math is [model.md](model.md). This page is how the engine computes it. The target architecture is Hy4
-flash's: the step, caches, layer program and the attention / IndexPool / iHC kernels are HY4's (models/hy4-flash, the
-same target), the linears run the checkpoint's own formats.
+flash's: the step, caches, layer program and the attention / IndexPool / iHC kernels are HY4's (this repo's branch HY4,
+the same target), the linears run the checkpoint's own formats.
 
 ## Precision: the checkpoint's own, natively
 

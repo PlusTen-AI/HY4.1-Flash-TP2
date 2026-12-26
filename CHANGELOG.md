@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.1 — 2026-12-26
+- common: test_exl3d compares against the EXL3 dense library of the previous common tag (no dependency on a stopped engine); outputs unchanged
+- image `hy41-plus:3c31b541` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.0 — 2026-12-26
 - engine: Hy4.1 flash (INT4, `tencent/Hy4.1-flash-INT4`) on two GB10, TP2 — 42 layers (12 sparse-attention with the index pool, 30 sliding-window), latent MoE with 512 experts, Engram, iHC, vision tower; DFly2.1 drafts (up to 7 a round), copy drafts
 - numerics of Tencent's vLLM serving: experts INT4 × FP8 activations, attention projections FP8 blocks (power-of-two scales re-rounded at load), BF16 KV, BF16 elsewhere
