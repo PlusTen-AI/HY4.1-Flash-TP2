@@ -51,7 +51,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 2.0.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -105,6 +105,12 @@ The DFly2.1 drafter and the vision tower are in the checkpoint.
   `weights_on = "head"` keeps it on the head only and the worker reads its half over the cable while loading.
 - The routed experts' down projection takes its FP8 scale over each rank's half of the intermediate, as Tencent's
   tensor-parallel serving does.
+- **Uncensored variant** ([`Plus-Ten/Hy4.1-flash-INT4-ablit`](https://huggingface.co/Plus-Ten/Hy4.1-flash-INT4-ablit)):
+  Blackfrost's DERISKED refusal edit (layers 25–41: `o_proj`, the latent MoE's up projection, the shared expert's down
+  projection; 50 tensors) carried into the INT4 checkpoint, BF16 as given and `o_proj` in FP8 blocks on the checkpoint's
+  own scales. It is a 1.0 GB sidecar shard with its index. `./start.sh download --ablit` makes
+  `<paths.weights>-ablit` on both nodes (the checkpoint's files hard-linked, the sidecar from Hugging Face, sha256
+  checked). Refusals are removed: what you generate and how you use it is your own responsibility (see that repo's card).
 
 ## Performance
 
@@ -149,6 +155,9 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `decode.draft` | `true` | Speculative decoding with DFly2.1 (`false`: plain decoding, the drafter not loaded) |
 | `decode.copy` | `true` | Copy drafts for a request decoding alone |
 | `thinking.budget_low` / `_medium` / `_high` | `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
+
+`./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder
+`./start.sh download --ablit` makes; the start stops with how to make it when it is missing). `--set` still wins.
 
 Start and stop: `./start.sh [--set section.key=value]`, `./start.sh restart`, `./start.sh status`, `./start.sh logs [N]`,
 `./start.sh check`, `./start.sh download`, `./stop.sh` (requests get 30 s to finish, then both stop and the machines are

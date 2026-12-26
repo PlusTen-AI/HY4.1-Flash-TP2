@@ -31,6 +31,11 @@ returns text. Then tell the person the URL, the model name (`tencent/Hy4.1-flash
 3. Optional: a port other than 8888, an API key, fewer requests at once (4 by default), a smaller KV pool, or the
    Engram tables as stored (`engram.form = "bf16"`: a short context only; the default FP8 form is the one the README
    describes).
+4. Optional: the uncensored variant (README, Weights) — only if the person asks for it. After the checkpoint is in
+   place, `./start.sh download --ablit` makes `<paths.weights>-ablit` on both machines (the checkpoint's files
+   hard-linked + `model-ablit.safetensors`, `model.safetensors.index.json` and `ABLIT.json` from
+   `Plus-Ten/Hy4.1-flash-INT4-ablit`, 1.0 GB); then check and start with `--ablit` (`paths.weights` stays the checkpoint
+   folder). Tell the person that refusals are removed and its use is their own responsibility.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
 
@@ -109,8 +114,11 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
+| `ablit` (with `--ablit`) | the `-ablit` folder missing on a machine: `./start.sh download --ablit`; present but its sidecar or files wrong: report (the line names the node and the file) |
 
-`image … built here on the first start` and `… copied from the head on the first start` are notes, not errors.
+`image … built here on the first start` and `… copied from the head on the first start` are notes, not errors. A good
+`ablit` line (with `--ablit`): `on (--ablit) · paths.weights = <…>-ablit · sidecar Plus-Ten/Hy4.1-flash-INT4-ablit @ … ·
+sha256 8fd8d86b89c6 · …'s other N files there on both nodes (hard links N/N)`.
 
 ## 5. Start
 

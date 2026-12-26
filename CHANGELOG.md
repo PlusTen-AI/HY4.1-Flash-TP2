@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.2 — 2026-12-26
+- uncensored variant: `./start.sh download --ablit` makes `<paths.weights>-ablit` on every node (the checkpoint's files hard-linked + the sidecar from `Plus-Ten/Hy4.1-flash-INT4-ablit`: Blackfrost's DERISKED edit of layers 25–41 in the INT4 checkpoint's formats, a shard and its index; sha256 checked, the original folder only read); `./start.sh --ablit` serves it, `check --ablit` and every start check it (the `[ablit]` line)
+- image `hy41-plus:3c31b541` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.1 — 2026-12-26
 - common: test_exl3d compares against the EXL3 dense library of the previous common tag (no dependency on a stopped engine); outputs unchanged
 - image `hy41-plus:3c31b541` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
