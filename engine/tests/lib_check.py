@@ -10,12 +10,13 @@ base moves its pin (no weights, one GPU; the two builds ~2.5 min on a GB10).
   Mac, in a dev export of any engine:   python3 engine/tests/lib_check.py --agent <name> [--base <rev>]
       = --prep (scratch/lib_check/<rev>: tools/export.sh <this model> --common <rev>, this tree's tests/bind and ext.py
         laid over it), then tools/agent.sh <name> --gpu python3 engine/tests/lib_check.py --base <rev>
-  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,ihc,mhc]
+  node (dev container, after --prep):  python3 engine/tests/lib_check.py [--base <rev>] [--only linear,gemm,idxsel,exl3,exl3d,fitqd,ihc,mhc,gqa]
       [--build: compile both builds only]
 Cases (each in both patch states):
   linear  kernels/linear (tests/bind/tune.cpp): bf16, MXFP8 W8A16, bf16 + the P013 12-bit copy, the 12-bit copy only
           (P098) on four shapes (split 1, K splits incl. 5 and 8) at M 1 / 8 / 32 / 64 / 128 / 4096, bf16 and fp32 out;
-          NVFP4 copies (lin_make_nvfp4, fmt_nvfp4.cuh's dequant) at M 1 – 64; P114 pairs (bf16, MXFP8) at M ≤ 64;
+          NVFP4 copies (lin_make_nvfp4, fmt_nvfp4.cuh's dequant) at M 1 – 64 (and M 128 / 4096 where the tree's NVFP4
+          Lins take every M); P114 pairs (bf16, MXFP8) at M ≤ 64;
           parts (P671 / P670) at M 1 – 4096; the INT8 copy where the tree has it
   gemm    kernels/gemm (tests/bind/gemmlib.cpp): FP8 block (fp32 / power-of-two scales) and MXFP8 W8A8, five shapes
           (multi-part, three weights a call), epilogues bf16 / fp32 / add / glu / gluq, dec kind M 1 / 8 / 32 / 64 / 128,
@@ -30,6 +31,10 @@ Cases (each in both patch states):
           / epilogue entries (K 8 M 8, K 5 M 32), an output row stride (ldy 2·out); "off" = every Exl3Model switch off
           (the base paths). A tree without the library (bases before it) builds and runs nothing for it: its cases
           are "new, no base"
+  fitqd   kernels/fitq (fitq_dense.h, tests/bind/fitqd.cpp + fitqd_k.cu; format kernels/expert/fmt_fitq.cuh): the FITQ
+          2.0 dense linear, fq3p5 / fq5 / fq6 (rot_out 128, and 1 at fq6) — A16 dec M 1 / 16 / 40, prefill M 200,
+          fp32 / bf16 / acc / ldy / no workspace, xh and q − c; A8 (FitqModel a8) at M 16 / 200; "off" = pdl off. New
+          since common-1.6.30: "new, no base" against older bases
   ihc     kernels/mhc ihc_lib.cuh (tests/bind/ihclib.cpp + ihclib_k.cu): the iHC boundary under Hy4's policy shape (D 3072,
           ε 1e-5) — sublayer pre <8> with / without the post step, the head <4>: base k_stats + k_finish at T 1 / 6 / 64 /
           65 / 300 / 4096, onepass (P2410) at T 65 / 300 / 4096, dec (P2411) at T 1 / 6 / 24 / 64, dec + norm (P2412) at
@@ -42,6 +47,20 @@ Cases (each in both patch states):
           pf2 NB 2 / 4 (+ discard, row ranges) at M 37 / 300, each schedule also in its cpa form (P2417's argument);
           dsv41 also pre in place, the tail (post + collapse + ol, post alone, collapse alone) and stream_mean. Called
           directly (no patch switch)
+  dsk     kernels/dsk dsk.cu + dfl2.cu (tests/bind/dsklib.cpp): the drafter library's kernels at the shapes the engines
+          before Mistral 5 Nano's DFlash-2 run (the selector's top 16, ≤ 64 query rows a kv head) — cand_pack (both
+          forms) + cand_merge (W 1 / 2), the selector (sel_index, take_rows, sel_edges both forms, the walk sel_row /
+          sel_pick at every draft) at block 16 / 8, B 1 / 3, the block attention (block 16 × GQA 4 and 2, block 8 × GQA 8;
+          K / V bf16 and K e4m3; causal, non-causal, the row window; ring and positional rows; anchors past the window),
+          the conv (both forms; unchanged, a control) — each with PDL off and on. Its new shapes (top 32, 128 rows a kv
+          head) are checked against the reference: Mistral 5 Nano's test_dfl2.py
+  gqa     kernels/gqa core.cuh (tests/bind/gqalib.cpp + gqalib_k.cu, gqalib_{ergo,ink,glim}.cu): core_k decode-kind
+          (+ fold_k) and prefill-kind under the three engines' policy shapes — Ergo (kvh 2, G 8: sliding bf16 / full
+          e4m3 rows), Inkling-2-Small (kvh 4, G 6: bf16 / e4m3 / INT4 rows, the relative bias with REL off / on, L2
+          prefetch on / off), Muse Glimmer kvh 1 and 2 (G 16: bf16 / e4m3 rows, local and full) — decode 4 × 16 (1–24
+          chunks), 3 × 1, 9 + 5 + 16 (a row tile with no key in its last chunk): NW 4 / 5 / 8, PDL with the PRE bit,
+          P2902's page lookup, the engines' grid and 7 CTAs, the item order bit pv 64 (a base without it runs its own
+          order: the same bits are the check); prefill 384 + 200 rows. Called directly (no patch switch)
 Exit 1 when a case differs (or is missing in this tree, or a build fails); paths new since the base are listed."""
 import argparse
 import hashlib
@@ -59,17 +78,21 @@ import zlib
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENG = os.path.dirname(HERE)          # engine/
 TREE = os.path.dirname(ENG)          # the export (repo root)
-FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "ihc", "mhc")
+FAMS = ("linear", "gemm", "idxsel", "exl3", "exl3d", "fitqd", "ihc", "mhc", "gqa", "dsk")
 BUILD = {  # family → (binding, engine-relative sources): the same lists as the family's own test / tools/tune.py
     "linear": ("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"]),
     "gemm": ("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"]),
     "idxsel": ("idxsel", ["tests/bind/idxsel_k.cu"]),
     "exl3": ("exl3lib", ["tests/bind/exl3lib_k.cu"]),
     "exl3d": ("exl3d", ["tests/bind/exl3d_k.cu"]),
+    "fitqd": ("fitqd", ["tests/bind/fitqd_k.cu"]),
     "ihc": ("ihclib", ["tests/bind/ihclib_k.cu"]),
     "mhc": ("mhcfam", ["tests/bind/mhcfam_k.cu"]),
+    "gqa": ("gqalib", ["tests/bind/gqalib_k.cu", "tests/bind/gqalib_ergo.cu", "tests/bind/gqalib_ink.cu",
+                       "tests/bind/gqalib_glim.cu"]),
+    "dsk": ("dsklib", ["src/kernels/dsk/dsk.cu", "src/kernels/dsk/dfl2.cu"]),
 }
-LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
+LIB = {"exl3d": "kernels/exl3/exl3_dense.h", "fitqd": "kernels/fitq/fitq_dense.h", "ihc": "kernels/mhc/ihc_lib.cuh"}  # a family whose library a base may not have yet (then: skipped there)
 # library paths this tool does not run, and where they are checked (printed with every run)
 ELSEWHERE = [
     ("kernels/expert fmt_nvfp4_a4 (W4A4) + pair_chain, kernels/moe_common (route / top-k / plan / chain / sync)",
@@ -87,9 +110,24 @@ ELSEWHERE = [
 # tree features new since the base (file under engine/src, token): reported as "new, no base" when only this tree has them
 FEATURES = [
     ("INT8 copy (kInt8Both / kInt8Only, lin_forward_q8): test_lin_int8.py", "kernels/linear/linear.h", "kInt8Both"),
+    ("NVFP4 Lins at every M (prefill kernels, lin_upload of NVFP4): test_lin_nvfp4.py", "kernels/linear/linear.h",
+     "PLUS_LIN_NVFP4_ALL_M"),
     ("EXL3 mcg codebook: Inkling's test_moe.py", "kernels/expert/fmt_exl3.cuh", "kMcg"),
     ("EXL3 K 2 tiles (Tile<4>): Inkling's test_moe.py", "kernels/expert/fmt_exl3.cuh", "struct Tile<4, CB>"),
     ("EXL3 expert groups (Grp): Inkling's test_moe.py", "kernels/expert/fmt_exl3.cuh", "struct Grp"),
+    ("GQA prefill turns kernel (kernels/gqa/pf_turns.cuh): Glimmer's test_attn.py (P2911 == the base)",
+     "kernels/gqa/pf_turns.cuh", "turns_k"),
+    ("GQA decode turns kernel (kernels/gqa/dec_turns.cuh): Glimmer's test_attn.py (P2929 off == on)",
+     "kernels/gqa/dec_turns.cuh", "dturns_k"),
+    ("GQA NVFP4 KV rows (kFmtNvfp4: core_k, both turns kernels): Glimmer's test_attn.py (muse's quantizer, the read-back)",
+     "kernels/gqa/core.cuh", "kFmtNvfp4"),
+    ("NVFP4 Lins' 16-bit weight decode (Lin::nv_dec 1 / 2, lin_nvfp4_muse): test_lin_nvfp4.py --muse",
+     "kernels/linear/linear.h", "PLUS_LIN_NV_MUSE"),
+    ("MXFP8 GEMM on NVFP4 Lins (lin_forward_mx8): test_lin_mx8.py", "kernels/linear/linear.h", "PLUS_LIN_MX8"),
+    ("W4A4 quotient multiplier and fp32 SwiGLU (GemmLin::os_div / glu_f32): test_gemmlib.py --nv4-cases n10",
+     "kernels/gemm/gemm.h", "PLUS_GEMM_API_NV4MUSE"),
+    ("DFlash-2 muse rounding (Config::muse_round: conv, selector, candidates, linears): Glimmer's test_dfl2.py",
+     "core/drafter.h", "muse_round"),
 ]
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -228,6 +266,7 @@ def side():
         BF, MX = 0, 1
         NONE, P12, P12ONLY, I8, I8ONLY = 0, 1, 2, 3, 4
         int8 = has("kernels/linear/linear.h", "kInt8Both")
+        nv_all = has("kernels/linear/linear.h", "PLUS_LIN_NVFP4_ALL_M")  # NVFP4 at M > 64 (new: no base before it)
         MS = (1, 8, 32, 64, 128, 4096)
         e = torch.empty(0, dtype=torch.uint8)
 
@@ -259,7 +298,7 @@ def side():
                     for M in (128, 4096):
                         put(f"linear int8 q8-forced {sh} M {M}", LM.run_q8(h, x, M, False))
             hn = LM.make_nvfp4(ws[0])
-            for M in (1, 8, 32, 64):
+            for M in (1, 8, 32, 64) + ((128, 4096) if nv_all else ()):
                 for f32 in (False, True):
                     put(f"linear nvfp4 {sh} M {M} {'fp32' if f32 else 'bf16'}", LM.run([hn], x, M, f32))
             if n == 512:  # P114 pairs (fp32), parts (bf16)
@@ -487,6 +526,38 @@ def side():
             for op, nm in ((0, "linear2"), (1, "silu"), (2, "round"), (3, "acc_bf16")):
                 put(f"exl3d pair K {bits} M {M} {nm}", X.pair(op, list(A), list(B), x, DEC, y0=y0))
 
+    # ---- fitqd (the dense FITQ 2.0 linear) ----
+    def fitqd():
+        X = load("fitqd")
+        X.init()
+        for code, cv, W, unit, k, n, ro in (("fq3p5", 0x87, 28, 0.14546478, 1536, 384, 128),
+                                            ("fq5", 0x8A, 40, 0.03301749, 5632, 256, 128),
+                                            ("fq6", 0x8C, 48, 0.03549775, 5632, 256, 128), ("fq6", 0x8C, 48, 0.03549775, 5632, 384, 1)):
+            g = seed(f"fitqd {code} {k} {n} {ro}")
+            L = (torch.randint(-2**31, 2**31 - 1, (k // 16, n // 16, W), dtype=torch.int32, generator=g).to(dev),
+                 (torch.rand(n, generator=g) * 0.02 + 0.005).to(dev),
+                 (torch.randint(0, 2, (k,), generator=g) * 2 - 1).half().to(dev),
+                 ((torch.randint(0, 2, (n,), generator=g) * 2 - 1).half() if ro > 1 else torch.empty(0).half()).to(dev),
+                 cv, unit, ro)
+            x = torch.randn(200, k, generator=g).bfloat16().to(dev)
+            y0 = torch.randn(16, n, generator=g).to(dev)
+            lab = f"fitqd {code} {k}→{n} rot {ro}"
+            X.set_model(not a.off, False)
+            for kind, ms in ((0, (1, 16, 40)), (1, (200,))):
+                for M in ms:
+                    for mode in (0, 1):
+                        put(f"{lab} A16 {('dec', 'prefill')[kind]} M {M} {('fp32', 'bf16')[mode]}",
+                            X.linear(*L, x[:M], mode, None, kind, True, 0))
+            put(f"{lab} A16 dec M 16 acc", X.linear(*L, x[:16], 2, y0, 0, True, 0))
+            put(f"{lab} A16 dec M 16 ldy", X.linear(*L, x[:16], 0, None, 0, True, 2 * n))
+            put(f"{lab} A16 dec M 16 no workspace", X.linear(*L, x[:16], 0, None, 0, False, 0))
+            put(f"{lab} xh, q − c", [X.rotate(*L, x[:16]), X.reconstruct(*L)])
+            X.set_model(not a.off, True)
+            for kind, M in ((0, 16), (1, 200)):
+                put(f"{lab} A8 {('dec', 'prefill')[kind]} M {M}", X.linear(*L, x[:M], 0, None, kind, True, 0))
+            put(f"{lab} A8 operand", list(X.quant8(*L, x[:16])))
+            X.set_model(not a.off, False)
+
     # ---- ihc ----
     def ihc():
         m = load("ihc")
@@ -596,11 +667,197 @@ def side():
                     put(f"mhc {nm} tail collapse M {M}", m.tail(hm, x[:0], R, po, co, q, False))
                     put(f"mhc {nm} stream_mean M {M}", m.smean(p, R, 3 * H, H))
 
+    # ---- gqa ----
+    def gqa():
+        m = load("gqa")
+        sms = m.sms()
+        e = torch.empty(0, device=dev)
+        U8, BF = torch.uint8, torch.bfloat16
+        BFK, F8K, I4K = 0, 1, 2
+        PR, SLOTS, CTX = 96, 8, 20080  # page rows (tiles straddle pages: P2902's two-page path), slots, positions
+        # (pol, name, kvh, G, ring rows, decode chunks, row bytes by format, (format, local) pairs, decode NW, rel, pv base)
+        POLS = [(0, "ergo", 2, 8, 576, 48, {BFK: 1024, F8K: 512}, ((BFK, True), (F8K, False)), (4, 5, 8), False, 8),
+                (1, "ink", 4, 6, 1088, 24, {BFK: 2048, F8K: 1024, I4K: 576},
+                 ((BFK, True), (BFK, False), (F8K, True), (F8K, False), (I4K, False)), (4,), True, 4 | 8),
+                (2, "glim1", 1, 16, 2112, 24, {BFK: 512, F8K: 256},
+                 ((BFK, True), (BFK, False), (F8K, True), (F8K, False)), (4, 5, 8), False, 8),
+                (3, "glim2", 2, 16, 2112, 24, {BFK: 1024, F8K: 512},
+                 ((BFK, True), (BFK, False), (F8K, True), (F8K, False)), (4, 5, 8), False, 8)]
+        DEC = {"4x16": [(0, 37, 16), (1, 1500, 16), (2, 5003, 16), (3, 20000, 16)],
+               "3x1": [(4, 100, 1), (5, 7000, 1), (6, 19000, 1)],
+               "9+5+16": [(7, 9000, 9), (0, 4000, 5), (1, 2036, 16)]}
+        PF = [(2, 3000, 384), (3, 0, 200)]
+
+        def rows_of(seqs):
+            pos, slot, seq = [], [], [0]
+            for sl, p0, n in seqs:
+                pos += list(range(p0, p0 + n))
+                slot += [sl] * n
+                seq.append(seq[-1] + n)
+            t = lambda v: torch.tensor(v, dtype=torch.int32, device=dev)  # noqa: E731
+            return t(pos), t(slot), t(seq)
+
+        def rand_rows(g, n, rb, fmt, kvh):  # [n, rb] bytes of finite rows in the format
+            if fmt == F8K:  # e4m3, exponent ≤ 7 (no NaN code)
+                return torch.randint(0, 256, (n, rb), dtype=U8, generator=g) & 0xBF
+            if fmt == BFK:
+                return torch.randn(n, rb // 2, generator=g).to(BF).view(U8)
+            codes = torch.randint(0, 256, (n, 2 * kvh * 64), dtype=U8, generator=g)  # INT4: codes ‖ fp16 scales
+            sc = (torch.rand(n, kvh * 8, generator=g) * 0.1 + 0.01).half().view(U8)
+            return torch.cat([codes, sc], 1)
+
+        for pol, name, kvh, G, RR, MAXCH, RBS, FMTS, NWS, REL, PVB in POLS:
+            QH = G * kvh
+            for fmt, local in FMTS:
+                rb = RBS[fmt]
+                lab = f"gqa {name} {('bf16', 'fp8', 'int4')[fmt]} {'local' if local else 'full'}"
+                g = seed(lab)
+                np_ = -(-CTX // PR)
+                pool = torch.empty(SLOTS * np_, PR, rb, dtype=U8)
+                for i in range(0, pool.shape[0], 256):
+                    blk = pool[i:i + 256]
+                    blk.copy_(rand_rows(g, blk.shape[0] * PR, rb, fmt, kvh).view(blk.shape))
+                pool = pool.to(dev)
+                perm = torch.randperm(SLOTS * np_, generator=g).to(dev)
+                table = (pool.data_ptr() + perm.to(torch.int64) * PR * rb).view(SLOTS, np_) if not local else e
+                ring = rand_rows(g, SLOTS * RR, rb, fmt, kvh).view(SLOTS, RR, rb).to(dev) if local else e
+                rel_t = (torch.randn(1024, 16, generator=g) * 0.1).to(BF).to(dev) if REL else e
+                Mx = 640  # rows (the prefill step: 584)
+                Q0 = (torch.randn(Mx, QH * 128, generator=g) * 2).to(BF).to(dev)
+                G0 = (torch.randn(Mx, QH * 128, generator=g) * 1.5).to(BF).to(dev)
+                RC0 = torch.randn(Mx, QH * 16, generator=g).to(BF).to(dev) if REL else e
+                SK0 = torch.randn(Mx, QH, generator=g).to(BF).to(dev) if REL else e
+                KVW0 = rand_rows(g, 1024, rb, fmt, kvh).to(dev) if local and fmt != I4K else e
+
+                def call(kind, sname, seqs, nw, pdl, rel, pre, pv, grid, glab="eng"):
+                    pos, slot, seq = rows_of(seqs)
+                    M = pos.numel()
+                    q, gg = Q0[:M], G0[:M]
+                    rc, sk = (RC0[:M], SK0[:M]) if REL else (e, e)
+                    y = torch.full((M, QH * 128), float("nan"), dtype=BF, device=dev)
+                    if kind == 0:
+                        po = torch.full((MAXCH * M * QH * 128,), float("nan"), device=dev)
+                        pml = torch.full((MAXCH * M * QH * 2,), float("nan"), device=dev)
+                    else:
+                        po = pml = e
+                    kvw = KVW0[:M] if kind == 1 and local else e
+                    m.run(pol, kind, fmt, nw, pdl, rel, pre, pv, grid, pos, slot, seq, q, gg, rc, sk, rel_t, table, PR,
+                          rb, ring, kvw, local, po, pml, y)
+                    tag = (f"{('dec', 'prefill')[kind]} {sname} nw {nw}{' pdl' if pdl else ''}{' pre' if pre else ''}"
+                           f"{' rel' if rel else ''} grid {glab} pv {pv}")
+                    put(f"{lab} {tag}", [po, pml, y] if kind == 0 else y)
+
+                for sname, seqs in DEC.items():
+                    M, B = sum(n for _, _, n in seqs), len(seqs)
+                    bound = ((G * M + 63) // 64 + B) * kvh * MAXCH
+
+                    def go(nw, pv, pdl=False, pre=False, rel=False, grid=0):  # grid 0: the engines' grid
+                        call(0, sname, seqs, nw, pdl, rel, pre, pv, grid or min((1 if nw > 5 else 2) * sms, bound),
+                             str(grid) if grid else "eng")
+                    for nw in (NWS if sname != "3x1" else NWS[:1]):
+                        for order in (0, 64):
+                            go(nw, PVB | order)
+                    if sname == "3x1":
+                        continue
+                    n0, nl = NWS[0], NWS[-1]
+                    go(n0, 64)  # (no page lookup; Inkling: its L2 prefetch on)
+                    for nw in sorted({n0, nl}):
+                        go(nw, PVB | 1 | 64, pdl=True, pre=True)
+                    go(nl, PVB | 64, pdl=True)
+                    for order in (0, 64):
+                        go(nl, PVB | order, grid=7)
+                        if REL:
+                            go(n0, PVB | order, rel=True)
+                M, B = sum(n for _, _, n in PF), len(PF)
+                grid = ((G * M + 127) // 128 + B) * kvh
+                for rel in ((False, True) if REL else (False,)):
+                    for pv in (0, 8):
+                        call(1, f"{M}", PF, 8, False, rel, False, pv, grid)
+                pool = table = ring = e  # (the next shape's caches)
+                torch.cuda.empty_cache()
+
+    # ---- dsk ----
+    def dsk():
+        m = load("dsk")
+        I32, BF = torch.int32, torch.bfloat16
+        RL = m.rec_len()
+
+        def recs(g, M, V):  # sample_cands' records: distinct ids, larger x first, ties to the lower id (bf16 ties)
+            r = torch.zeros(M, RL, 2, dtype=I32)
+            for i in range(M):
+                ids = torch.randperm(V, generator=g)[:RL - 1]
+                x = (torch.randn(RL - 1, generator=g) * 3).bfloat16().float()
+                o = sorted(range(RL - 1), key=lambda j: (-float(x[j]), int(ids[j])))
+                r[i, :RL - 1, 0] = ids[o].to(I32)
+                r[i, :RL - 1, 1] = x[o].view(I32)
+            return r.to(dev)
+
+        def lists(g, M, W, V):  # W ranks' first 16: distinct ids across the ranks
+            a = torch.zeros(M, W, 16, 2, dtype=I32)
+            for i in range(M):
+                ids = torch.randperm(V, generator=g)[:16 * W].view(W, 16)
+                for w in range(W):
+                    x = (torch.randn(16, generator=g) * 3).bfloat16().float().sort(descending=True).values
+                    a[i, w, :, 0], a[i, w, :, 1] = ids[w].to(I32), x.view(I32)
+            return a.to(dev)
+
+        for pdl in (False, True):
+            for M, W in ((16, 1), (48, 2)):
+                g = seed(f"dsk cands {M} {W}")
+                r, al = recs(g, M, 4096), lists(g, M, W, 4096)
+                for muse in (False, True):
+                    put(f"dsk cands M {M} W {W} muse {int(muse)} pdl {int(pdl)}", m.cands(r, al, W, muse, pdl))
+            for B, block in ((1, 16), (3, 16), (3, 8)):
+                g = seed(f"dsk sel {B} {block}")
+                V, rank, MR = 4096, 256, B * block
+                ids = torch.stack([torch.randperm(V, generator=g)[:16] for _ in range(MR)]).to(I32).to(dev)
+                anc = torch.randint(0, V, (B,), generator=g, dtype=I32).to(dev)
+                x = (torch.randn(MR, 16, generator=g) * 3).bfloat16().float().to(dev)
+                hp = torch.randn(MR, rank, generator=g).to(BF).to(dev)
+                pc, sc = (torch.randn(V, rank, generator=g) * 0.3).to(BF).to(dev), (torch.randn(V, rank, generator=g) * 0.3).to(BF).to(dev)
+                for muse in (False, True):
+                    put(f"dsk selector B {B} block {block} muse {int(muse)} pdl {int(pdl)}",
+                        m.selector(ids, anc, x, hp, pc, sc, B, block, muse, pdl))
+            # attention: (block, grp, kvh) × (kf8, vf8) × (causal: 0 off, 1 on, 2 row window) × (ring rows, window)
+            for block, grp, kvh in ((16, 4, 2), (16, 2, 2), (8, 8, 1)):
+                for kf8, vf8 in ((False, False), (True, False)):
+                    rb = m.row_bytes(kvh, kf8, vf8)
+                    for ring, window in ((2176, 2048), (0, 0)):
+                        g = seed(f"dsk attn {block} {grp} {kvh} {int(kf8)} {ring}")
+                        pos = [37, 2500, 3100]
+                        B, rows = len(pos), (ring or 3200)
+                        kb = kvh * 128 * (1 if kf8 else 2)
+                        if kf8:  # K e4m3 (no NaN code), V bf16
+                            kpart = (torch.randint(0, 256, (B, rows, kb), dtype=torch.uint8, generator=g) & 0xB7)
+                        else:
+                            kpart = torch.randn(B, rows, kb // 2, generator=g).to(BF).view(torch.uint8)
+                        vpart = torch.randn(B, rows, kvh * 128, generator=g).to(BF).view(torch.uint8)
+                        cache = torch.cat([kpart, vpart], 2).contiguous().to(dev)
+                        seq = torch.tensor([[b, p] for b, p in enumerate(pos)], dtype=I32, device=dev)
+                        q = torch.randn(B * block, kvh * grp * 128, generator=g).to(BF).to(dev)
+                        hmax = max(pos) + block
+                        for causal in (0, 1, 2):
+                            if causal == 2 and not window:
+                                continue
+                            put(f"dsk attn block {block} grp {grp} kvh {kvh} kf8 {int(kf8)} ring {ring} causal {causal} "
+                                f"pdl {int(pdl)}", m.attn(q, seq, cache, block, grp, kvh, kf8, vf8, ring, int(causal == 1),
+                                                         window, causal == 2, hmax, pdl))
+            for H in (3072, 6656):
+                g = seed(f"dsk conv {H}")
+                M, G = 32, H // 16
+                xx, cf = torch.randn(M, H, generator=g).to(BF).to(dev), (torch.randn(M, 4 * G, generator=g) * 0.1).to(BF).to(dev)
+                base = (torch.randn(2, 2, H, generator=g) * 0.5 + 0.5).to(BF).to(dev)
+                for side in (0, 1):
+                    for muse in (False, True):
+                        put(f"dsk conv H {H} side {side} muse {int(muse)} pdl {int(pdl)}",
+                            m.conv(xx, cf, side, base, 16, 16, muse, pdl))
+
     t = time.time()
     for fam in ONLY:
         if fam in absent:
             continue
-        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "ihc": ihc, "mhc": mhc}[fam]()
+        {"linear": linear, "gemm": gemm, "idxsel": idxsel, "exl3": exl3, "exl3d": exl3d, "fitqd": fitqd, "ihc": ihc,
+         "mhc": mhc, "gqa": gqa, "dsk": dsk}[fam]()
     torch.cuda.synchronize()
     res["_s"] = round(time.time() - t, 1)
     with open(a.out, "w") as f:

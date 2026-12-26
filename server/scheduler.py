@@ -67,6 +67,19 @@ opening tokens follow </think> at once (thinking on) or end the prompt (thinking
 (MODEL: chat.think_open, e.g. a message header before its thinking block) counts only inside its thinking blocks; with
 MODEL: chat.think_answer, a thinking the server closed (or whose budget is spent) is not opened again — the opener of
 another thinking block becomes the answer block's (else the model thinks on in a new block past the budget).
+A protocol whose blocks open with a header of several tokens (MODEL: chat.think_open a token sequence — a thinking
+block's whole header, its last token the header's end, e.g. Muse Glimmer's `<|start|>assistant to=self<|message|>`;
+think_end closes any block): the reply's headers are followed token by token (Req.hk; the reply's first header starts
+where the prompt's end leaves it); only a thinking block's body counts, a header that leaves the thinking header's
+tokens (or a header written inside an unclosed body, as its end token comes) opens a block of another kind and ends the
+thinking; think_answer (a sequence too) takes a thinking header's place from the token where the two part (the rest of
+the answer header forced after it); the budget's and the loop guard's think_end comes inside the body, never inside a
+header. tool_choice forcing there: the call's opening (a whole message, header first) in place of the token where the
+reply's header leaves the thinking header (the rest forced after it), or after think_end closes the thinking body; a
+choice of openings (MODEL: force_ids gives one a tool — required) forces their common tokens, then each drawn token
+must fit one of them (a token that fits none: the first opening's in its place) until one is left, whose rest is forced
+(Req.fsel); one call (named, parallel_tool_calls false: Req.one_call) ends the reply at think_end once the opening is
+placed. think_other is not read there.
 
 Draft rounds (decode.draft; block = the model's drafts a round, server/model.py DRAFTS): the decode step is
 a speculative round over every decoding sequence — the drafts for each (made at the end of the previous round) are
@@ -274,8 +287,19 @@ class Req:
         self.runs = [0] * (LOOP_PERIOD + 1)
         # tool_choice required / named: force = the tokens to put right after </think> (thinking on),
         # prefix_out = the same tokens already appended to the prompt, emitted first (thinking off), stop_tok = end
-        # the reply after this token (named, or parallel_tool_calls false)
+        # the reply after this token (named, or parallel_tool_calls false); force_sub (Scheduler.think_open set): the
+        # reply's answer began outside a thinking block — its first token was replaced by force[0] (_think)
         self.force, self.prefix_out, self.stop_tok, self.inj = None, None, None, None
+        self.force_sub = False
+        # (Scheduler.think_hdr set — a header of several tokens) hk: the thinking header's tokens matched in the header
+        # being written (−1: a header of another kind, None: inside a body); hk0: where the prompt's end leaves the
+        # reply's first header; htail: the reply's last tokens (as many as the header); force_rest: tokens to force next
+        # (the rest of a placed opening or of the answer header); fsel: the openings' rests still to choose from
+        # (tool_choice among several openings, drawn token by token once their common tokens are placed); one_call:
+        # one call only (named, parallel_tool_calls false: think_end ends the reply once the opening is placed —
+        # fplaced)
+        self.hk, self.hk0, self.htail, self.force_rest, self.fsel = None, 0, [], None, None
+        self.one_call = self.fplaced = False
         # P808: the call's grammar matcher (grammar.Matcher: mask() → bytes, accept(tokens) → bool, done) — active once
         # the forced opening is placed (force None); gm_pend: a mask was sent and no draw has used it yet; gm_arm
         # (tool_choice auto, grammar.Arm: trig, new()): no matcher until the model draws trig, then gm = a new one
@@ -294,6 +318,12 @@ class Req:
         # fill was marked: only that piece reads it); else ≤ pf
         self.more_to = 0
         self.ck_plan = []  # P146: planned checkpoint points of this read (last message start, CKPT_TAIL before the end)
+        self.ck_after = 0  # server.checkpoint_last: the prompt-end point saved after the last piece's step (_piece)
+        # P146: the prompt-end checkpoint this many rows before len − 1 (0: at len − 1) — the prompt's last tokens a next
+        # turn renders otherwise (MODEL: chat Rendered.tail, e.g. a thinking-off form a next turn does not repeat; with
+        # tool_choice forced tokens after it, those too): a next turn then restores right before them, not at an earlier
+        # point (_ck_at restores below the common prefix); the last step reads ck_back + 1 rows
+        self.ck_back = 0
         # prompt log-probabilities (the module docstring): lp = the top tokens a row (None: not asked), lp_gen: the
         # reply's first token's too, lp_out = [lp, rank, ids, lps] of the prompt's rows in order (engine prompt_lp)
         self.lp, self.lp_gen, self.lp_out = None, False, None
@@ -398,7 +428,7 @@ class Scheduler:
                  prefill_shortest=0,
                  decode_chunk=0, msg_start=(), think_open=None, think_other=(),
                  think_answer=None, ckpt_align=1, ckpt_at_lcp=False, chunk_big=0, copy_shared=0, pack=False, ck_inside=False,
-                 gather_ms=0, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
+                 gather_ms=0, ck_last=False, pack_rows=0, gather_idle_ms=0, decode_rounds=1, prediction=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, set(eos), ctx, chunk
         # server.prefill_pack: the pieces of several prompts being read in one call (_pack; the engine gives a row the
         # same bits whatever rows share its step — docs/iface.md §1.3)
@@ -417,6 +447,10 @@ class Scheduler:
         # server.checkpoint_inside: a planned checkpoint point saved inside the fill that reads past it (the engine's
         # optional fill_ckpt) instead of ending the fill there
         self.ck_in = bool(ck_inside) and hasattr(getattr(eng, "eng", eng), "fill_ckpt")
+        # server.checkpoint_last: P146's prompt-end checkpoint at len − 1 saved after the prompt's last step, which then
+        # reads the last row too (the engine's optional ckpt_save_at), instead of a fill ending at len − 1 and a step of
+        # the last row alone — a prompt read alone, the point len − 1 or the CKPT_ALIGN point below it (ck_back 0)
+        self.ck_last = bool(ck_last) and hasattr(getattr(eng, "eng", eng), "ckpt_save_at")
         # MODEL: server/model.py CKPT_ALIGN (default 1: no change) — prompt cuts (chunk ends, decode_chunk pieces, the
         # prompt-end checkpoint before the last rows, planned checkpoint points) at positions that are multiples of it,
         # so a restored prefix and a fresh prefill split the same row groups (e.g. GLM-5.3: the prefill attention's row
@@ -454,6 +488,16 @@ class Scheduler:
         # MODEL: (with think_open) the answer block's opener, put in place of a thinking block's opener once the
         # server closed the thinking (budget, loop guard) or the budget is spent (None: another block may follow)
         self.think_answer = think_answer if think_open is not None else None
+        # MODEL: think_open a token sequence — a thinking block's whole header (its last token the header's end): the
+        # header mode (_think_hdr); think_answer a sequence too, parting from it at ans_j (None: no answer header)
+        self.think_hdr = tuple(think_open) if isinstance(think_open, (tuple, list)) else None
+        self.ans_j = None
+        if self.think_hdr is not None and self.think_answer is not None:
+            self.think_answer = A = tuple(self.think_answer)
+            j = next((i for i, (x, y) in enumerate(zip(self.think_hdr, A)) if x != y), None)
+            if j is None:  # (one a prefix of the other: no token where the answer header takes over)
+                raise ValueError(f"think_answer {A} does not part from think_open {self.think_hdr}")
+            self.ans_j = j
         self.block = block  # draft tokens per round (0 = plain decoding; the engine's draft_init has run)
         self.peek = getattr(eng, "eng", eng)  # reads that change nothing (the drafts) skip the command link
         # P168 copy drafts (decode.copy, with draft rounds): the matcher (rank 0 only; its drafts go as arguments)
@@ -464,6 +508,9 @@ class Scheduler:
         # engine's logit rows (each request's copy ≤ them / the round's requests − 1 tokens); 0 = rounds of one only
         self.copy_lr = int(copy_shared) if self.copy else 0
         self.slots = [Slot(i) for i in range(slots)]
+        if self.copy:  # every slot's copy index now (its 4 MiB table): taken at start, not by the slot's first request
+            for s in self.slots:
+                self.copy.index(s)
         # P146 prefix_ckpt: the pool's buffers (server.checkpoints, all slots; 0 = none: a prompt leaving the history
         # part-way reads from 0), the prefill tokens between two chunk-end ones (checkpoint_every), the tokens that open
         # a message (the last message's start is a planned point); free buffers, buffer → its slot, its last use (LRU)
@@ -519,6 +566,8 @@ class Scheduler:
         return self._an
 
     def submit(self, r):
+        if self.think_hdr is not None:
+            self._hdr_init(r)
         self.inbox.put(r)
         k = getattr(r, "arr", None)
         if k is not None:  # (after the put: the loop always sees the request or its arrival)
@@ -735,12 +784,13 @@ class Scheduler:
         k = min(c)[1]
         return self.ck_of[k], k
 
-    def _ck_take(self, s, mid=False):
+    def _ck_take(self, s, mid=False, q=None):
         """A checkpoint of slot s at its history: a prompt-end one (before a prompt's last row, a planned point) or,
         mid, a prefill chunk's end — its buffer and chunks as _ck_buf finds them (a prompt-end one gets room as a
         request does; a chunk-end one only from older chunk-end ones); else none. Then s's chunk-end checkpoints below
-        it are thinned (_ck_thin)."""
-        q = len(s.hist)
+        it are thinned (_ck_thin). q (server.checkpoint_last): the prompt-end point (len − 1, or the CKPT_ALIGN point
+        below it) of a prompt whose last step just read past it (the engine's ckpt_save_at; s.hist not yet moved on)."""
+        at, q = q, len(s.hist) if q is None else q
         # (any length: a short prompt's end is where its next turn leaves the history — the template drops the
         # reply's reasoning unless thinking is preserved — and the chunks come back first when the pool is short)
         if not self.ck_n or q < 1 or any(p == q for p, _ in s.ck.values()):
@@ -748,7 +798,7 @@ class Scheduler:
         k = self._ck_buf(self.peek.ckpt_need(q), s, not mid)
         if k is None:
             return
-        if self.eng.ckpt_save(s.i, k):
+        if self.eng.ckpt_save(s.i, k) if at is None else self.eng.ckpt_save_at(s.i, k, at):
             self._ck_new(s, k, q, mid)
         else:  # (the buffer is empty)
             self.ck_of.pop(k, None)
@@ -912,15 +962,23 @@ class Scheduler:
         return ([r.temp for r in rs], [r.top_k for r in rs], [r.top_p for r in rs], [r.min_p for r in rs],
                 [r.seed for r in rs], ctrs, [r.pen[0] for r in rs], [r.pen[1] for r in rs], [r.pen[2] for r in rs])
 
-    def _piece(self, r, inside=True):
+    def _piece(self, r, inside=True, last=False):
         """The next piece of r's prompt → (c0, c1, end1, plan, ins): rows [c0, c1); end1: P146's checkpoint at
         len − 1 after it; plan: the planned checkpoint point it ends at (0: none); ins: the planned point saved inside
-        the fill (server.checkpoint_inside, the engine's fill_ckpt; 0: none). Chunks of server.chunk rows from where it
-        starts reading; with server.decode_chunk, while other requests decode, a piece of one (MIN_PIECE ≤ rows, the
-        chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the same steps' worth as reading
-        it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill of one prompt), is saved
-        inside it (the fill then ends at the next planned point, if any). *opt* fill_more: the piece after a marked fill
-        reads at least to r.more_to (a decode_chunk cut below it raised; _open checked that nothing else cuts below)."""
+        the fill (server.checkpoint_inside, the engine's fill_ckpt; 0: none). last (a piece read alone) with
+        server.checkpoint_last: the prompt's last piece is not cut at the prompt-end point (len − 1, or the CKPT_ALIGN
+        point below it; ck_back 0) — r.ck_after = that point, saved after its step (0: none) — unless a planned point
+        lies inside it and server.checkpoint_inside saves it (fill_ckpt up to the prompt-end point, then the last rows:
+        one fill instead of a fill ending at the planned point and a last step of ~CKPT_TAIL rows). Chunks of
+        server.chunk rows from where it starts reading; with server.decode_chunk, while other requests decode, a piece
+        of one (MIN_PIECE ≤ rows, the chunk's rest ≥ MIN_PIECE) — the chunk-end checkpoints only at a chunk's end, so the
+        same steps' worth as reading it whole; a planned checkpoint point (P146) ends the fill there — or, inside (a fill
+        of one prompt), is saved inside it (the fill then ends at the next planned point, if any). *opt* fill_more: the
+        piece after a marked fill reads at least to r.more_to (a decode_chunk cut below it raised; _open checked that
+        nothing else cuts below); a decode_chunk piece read alone whose next piece would end at a cut that stays less
+        than R (fill_more_rows) rows on ends R rows before that cut instead (CKPT_ALIGN down; ≥ MIN_PIECE rows, not
+        below more_to) when that end is marked (_open): the next piece reads the R rows, and the engine leaves out of
+        this fill what only that piece reads (DeepSeek-V4.1: its bounded replay's triangle — paid once, not twice)."""
         P = r.prompt
         c0 = r.pf
         A = self.align
@@ -938,12 +996,19 @@ class Scheduler:
                 c1 = r.cend
         if c0 < r.more_to and c1 < r.more_to:  # *opt* fill_more (the cut's rule above, at more_to)
             c1 = r.more_to if r.cend - r.more_to >= MIN_PIECE else r.cend
+        dcut = c1 < r.cend  # (a decode_chunk piece: ends before its chunk's end)
         # P146: the prompt's last row runs as a step of its own, after a checkpoint at len(P) − 1 — the same prompt sent
         # again (and a next turn that leaves the history at this prompt's end) restores there and runs that one row
         # (a checkpoint at the prompt's end can't serve it: its last row must run again for its logits)
         end1 = self.ck_n and len(P) >= 2 and c1 == len(P)
-        q = (len(P) - 1) - (len(P) - 1) % A  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1; the rows after it run
-        if end1 and q > c0:                  # as the last step — A 1: len(P) − 1)
+        q = self._end_ck(r)  # (CKPT_ALIGN: the largest aligned point ≤ len(P) − 1 − ck_back; the rows after it run
+        # server.checkpoint_last: a lone prompt's last piece reads its last row too, the checkpoint at len − 1 saved
+        # after it (ckpt_save_at) — no prompt log-probabilities (their rows are read step by step)
+        # (q = len − 1, or with CKPT_ALIGN > 1 the aligned point below it: the step's last rows past q — ck_back 0)
+        r.ck_after = q if last and end1 and self.ck_last and r.ck_back == 0 and q > c0 and r.lp is None else 0
+        if r.ck_after and inside and self.ck_in and any(c0 < d < q and d < len(P) - 1 for d in r.ck_plan):
+            r.ck_after = 0  # (server.checkpoint_inside first: the planned point saved inside a fill up to q)
+        if end1 and q > c0 and not r.ck_after:  # as the last step — A 1, ck_back 0: len(P) − 1)
             c1 = q
         # P146: a planned point inside the chunk or at its end: the fill ends there (a point is before the last row) —
         # server.checkpoint_inside: a point strictly inside the fill is saved inside it instead (the engine's fill_ckpt),
@@ -953,8 +1018,24 @@ class Scheduler:
         if inside and plan and self.ck_in and plan < c1 < len(P):
             ins, plan = plan, min((d for d in r.ck_plan if plan < d <= c1 and d < len(P) - 1), default=0)
         if plan:
-            c1, end1 = plan, False
+            c1, end1, r.ck_after = plan, False, 0
+        # *opt* fill_more: a decode_chunk piece whose next piece would end at a cut that stays (_cut: a planned point,
+        # the prompt-end point, its chunk's end) less than R rows on ends R rows before it instead, when that end is
+        # marked (_open) — the next piece reads exactly what the mark needs; no other piece moves
+        if last and dcut and not (plan or ins or end1) and self.more is not None and r.lp is None:
+            R = int(self.more())
+            e = self._cut(r, c1) if R > 0 else c1
+            if e - c1 < R:
+                x = e - R
+                x -= x % A
+                if x - c0 >= MIN_PIECE and x >= r.more_to and self._open(r, x, False, 0, 0):
+                    c1 = x
         return c0, c1, end1, plan, ins
+
+    def _end_ck(self, r):
+        """P146: the prompt-end checkpoint's point — len(P) − 1 − r.ck_back, down to CKPT_ALIGN"""
+        e = max(0, len(r.prompt) - 1 - r.ck_back)
+        return e - e % self.align
 
     def _chunk_end(self, r, c0):
         """the end of r's chunk that starts at c0: server.chunk (CHUNK_BIG) rows on, cut at CKPT_ALIGN (_piece's al)"""
@@ -971,7 +1052,7 @@ class Scheduler:
         P = r.prompt
         e = r.cend if r.cend is not None and r.cend > c0 else self._chunk_end(r, c0)
         if self.ck_n and len(P) >= 2 and e == len(P):
-            q = (len(P) - 1) - (len(P) - 1) % self.align
+            q = self._end_ck(r)
             if q > c0:
                 e = q
         return min([e] + [d for d in r.ck_plan if c0 < d <= e and d < len(P) - 1])
@@ -1002,7 +1083,7 @@ class Scheduler:
     def _prefill_chunk(self, r):
         """The next piece of r's prompt (_piece), read alone: a fill — or its last rows: the first token"""
         s, P = r.slot, r.prompt
-        c0, c1, end1, plan, ins = self._piece(r)
+        c0, c1, end1, plan, ins = self._piece(r, last=True)
         n = c1 - c0
         self._flush()
         if getattr(P, "media", None):  # image / video rows of this chunk: the tower's embeddings (server/media.py)
@@ -1030,10 +1111,12 @@ class Scheduler:
                 self.peek.sync()
             self._filled(r, c0, c1, end1, plan, time.time(), more)
             return
-        if end1:
+        if end1 and not r.ck_after:
             self._ck_take(s)  # P146: at len(P) − 1 (the prompt's rest was one row: no fill before it)
         if self.block:  # draft rounds: a plain step (its logits row gathered), the first token and the first drafts from it
             self.eng.step(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], False, [])
+            if r.ck_after:  # server.checkpoint_last: at len(P) − 1, before the first drafts write past the prompt
+                self._ck_take(s, q=r.ck_after)
             if r.lp is not None:  # (before the first drafts: a drafter may run through the step's buffers)
                 self._lp_rows(r, c0, c1, -1)
             self._gm_send([r])
@@ -1041,6 +1124,8 @@ class Scheduler:
         else:  # (the kernels of a LAST step are the binding's table, docs/iface.md §1.3)
             self._gm_send([r])
             t = self.eng.run(iface.LAST, P[c0:c1], list(range(c0, c1)), [s.i], [0, n], *self._args([r], [len(P)]))[0]
+            if r.ck_after:
+                self._ck_take(s, q=r.ck_after)
             if r.lp is not None:
                 self._lp_rows(r, c0, c1, -1)
         self._first(r, c0, c1, t)
@@ -1190,6 +1275,8 @@ class Scheduler:
 
     def _think(self, r, t):
         """Thinking budget / loop guard: t, or </think> in its place."""
+        if self.think_hdr is not None:
+            return self._think_hdr(r, t)
         if t == self.think_open and self._no_reopen(r):  # (think_answer) the answer block's opener instead
             if r.thinking:
                 r.thinking, r.forced = False, r.forced or "budget"
@@ -1198,6 +1285,9 @@ class Scheduler:
             if self.think_open is not None and r.think_pre:  # between blocks: only a thinking block counts
                 if t == self.think_open:
                     r.think_pre = False
+                elif r.force:  # (tool_choice) the answer would begin here: the call's forced opening in its place
+                    r.thinking, r.force_sub = False, True
+                    return r.force[0]
                 elif t in self.think_other:
                     r.thinking = False
             elif t == self.think_end:
@@ -1216,6 +1306,129 @@ class Scheduler:
                     t, r.thinking, r.forced = self.think_end, False, why
         return t
 
+    # ---- header mode (MODEL: chat.think_open a token sequence) -----------------------------------------------------
+    def _hdr_init(self, r):
+        """(submit) where r's reply starts: a thinking reply in the header its prompt's end leaves (hk0 = the longest
+        start of the thinking header the prompt ends with), any other inside a body; a forced opening that ended the
+        prompt (thinking off, no choice left) is placed"""
+        O, p = self.think_hdr, r.prompt
+        if r.thinking:
+            r.hk0 = max(k for k in range(len(O)) if k <= len(p) and list(p[len(p) - k:]) == list(O[:k]))
+            r.hk = r.hk0
+        else:
+            r.hk0, r.hk = 0, None
+        if r.prefix_out and r.fsel is None:
+            r.fplaced = True
+        if r.fplaced and r.one_call and r.stop_tok is None:
+            r.stop_tok = self.think_end
+
+    def _hdr_step(self, r, t):
+        """the header state after t (emitted or forced; nothing replaced here): hk follows the thinking header; its
+        whole header opens a thinking body (a thinking reply), a header that leaves it — or one written inside an
+        unclosed body, as its end token comes — a block of another kind (the thinking ends); think_end closes a body"""
+        O = self.think_hdr
+        r.htail = (r.htail + [t])[-len(O):]
+        k = r.hk
+        if t == self.think_end:  # a body (or a bare header) closed: the next header begins
+            if r.thinking and k is None:
+                r.think_pre = True
+            r.hk = 0
+        elif k is None:
+            if t == O[-1] and r.thinking:  # a header inside an unclosed body: what follows is the kind it names
+                n = len(O) - r.hk0
+                if r.htail[-n:] == list(O[-n:]):
+                    r.think_pre = False
+                else:
+                    r.thinking = False
+        elif k >= 0 and t == O[k]:
+            if k + 1 == len(O):
+                r.hk = None
+                if r.thinking:
+                    r.think_pre = False
+            else:
+                r.hk = k + 1
+        else:  # a header of another kind
+            r.thinking = False
+            r.hk = None if t == O[-1] else -1
+
+    def _think_hdr(self, r, t):
+        """(header mode) t, or the server's token in its place: inside a thinking body the budget's / loop guard's
+        think_end; in a header the answer header from the token where it parts from the thinking header (the server
+        closed the thinking, or its budget is spent: think_answer) or the call's opening from the token where the
+        reply's header leaves the thinking header (tool_choice forcing; its rest is forced next — force_rest); once the
+        forced opening's common tokens are placed, a token among the openings' (fsel)"""
+        O, k = self.think_hdr, r.hk
+        if r.fsel is not None and r.force is None:
+            t = self._fsel_take(r, t)
+        elif k is None:
+            if r.thinking and not r.think_pre and t != self.think_end and t != O[-1]:
+                r.n_think += 1
+                r.think_tok(t)
+                why = ("budget" if r.budget is not None and r.n_think >= r.budget else
+                       "loop" if self.loop_guard and r.looping() else None)
+                if why and t not in self.eos:
+                    t, r.forced = self.think_end, why  # (the step below: the body closed, the thinking ends)
+                    r.thinking = False
+                    r.think_pre = True
+        elif k >= 0 and t != self.think_end:
+            reopen = t == O[k] and k == self.ans_j and self._no_reopen(r)  # (a thinking header it may not write)
+            F = r.force
+            if (t != O[k] or reopen) and F is not None and list(F[:k]) == list(O[:k]) and \
+                    (k < len(F) or r.fsel is not None):
+                # the answer would begin here: the forced opening in its place (one that does not fit the header so far:
+                # after the next think_end)
+                r.force = None
+                if k < len(F):
+                    t, r.force_rest = F[k], list(F[k + 1:])
+                    r.fplaced = r.fsel is None
+                elif r.fsel is not None:  # (the common tokens are written already: the choice starts at t)
+                    t = self._fsel_take(r, t)
+            elif reopen:
+                if r.thinking:
+                    r.forced = r.forced or "budget"
+                t, r.force_rest = self.think_answer[k], list(self.think_answer[k + 1:])
+        self._hdr_step(r, t)
+        return t
+
+    def _fsel_take(self, r, t):
+        """(tool_choice among several openings, their common tokens placed) t if some opening's rest goes on with it,
+        else the first one's token; the openings that fit stay — their common tokens next are forced (all of the last
+        one left: placed)"""
+        alts = r.fsel
+        if not any(a[0] == t for a in alts):
+            t = alts[0][0]
+        alts = [a[1:] for a in alts if a[0] == t]
+        if alts and all(alts):
+            c = alts[0] if len(alts) == 1 else []
+            if len(alts) > 1:
+                while len(c) < min(map(len, alts)) and all(a[len(c)] == alts[0][len(c)] for a in alts):
+                    c.append(alts[0][len(c)])
+            if c:
+                r.force_rest = list(c)
+                alts = [a[len(c):] for a in alts]
+        if not alts or not all(alts):  # one opening placed in full
+            r.fsel, r.fplaced = None, True
+        else:
+            r.fsel = alts
+        return t
+
+    def _take_hdr(self, r):
+        """(header mode, _take) the tokens forced next: the rest of a placed opening / of the answer header, or a forced
+        opening after think_end (a body closed: the thinking's, or one of another kind when the reply's header could
+        not take the opening)"""
+        if r.force_rest is not None:
+            rest, r.force_rest = r.force_rest, None
+        elif r.force and r.last == self.think_end:
+            rest, r.force = list(r.force), None
+            r.thinking = False
+            r.fplaced = r.fsel is None
+        else:
+            return
+        if rest:
+            r.state, r.inj = "inject", rest
+            for x in rest:
+                self._hdr_step(r, x)
+
     def _deliver(self, r, t):
         """A new token t (not run yet): thinking budget / loop guard, tool_choice forcing, then out."""
         self._take(r, [t])
@@ -1232,15 +1445,31 @@ class Scheduler:
                 r.gm = None
             elif r.gm.done:
                 r.gm = None
-        elif r.gm_arm is not None and r.force is None and r.gm_arm.trig in out:
+        elif r.gm_arm is not None and r.force is None and r.gm_arm.trig in out and \
+                not (getattr(r.gm_arm, "outside_thinking", False) and r.thinking):
             # P808 auto: the model opened a call (the round's last token, _cap) → its rest under the call's grammar
+            # (a chat.call_trigger arm: not while the reply still thinks — the trigger is the round's last token, so
+            # r.thinking is the state it was drawn in)
             m = r.gm_arm.new()
             rest = out[out.index(r.gm_arm.trig) + 1:]
             if not m.accept(rest):
                 qlog.warn("grammar", f"#{r.id}: token(s) {rest} outside the call's grammar — this call is not constrained")
             elif not m.done:
                 r.gm = m
-        if r.force and not r.thinking and r.last == self.think_end:  # the call's opening follows </think> at once
+        if self.think_hdr is not None:  # (header mode) the tokens forced next; one call: think_end ends the reply
+            self._take_hdr(r)
+            self._emit(r, out)
+            if r.fplaced and r.one_call and r.stop_tok is None:
+                r.stop_tok = self.think_end
+            return
+        if r.force and r.force_sub:  # (think_open) the answer's first token is force[0]: the rest of the opening next
+            rest, r.force, r.force_sub = list(r.force[1:]), None, False
+            if rest:
+                r.state, r.inj = "inject", rest
+        elif r.force and r.last == self.think_end and (not r.thinking or self.think_open is not None):
+            # the call's opening follows </think> at once (think_open: the closed block ends the thinking — no other
+            # block before the call)
+            r.thinking = False
             r.state, r.inj, r.force = "inject", list(r.force), None
         self._emit(r, out)
 
@@ -1290,6 +1519,12 @@ class Scheduler:
         gm = self._gm(r)
         if gm and gm_rows < 1:
             return 1
+        hdr = self.think_hdr is not None
+        if hdr and ((r.fsel is not None and r.force is None) or
+                    (r.hk is not None and (r.force is not None or self._no_reopen(r)))):
+            return 1  # (header mode) a token drawn among the openings, or a header token the server may replace
+        if r.force and r.thinking and self.think_open is not None and r.think_pre:
+            return 1  # (tool_choice, think_open) the next token opens a thinking block or becomes the call's opening
         cap = max(1, min(r.max_tokens - r.n_out, self.ctx - len(r.slot.hist)))
         if gm:
             cap = min(cap, gm_rows)
@@ -1300,6 +1535,9 @@ class Scheduler:
                 cap = min(cap, r.loop_room())
         end = self.think_end if r.force and r.thinking else None
         reopen = self.think_open if self._no_reopen(r) else None  # (a draft that would be replaced: the round's last)
+        if hdr:  # (header mode: the next header's tokens may be replaced — each its own round, above)
+            end = self.think_end if r.force or self._no_reopen(r) else None
+            reopen = None
         trig = r.gm_arm.trig if r.gm_arm is not None and r.gm is None else None  # P808 auto: a call's opening
         gend = r.gm.end if gm else None  # P808: the call's end (auto: free text after it)
         for i, d in enumerate(drafts[:cap - 1]):

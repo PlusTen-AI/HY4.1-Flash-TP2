@@ -1,4 +1,4 @@
-// ihc.h — Hy4's identity hyper-connections (docs/model.md "iHC") with the numerics of vLLM's fused boundary
+// ihc.h — Hy4.1's (from HY4) identity hyper-connections (docs/model.md "iHC") with the numerics of vLLM's fused boundary
 // (vllm/csrc/hy_v4_ihc_kernels.cu, round_before_norm = false for the sublayer pres, true for the head), and the plain
 // RMSNorms of the post-norms (all-reduce + norm). Residual R [T, 4, 3072] bf16; runs replicated on both ranks (no TP).
 //
@@ -11,15 +11,15 @@
 #pragma once
 #include "core/common.h"
 
-namespace hy4 {
+namespace hy41 {
 struct IhcPolicy {  // the hyper-connection library's iHC policy (kernels/mhc/ihc_lib.h)
-  static constexpr int kHidden = hy4::kHidden;
-  static constexpr float kEps = hy4::kEps;
+  static constexpr int kHidden = hy41::kHidden;
+  static constexpr float kEps = hy41::kEps;
 };
-}  // namespace hy4
+}  // namespace hy41
 #include "kernels/mhc/ihc_lib.h"
 
-namespace hy4 {
+namespace hy41 {
 
 constexpr int kIhcSlices = ihclib::kSlices;  // 256-q slices of the 12288-long mixer rows
 using IhcW = ihclib::IhcW;
@@ -45,5 +45,18 @@ void ihc_pre_norm(const IhcW& w, bf16* R, const bf16* z, const bf16* zw, bf16* y
 // out [T, n] = RMSNorm_w(bf16(a + b)) (b == nullptr: x = a); n % 8 == 0, n ≤ 8192. sum_out (optional) = bf16(a + b).
 void rmsnorm(const bf16* a, const bf16* b, const bf16* w, int T, int n, float eps, bf16* out, bf16* sum_out,
              cudaStream_t s);
+// rmsnorm, and its output rows quantized by the official per-token FP8 rule (the DFly drafter's INT4 W4A8 input, P3211:
+// dlin_act / gemm_i4 act()'s ops on the stored bf16 values): q [T][ldq] e4m3, qs [T] — out / sum_out rmsnorm's bits,
+// q / qs dlin_act's bytes; a PDL trigger at entry. ldq % 8 == 0
+void rmsnorm_q8(const bf16* a, const bf16* b, const bf16* w, int T, int n, float eps, bf16* out, bf16* sum_out,
+                uint8_t* q, int ldq, float* qs, cudaStream_t s);
+// P3216 dfly_fuse2 (the DFly drafter): fused forms with rmsnorm's bits and dlin_act's bytes, a PDL trigger at entry —
+// rmsnorm_pair_q8: row t of q [T][ldq] / qs = dlin_act([left ; right]) with left = rmsnorm(L row lrow[t], lw) (lw null:
+// the row as stored), right = rmsnorm(R row rrow[t], rw) (lrow / rrow null: row t); n each half, q 2n a row.
+// rmsnorm2_q8: y = rmsnorm(a, w1) (stored when y non-null), then rmsnorm_q8(y, b, w2, …, out, sum_out, q, ldq, qs).
+void rmsnorm_pair_q8(const bf16* L, long ldl, const int* lrow, const bf16* lw, const bf16* R, long ldr, const int* rrow,
+                     const bf16* rw, int T, int n, float eps, uint8_t* q, int ldq, float* qs, cudaStream_t s);
+void rmsnorm2_q8(const bf16* a, const bf16* w1, bf16* y, const bf16* b, const bf16* w2, int T, int n, float eps,
+                 bf16* out, bf16* sum_out, uint8_t* q, int ldq, float* qs, cudaStream_t s);
 
-}  // namespace hy4
+}  // namespace hy41

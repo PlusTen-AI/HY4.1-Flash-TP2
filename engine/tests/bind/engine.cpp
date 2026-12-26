@@ -5,12 +5,12 @@
 // src/). Every rank makes the same calls (the server mirrors rank 0's to the others, positional arguments only); rank
 // 0's results are used.
 //
-// Kind table (iface 1 §1.3) — Hy4 keeps its 0.2.2 rule: the engine picks the kernels by the step's shape, not by the
+// Kind table (iface 1 §1.3) — Hy4.1 keeps HY4's rule: the engine picks the kernels by the step's shape, not by the
 // kind (model.cc step: dec_kind = a verify, or M == B). A verify step, or one row a sequence, is a decode step:
-// the decode chain at any M (attn_dec_step / exl3_dec_step on). Any other step runs the decode chain up to 64 rows and
-// the prefill kernels from 65 (kernels/attn: M ≤ 64 decode bits; kernels/exl3: the prefill paths from 65 rows). So
+// the decode chain at any M (attn_dec_step on). Any other step runs the decode chain up to 64 rows and the prefill
+// attention from 65 (kernels/attn: M ≤ 64 decode bits; the linears give the same bits at any M). So
 // PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
-// point before it) is a decode-bits row, as 0.2.2's scheduler ran it with checkpoints on. Because a row's bits follow
+// point before it) is a decode-bits row. Because a row's bits follow
 // the step's rows, server.prefill_pack (rows of several prompts in one step, §1.3) stays off for Hy4, as the optional
 // fill_ckpt / spec_round_copy (server.checkpoint_inside, decode.copy_shared) are not bound here.
 #include <c10/cuda/CUDAStream.h>
@@ -28,42 +28,55 @@
 #include "core/log.h"
 #include "iface_bind.h"
 #include "kernels/sample/sample.h"
+#include "model/dfly_len.h"
 #include "model/model.h"
 #include "model/patches.h"
 #include "spec_bind.h"
 
 namespace {
-std::unique_ptr<hy4::Engine> g_e;
+std::unique_ptr<hy41::Engine> g_e;
 
 // ---- sampling state (spec_bind.h) --------------------------------------------------------------------------------
-hy4::spb::Samp g_s;                // run()'s, sequences per call: logit_rows
-hy4::spb::Pens g_pen;              // per slot; cnt == nullptr until the slot's first pen_begin
-std::map<int, hy4::SpecSeq> g_sq;  // per slot: its speculative sequence
+hy41::spb::Samp g_s;                // run()'s, sequences per call: logit_rows
+hy41::spb::Pens g_pen;              // per slot; cnt == nullptr until the slot's first pen_begin
+std::map<int, hy41::SpecSeq> g_sq;  // per slot: its speculative sequence
 
 // ---- calls -----------------------------------------------------------------------------------------------------
+// [engram] form: "fp8" (1, the served default) | "bf16" (0); the environment's HY41_ENGRAM_FORM wins (tests)
+int engram_form(const std::string& v) {
+  const char* e = std::getenv("HY41_ENGRAM_FORM");
+  const std::string f = e && *e ? e : v.empty() ? "fp8" : v;
+  if (f == "fp8") return 1;
+  if (f == "bf16") return 0;
+  qlog::fail("init", "engram form %s (fp8 | bf16)", f.c_str());
+}
+
 void init(const std::string& model, const std::string& table, int rank, const std::string& head_ip, int slots, int ctx,
-          int max_rows, int logit_rows, int port, bool pool_warm) {
-  hy4::EngineCfg c;
+          int max_rows, int logit_rows, int port, bool pool_warm, const std::string& eform = "") {
+  hy41::EngineCfg c;
   c.model_dir = model, c.table = table, c.rank = rank, c.head_ip = head_ip, c.slots = slots, c.ctx = ctx;
   c.max_rows = std::max(max_rows, logit_rows), c.logit_rows = std::max(logit_rows, slots), c.port = port;
+  c.engram_form = engram_form(eform);
   (void)pool_warm;  // (the managed pool needs no warm-up room)
-  g_e = std::make_unique<hy4::Engine>(c);
+  g_e = std::make_unique<hy41::Engine>(c);
   g_s.init(c.logit_rows);
-  g_pen.init(slots, hy4::kVocab);
+  g_pen.init(slots, hy41::kVocab);
 }
 // iface 1 init(cfg) → facts (iface_bind.h). The pool and the drafter are the patches' (P125 kv_pool, draft_init):
-// cfg.pool / cfg.draft only checked; world 2 only (the model's TP2 layout); links (world > 2) and extra unused.
+// cfg.pool / cfg.draft only checked; world 2 only (the model's TP2 layout); links (world > 2) unused; extra
+// "engram_form" (server/model.py init_extra: [engram] form).
 py::dict init_cfg(const py::dict& d) {
-  const hy4::ifb::Cfg c = hy4::ifb::read_cfg(d);
+  const hy41::ifb::Cfg c = hy41::ifb::read_cfg(d);
   if (c.world != 2) qlog::fail("init", "world %d — this engine builds for 2 ranks (server/model.py WORLDS)", c.world);
   if (c.draft && c.draft_kind != "dfly") qlog::fail("init", "drafter %s (this engine: dfly)", c.draft_kind.c_str());
   {
     py::gil_scoped_release nogil;
-    init(c.model, c.table, c.rank, c.head_ip, c.slots, int(c.ctx), c.max_rows, c.logit_rows, c.port, c.pool);
+    init(c.model, c.table, c.rank, c.head_ip, c.slots, int(c.ctx), c.max_rows, c.logit_rows, c.port, c.pool,
+         c.get("engram_form"));
   }
   // verify_rows: a copy round's rows of one sequence (the penalty kernels count ≤ kPenMaxX extra tokens a row)
-  py::dict f = hy4::ifb::facts(c.world, hy4::kVocab, std::min(g_e->cfg().logit_rows, hy4::kPenMaxX + 1),
-                               hy4::kDflyBlock - 1);
+  py::dict f = hy41::ifb::facts(c.world, hy41::kVocab, std::min(g_e->cfg().logit_rows, hy41::kPenMaxX + 1),
+                               hy41::kDflyBlock - 1);
   f["drafter"] = "dfly";
   return f;
 }
@@ -75,7 +88,7 @@ void engine_close() {
   g_e.reset();
 }
 
-torch::Tensor rows_out(const float* lg, int R) { return hy4::spb::rows_out(lg, R, hy4::kVocab, g_e->stream()); }
+torch::Tensor rows_out(const float* lg, int R) { return hy41::spb::rows_out(lg, R, hy41::kVocab, g_e->stream()); }
 
 torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                    const std::vector<int>& seq_start, bool all_logits, const std::vector<int>& rows) {
@@ -86,8 +99,8 @@ torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, con
 // iface 1 step: kind VERIFY = a verify step (test_verify), the others the shape rule (the kind table above)
 torch::Tensor step_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
-  hy4::ifb::check_kind(kind, hy4::ifb::kStepKinds, "step");
-  if (kind != hy4::kVerify) return step(ids, pos, slot, ss, all_logits, rows);
+  hy41::ifb::check_kind(kind, hy41::ifb::kStepKinds, "step");
+  if (kind != hy41::kVerify) return step(ids, pos, slot, ss, all_logits, rows);
   g_e->test_verify(true);
   try {
     torch::Tensor t = step(ids, pos, slot, ss, all_logits, rows);
@@ -110,7 +123,7 @@ void fill(const std::vector<int>& ids, const std::vector<int>& pos, const std::v
 void fill_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
             const std::vector<int>& ss, const std::vector<int>& nxt) {
   (void)nxt;
-  hy4::ifb::check_kind(kind, hy4::ifb::kFillKinds, "fill");
+  hy41::ifb::check_kind(kind, hy41::ifb::kFillKinds, "fill");
   fill(ids, pos, slot, ss);
 }
 
@@ -128,7 +141,7 @@ std::vector<int> run(const std::vector<int>& ids, const std::vector<int>& pos, c
   for (int x : slot) g_sq.erase(x);
   float* lg = const_cast<float*>(g_e->step(ids, pos, slot, seq_start, false));
   const bool pen = g_s.put(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, s);
-  return g_s.draw(lg, B, hy4::kVocab, pen, s);
+  return g_s.draw(lg, B, hy41::kVocab, pen, s);
 }
 
 // iface 1 run (LAST / DECODE): the shape rule, then the sampling as run()
@@ -138,7 +151,7 @@ std::vector<int> run_k(int kind, const std::vector<int>& ids, const std::vector<
                        const std::vector<int64_t>& seed, const std::vector<int64_t>& ctr,
                        const std::vector<double>& rep, const std::vector<double>& freq,
                        const std::vector<double>& pres) {
-  hy4::ifb::check_kind(kind, hy4::ifb::kRunKinds, "run");
+  hy41::ifb::check_kind(kind, hy41::ifb::kRunKinds, "run");
   return run(ids, pos, slot, ss, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres);
 }
 
@@ -148,19 +161,19 @@ void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, pro
 void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, g_e->stream()); }
 
 // ---- DFly2 (model/dfly.cc; model.h SpecSeq) ----------------------------------------------------------------------
-std::vector<hy4::SpecSeq*> seqs_of(const std::vector<int>& slots) { return hy4::spb::seqs_of(g_sq, slots); }
+std::vector<hy41::SpecSeq*> seqs_of(const std::vector<int>& slots) { return hy41::spb::seqs_of(g_sq, slots); }
 // the first token from the last step's logits row lrow (counter = its position); draft: the drafts from that row at once
 int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double top_p, double min_p, double rep,
                double freq, double pres, bool draft) {
-  g_sq[slot] = hy4::spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "spec");
-  hy4::SpecSeq& r = g_sq[slot];
+  g_sq[slot] = hy41::spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "spec");
+  hy41::SpecSeq& r = g_sq[slot];
   const int tok = g_e->spec_first(r, lrow);
   if (draft) g_e->spec_draft({&r});
   return tok;
 }
 void spec_draft(const std::vector<int>& slots) { g_e->spec_draft(seqs_of(slots)); }
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
-  auto v = hy4::spb::round_seqs(g_sq, slots, caps, hy4::spb::kCapsKeep);
+  auto v = hy41::spb::round_seqs(g_sq, slots, caps, hy41::spb::kCapsKeep);
   return g_e->spec_round(v, draft_next);
 }
 std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
@@ -173,13 +186,13 @@ torch::Tensor spec_logits() {
   const float* lg = g_e->spec_logits(&R);
   return rows_out(lg, R);
 }
-torch::Tensor draft_logits() {  // the last drafting's [5 · B, V] (draft-major)
+torch::Tensor draft_logits() {  // the last drafting's [drafts · B, V] (draft-major)
   int R = 0;
   const float* lg = g_e->draft_logits(&R);
   return rows_out(lg, R);
 }
 std::map<std::string, double> spec_stats(bool reset) {
-  const hy4::SpecStats s = g_e->spec_stats(reset);
+  const hy41::SpecStats s = g_e->spec_stats(reset);
   return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
           {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
           {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
@@ -191,7 +204,7 @@ void sync_device() {
 }
 std::vector<std::tuple<std::string, int, double, long>> prof() {
   std::vector<std::tuple<std::string, int, double, long>> out;
-  for (auto& p : hy4::prof_take()) out.emplace_back(p.what, p.line, p.ms, p.n);
+  for (auto& p : hy41::prof_take()) out.emplace_back(p.what, p.line, p.ms, p.n);
   return out;
 }
 void reset(int slot) {
@@ -204,7 +217,7 @@ void reset(int slot) {
 // all-logits step, every slot together, and with DFly a greedy and a sampled round over every slot), then every slot
 // reset. Same calls on every rank.
 void warm_up() {
-  const hy4::EngineCfg& c = g_e->cfg();
+  const hy41::EngineCfg& c = g_e->cfg();
   const int S = c.slots, LR = c.logit_rows, R = std::max(1, std::min(c.max_rows, c.ctx - 2 * LR - 64));
   auto ids = [](int n, int o) {
     std::vector<int> v(n);
@@ -233,7 +246,7 @@ void warm_up() {
   std::vector<int> tk(S), ps(S), sl(S), st(S + 1);
   for (int s = 0; s < S; s++) tk[s] = 1000 + s, ps[s] = s ? 0 : p, sl[s] = s, st[s + 1] = s + 1;
   g_e->step(tk, ps, sl, st, false);
-  if (g_e->dfly() && LR >= hy4::kDflyBlock * S) {
+  if (g_e->dfly() && LR >= hy41::kDflyBlock * S) {
     for (int s = 0; s < S; s++) spec_begin(s, 0.0, s + 1, s, 0, 1.0, 0.0, 1.0, 0.0, 0.0, true);
     std::vector<int> all(S);
     for (int s = 0; s < S; s++) all[s] = s;
@@ -250,26 +263,35 @@ size_t kv_pool_init(double reserve_gib, double max_gib, bool warm) {
   return g_e->kv_pool_init(reserve_gib, max_gib);
 }
 
-// iface 1 draft_init(kind, args) → facts: the DFly2 drafter (model.dfly_layers.*) on every rank. args (server/model.py
-// draft_args): "gate" (P803's threshold) and "head" (P3203's draft head file) — the engine reads them as HY4_DFLY_GATE /
-// HY4_DFLY_HEAD (a key left out keeps the environment's / the default)
+// iface 1 draft_init(kind, args) → facts: the DFly2.1 drafter (model.dfly_layers.*) on every rank. args (server/model.py
+// draft_args, the same on every rank): "round_cost" + "rmax" (drafter rule ①: ms of a round by B sequences and R verify
+// rows, flattened [B][rmax + 1] → spec_round_cost, a collective — model/dfly_len.h picks each round's rows by it; left
+// out: none), "calib" (the confidence's calibration, x / y pairs → spec_calib; left out: none), "gate" (the no-table
+// threshold on Π σ(conf)) — the engine reads it as HY41_DFLY_GATE (left out: the environment's / the default)
 py::dict draft_init(const std::string& kind, const py::dict& args) {
   if (kind != "dfly") qlog::fail("engine", "draft_init: drafter %s (this engine: dfly)", kind.c_str());
+  std::vector<float> cost, cal;
+  int rmax = 0;
   for (const auto& kv : args) {
     const std::string k = kv.first.cast<std::string>();
-    std::string v;
-    if (k == "gate") v = std::to_string(kv.second.cast<double>());
-    else if (k == "head") v = kv.second.cast<std::string>();
+    if (k == "gate") setenv("HY41_DFLY_GATE", std::to_string(kv.second.cast<double>()).c_str(), 1);
+    else if (k == "round_cost") cost = kv.second.cast<std::vector<float>>();
+    else if (k == "rmax") rmax = kv.second.cast<int>();
+    else if (k == "calib") cal = kv.second.cast<std::vector<float>>();
     else qlog::fail("engine", "draft_init: unknown argument %s", k.c_str());
-    if (!v.empty()) setenv(k == "gate" ? "HY4_DFLY_GATE" : "HY4_DFLY_HEAD", v.c_str(), 1);
   }
+  if (!cost.empty() && (rmax < 1 || cost.size() % size_t(rmax + 1)))
+    qlog::fail("engine", "draft_init: round_cost of %zu values, not B rows of rmax %d + 1", cost.size(), rmax);
   {
     py::gil_scoped_release nogil;
     g_e->dfly_init();
+    g_e->spec_round_cost(cost, rmax);  // (empty: none — both ranks alike)
+    g_e->spec_calib(cal);              // (empty: none)
   }
   py::dict f;
-  f["drafts"] = hy4::kDflyBlock - 1;
+  f["drafts"] = hy41::kDflyBlock - 1;
   f["drafter"] = "dfly";
+  f["rmax"] = cost.empty() ? 0 : rmax;
   return f;
 }
 
@@ -280,24 +302,24 @@ std::vector<torch::Tensor> taps(const std::vector<int>& layers) {
   const long n = g_e->ntaps();
   std::vector<int> ls = layers;
   if (ls.empty())
-    for (int i = 0; i < hy4::kLayers; i++) ls.push_back(i);
+    for (int i = 0; i < hy41::kLayers; i++) ls.push_back(i);
   const long Ln = long(ls.size());
   auto bf = torch::dtype(torch::kBFloat16).device(torch::kCUDA);
   auto i32 = torch::dtype(torch::kInt32).device(torch::kCUDA);
-  auto r = torch::empty({Ln, n, 4, hy4::kHidden}, bf), a = torch::empty({Ln, n, hy4::kHidden}, bf);
-  auto f = torch::empty({Ln, n, hy4::kHidden}, bf), rt = torch::empty({Ln, n, hy4::kTopK}, i32);
-  const size_t R = size_t(n) * hy4::kHcDim, H = size_t(n) * hy4::kHidden, K = size_t(n) * hy4::kTopK;
+  auto r = torch::empty({Ln, n, 4, hy41::kHidden}, bf), a = torch::empty({Ln, n, hy41::kHidden}, bf);
+  auto f = torch::empty({Ln, n, hy41::kHidden}, bf), rt = torch::empty({Ln, n, hy41::kTopK}, i32);
+  const size_t R = size_t(n) * hy41::kHcDim, H = size_t(n) * hy41::kHidden, K = size_t(n) * hy41::kTopK;
   for (long j = 0; j < Ln; j++) {
     const size_t L = size_t(ls[j]);
-    cudaMemcpy((hy4::bf16*)r.data_ptr() + j * R, g_e->tap_resid() + L * R, R * 2, cudaMemcpyDeviceToDevice);
-    cudaMemcpy((hy4::bf16*)a.data_ptr() + j * H, g_e->tap_attn() + L * H, H * 2, cudaMemcpyDeviceToDevice);
-    cudaMemcpy((hy4::bf16*)f.data_ptr() + j * H, g_e->tap_ffn() + L * H, H * 2, cudaMemcpyDeviceToDevice);
+    cudaMemcpy((hy41::bf16*)r.data_ptr() + j * R, g_e->tap_resid() + L * R, R * 2, cudaMemcpyDeviceToDevice);
+    cudaMemcpy((hy41::bf16*)a.data_ptr() + j * H, g_e->tap_attn() + L * H, H * 2, cudaMemcpyDeviceToDevice);
+    cudaMemcpy((hy41::bf16*)f.data_ptr() + j * H, g_e->tap_ffn() + L * H, H * 2, cudaMemcpyDeviceToDevice);
     cudaMemcpy(rt.data_ptr<int>() + j * K, g_e->tap_route() + L * K, K * 4, cudaMemcpyDeviceToDevice);
   }
-  auto e = torch::empty({4, n, 4, hy4::kHidden}, bf), sel = torch::empty({12, n, hy4::kIdxTop}, i32);
-  auto h = torch::empty({n, hy4::kHidden}, bf);
+  auto e = torch::empty({4, n, 4, hy41::kHidden}, bf), sel = torch::empty({12, n, hy41::kIdxTop}, i32);
+  auto h = torch::empty({n, hy41::kHidden}, bf);
   cudaMemcpy(e.data_ptr(), g_e->tap_engram(), 4 * R * 2, cudaMemcpyDeviceToDevice);
-  cudaMemcpy(sel.data_ptr(), g_e->tap_sel(), size_t(12) * n * hy4::kIdxTop * 4, cudaMemcpyDeviceToDevice);
+  cudaMemcpy(sel.data_ptr(), g_e->tap_sel(), size_t(12) * n * hy41::kIdxTop * 4, cudaMemcpyDeviceToDevice);
   cudaMemcpy(h.data_ptr(), g_e->tap_hidden(), H * 2, cudaMemcpyDeviceToDevice);
   return {r, a, f, rt, e, sel, h};
 }
@@ -305,6 +327,24 @@ std::vector<torch::Tensor> taps(const std::vector<int>& layers) {
 
 // Engine work runs without the GIL (arguments are converted before, results after), so the server's HTTP threads keep
 // reading bodies and streaming while a step, a prompt chunk or the load is in flight. Nothing here calls into Python.
+// ---- images (model/vision.h; server/media.py feed / place): every call mirrored (the pixels travel in the call; the
+// replicated tower gives the same bits on both ranks) ---------------------------------------------------------------
+hy41::Vision& tower() {
+  if (!g_e->vision()) qlog::fail("vision", "this engine has no vision tower (the tensor table does not place vit.*)");
+  return *g_e->vision();
+}
+// one picture, uint8 [H, W, 3] on the cpu (server/media.py Item.pixels: H, W multiples of 32) → the tower's rows
+// [R][3072] (held until the next encode); returns R
+int vision_encode(torch::Tensor px) {
+  TORCH_CHECK(px.device().is_cpu() && px.dtype() == torch::kUInt8 && px.dim() == 3 && px.size(2) == 3,
+              "vision_encode: pixels uint8 [H, W, 3] on the cpu");
+  const torch::Tensor c = px.contiguous();
+  hy41::Vision& v = tower();
+  py::gil_scoped_release nogil;
+  v.encode(c.data_ptr<uint8_t>(), int(c.size(0)), int(c.size(1)));
+  return v.out_rows();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   using nogil = py::call_guard<py::gil_scoped_release>;
   // ---- iface 1 (common/docs/iface.md §1.2; registered first: the pre-iface forms below are overloads) ----------------
@@ -334,6 +374,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, py::arg("slot"), py::arg("token"));
   m.def("spec_drafts", [](int s) { return g_sq.at(s).drafts; });
   m.def("spec_conf", [](int s) { return g_sq.at(s).conf; });  // per draft: the confidence head's logit (or empty)
+  m.def("spec_qp", [](int s) {  // conc_prof [calib]: per pending draft σ(conf) — the verify rule's per-draft estimate
+    std::vector<float> v;
+    for (float c : g_sq.at(s).conf) v.push_back(hy41::dfly_sigm(c));
+    return v;
+  });
   m.def("spec_verified", []() { return g_e->spec_verified(); });
   m.def("spec_stats", &spec_stats, py::arg("reset") = true);
   // P146 prefix_ckpt (model.h): n buffers all slots share; a restored or shared slot's speculative sequence starts again
@@ -361,10 +406,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("mem_free", []() { return g_e->mem_free_gib(); }, nogil());  // [rank0, rank1] MemAvailable GiB (collective)
   m.def("history", [](int s) { return g_e->history(s); });
   m.def("set_history", [](int s, int n) { g_sq.erase(s), g_e->set_history(s, n); });
-  m.def("patch", [](const std::string& n, bool on) { hy4::patch::set(n, on); });  // tests: A / B in one process
-  m.def("patch_on", [](const std::string& n) { return hy4::patch::on(n); });
+  m.def("patch", [](const std::string& n, bool on) { hy41::patch::set(n, on); });  // tests: A / B in one process
+  m.def("patch_on", [](const std::string& n) { return hy41::patch::on(n); });
+  // tests (pf_timeline's patch arms): FNV-1a 64 of the last step's head inputs (R, the FFN output, post weights) of
+  // rows 0 … rows − 1, 16 hex digits — the same bits print the same
+  m.def("hidden_hash", [](int rows) {
+    py::gil_scoped_release rel;
+    return g_e->hidden_hash(rows);
+  }, py::arg("rows"));
   m.def("sync", &sync_device);
-  m.def("sync_mode", [](int x) { hy4::set_sync_mode(x); });
+  m.def("sync_mode", [](int x) { hy41::set_sync_mode(x); });
   m.def("prof", &prof);
   m.def("spec_logits", &spec_logits, nogil());
   m.def("spec_pos", [](int s) { return g_sq.at(s).pos; });
@@ -373,7 +424,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // pre-iface forms (engine/tests: gate, step_prof, conc_prof, …): init(model, table, rank, head_ip, slots, ctx,
   // max_rows, logit_rows, port), step / fill / run without a kind (the shape rule), dfly_init()
   m.def("init", &init, py::arg("model"), py::arg("table"), py::arg("rank"), py::arg("head_ip"), py::arg("slots"),
-        py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false, nogil());
+        py::arg("ctx"), py::arg("max_rows"), py::arg("logit_rows"), py::arg("port"), py::arg("pool_warm") = false,
+        py::arg("engram_form") = std::string(), nogil());
   m.def("step", &step, py::arg("ids"), py::arg("pos"), py::arg("slot"), py::arg("seq_start"), py::arg("all_logits"),
         py::arg("rows") = std::vector<int>{}, nogil());
   m.def("fill", &fill, nogil());
@@ -400,10 +452,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return out;
   });
   m.def("draft_logits", &draft_logits, nogil());
+  // images (server/media.py): vision_encode → the tower's rows; vision_stage(r0, n, d0): rows r0 … of them to staging rows
+  // d0 …; set_input_embeds(rows): the next step's rows that take the staging rows; set_mrope(slot, pos3, delta)
+  m.def("vision_encode", &vision_encode, py::arg("pixels"));
+  m.def("vision_stage", [](int r0, int n, int d0) { tower().stage(r0, n, d0); }, py::arg("r0"), py::arg("n"),
+        py::arg("d0"), nogil());
+  m.def("set_input_embeds", [](const std::vector<int>& rows) { g_e->set_input_embeds(rows); }, py::arg("rows"), nogil());
+  m.def("set_mrope", [](int s, const std::vector<int>& pos3, int delta) { g_e->set_mrope(s, pos3, delta); },
+        py::arg("slot"), py::arg("pos3"), py::arg("delta"), nogil());
+  m.def("vision_rows", [] { return g_e->vision() ? g_e->vision()->out_rows() : 0; });
   // test: greedy drafts at anchor (last, pos) of slot from its kept source (the last row of its last step, position
-  // pos − 1) → the 5 drafts
+  // pos − 1) → the drafts
   m.def("draft_at", [](int s, int last, int pos) {
-    hy4::SpecSeq q;
+    hy41::SpecSeq q;
     q.slot = s, q.last = last, q.pos = pos, q.src_ok = true;
     g_e->spec_draft({&q});
     return q.drafts;

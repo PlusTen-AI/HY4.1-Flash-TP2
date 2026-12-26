@@ -1,10 +1,12 @@
 // engram.cu — embedding, n-gram hash, Engram lookup + head norm, gated update (contract: engram.h).
 #include "kernels/engram/engram.h"
 
-#include "core/log.h"
-#include "kernels/expert/fmt_exl3.cuh"
+#include <type_traits>
+#include <vector>
 
-namespace hy4 {
+#include "core/log.h"
+
+namespace hy41 {
 namespace {
 
 __device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -13,7 +15,7 @@ __device__ __forceinline__ float fold32(float v) {
   for (int off = 16; off > 0; off >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, off));
   return v;
 }
-__device__ __forceinline__ void unpack8(const uint4& u, float (&f)[8]) {
+__device__ __forceinline__ void unpack8(const uint4& u, float (&f)[8]) {  // 8 bf16 → fp32 (exact, subnormals too)
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
   for (int i = 0; i < 4; i++) {
@@ -21,13 +23,18 @@ __device__ __forceinline__ void unpack8(const uint4& u, float (&f)[8]) {
     f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
   }
 }
-__device__ __forceinline__ void unpack8h(const uint4& u, float (&f)[8]) {
+__device__ __forceinline__ void unpack8h(const uint4& u, float (&f)[8]) {  // 8 fp16 → fp32
   const uint32_t w[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
   for (int i = 0; i < 4; i++) {
     const float2 p = __half22float2(*reinterpret_cast<const half2*>(&w[i]));
     f[2 * i] = p.x, f[2 * i + 1] = p.y;
   }
+}
+template <typename W>
+__device__ __forceinline__ void unpackw(const uint4& u, float (&f)[8]) {
+  if constexpr (std::is_same<W, half>::value) unpack8h(u, f);
+  else unpack8(u, f);
 }
 __device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
   uint32_t w[4];
@@ -38,42 +45,16 @@ __device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
   return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-// ---- embedding: grid (T, 12), 256 threads (one per element of the group) ----
-__global__ void __launch_bounds__(256) k_embed(const uint16_t* __restrict__ tr, const half* __restrict__ signs,
-                                               const int* __restrict__ ids, bf16* __restrict__ R,
-                                               half* __restrict__ e16) {
-  const int t = blockIdx.x, g = blockIdx.y, i = threadIdx.x;
-  __shared__ uint16_t w[98];  // scale + 96 words + 1 zero word (the last symbol's second byte)
-  __shared__ float v[256];
-  const uint16_t* row = tr + size_t(ids[t]) * kEmbedWords + g * 97;
-  if (i < 97) w[i] = row[i];
-  if (i == 97) w[97] = 0;
-  __syncthreads();
-  const uint8_t* b = reinterpret_cast<const uint8_t*>(w + 1);
-  auto sym = [&](int j) -> uint32_t {
-    const int bit = 6 * j, by = bit >> 3;
-    return ((uint32_t(b[by]) | (uint32_t(b[by + 1]) << 8)) >> (bit & 7)) & 63u;
-  };
-  const uint32_t st = (sym(i) | (sym((i + 255) & 255) << 6) | (sym((i + 254) & 255) << 12)) & 0xffffu;
-  const float scale = __half2float(__ushort_as_half(w[0]));
-  v[i] = __fmul_rn(__half2float(exl3::mul1(st)), scale);
-  for (int s = 1; s < 256; s <<= 1) {
-    __syncthreads();
-    const float lo = v[i & ~s], hi = v[i | s];
-    const float nv = (i & s) ? __fsub_rn(lo, hi) : __fadd_rn(lo, hi);
-    __syncthreads();
-    v[i] = nv;
-  }
-  const float x = __fmul_rn(__fmul_rn(v[i], 0.0625f), __half2float(signs[g * 256 + i]));
-  const half e = __float2half_rn(x);
-  const bf16 o = __float2bfloat16_rn(__half2float(e));
-  const size_t h = size_t(g) * 256 + i;
-  if (e16) e16[size_t(t) * kHidden + h] = e;
+// ---- embedding: grid T, 384 threads (8 bf16 each) ----
+__global__ void __launch_bounds__(384) k_embed(const bf16* __restrict__ table, const int* __restrict__ ids,
+                                               bf16* __restrict__ R) {
+  const int t = blockIdx.x, h = threadIdx.x * 8;
+  const uint4 v = *reinterpret_cast<const uint4*>(table + size_t(ids[t]) * kHidden + h);
 #pragma unroll
-  for (int j = 0; j < 4; j++) R[(size_t(t) * 4 + j) * kHidden + h] = o;
+  for (int j = 0; j < 4; j++) *reinterpret_cast<uint4*>(R + (size_t(t) * 4 + j) * kHidden + h) = v;
 }
 
-// ---- hash: one thread a (token, layer, column); the int64 modulo is the cost ----
+// ---- hash: one thread a (token, layer, column); the int64 modulo is the cost (HY4's kernel) ----
 __global__ void k_hash(const int* __restrict__ tm, const int64_t* __restrict__ par, int pad_c,
                        const int* __restrict__ ids, int T, const int* __restrict__ starts, int nreq,
                        const int* __restrict__ look, int* __restrict__ out) {
@@ -89,7 +70,7 @@ __global__ void k_hash(const int* __restrict__ tm, const int64_t* __restrict__ p
   const int r = lo, i = t - starts[r];
   const int own = ids[t];
   int* dst = out + (size_t(l) * T + t) * 16 + k;
-  if (own < 0 || own >= kVocab || own == kPad) {
+  if (own < 0 || own >= kVocab || own == kPad || own == kImagePad) {  // (vLLM engram.py skip_ids: pad, image pad)
     *dst = -1;
     return;
   }
@@ -109,42 +90,35 @@ __global__ void k_hash(const int* __restrict__ tm, const int64_t* __restrict__ p
 }
 
 // ---- lookup + head norm: grid T, 8 warps (one head each) ----
-__global__ void __launch_bounds__(256) k_lookup(const uint16_t* __restrict__ rows, int64_t row0, int64_t row1,
-                                                const half* __restrict__ hb, const half* __restrict__ hn,
-                                                const int* __restrict__ hashes, int rank, bf16* __restrict__ X,
-                                                half* __restrict__ rows_out) {
+template <int FORM>
+__global__ void __launch_bounds__(256) k_lookup(const void* __restrict__ rows, const bf16* __restrict__ scale,
+                                                int64_t row0, int64_t row1, const bf16* __restrict__ hn,
+                                                const int* __restrict__ hashes, int rank, bf16* __restrict__ X) {
   const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, k = rank * 8 + warp;
-  __shared__ uint16_t sm[8][50];
   const int64_t bk = hashes[t * 16 + k];
   const bool found = bk >= row0 && bk < row1;
-  if (found) {
-    const uint16_t* src = rows + size_t(bk - row0) * kEngramWords;
-    sm[warp][lane] = src[lane];
-    if (lane + 32 < kEngramWords) sm[warp][lane + 32] = src[lane + 32];
-  }
-  __syncwarp();
-  const uint8_t* b = reinterpret_cast<const uint8_t*>(&sm[warp][1]);
-  const float scale = found ? __half2float(__ushort_as_half(sm[warp][0])) : 0.f;
+  const size_t r = found ? size_t(bk - row0) : 0;
+  const float sc = FORM == kEngramFp8 && found ? __bfloat162float(scale[r]) : 0.f;
   float x[3], sq = 0.f;
 #pragma unroll
   for (int u = 0; u < 3; u++) {
     const int i = lane + 32 * u;
     x[u] = 0.f;
     if (found) {
-      const uint32_t st = uint32_t(b[i]) | (uint32_t(b[(i + 95) % 96]) << 8);
-      const float v = __fadd_rn(__fmul_rn(__half2float(exl3::mul1(st)), scale), __half2float(hb[k * 96 + i]));
-      x[u] = __half2float(__float2half_rn(v));
+      if constexpr (FORM == kEngramFp8)
+        x[u] = __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(rows)[r * kEngramDim + i]), sc);
+      else
+        x[u] = __bfloat162float(static_cast<const bf16*>(rows)[r * kEngramDim + i]);
     }
-    if (rows_out) rows_out[(size_t(t) * 8 + warp) * 96 + i] = __float2half_rn(x[u]);
     sq = fmaf(x[u], x[u], sq);
   }
   sq = fold32(sq);
-  const float r = rsqrtf(__fadd_rn(__fdiv_rn(sq, 96.f), kEngramEps));
+  const float rs = rsqrtf(__fadd_rn(__fdiv_rn(sq, 96.f), kEngramEps));
 #pragma unroll
   for (int u = 0; u < 3; u++) {
     const int i = lane + 32 * u;
-    X[size_t(t) * kEngramRankK + warp * 96 + i] =
-        __float2bfloat16_rn(__fmul_rn(__fmul_rn(x[u], r), __half2float(hn[k * 96 + i])));
+    X[size_t(t) * kEngramRankK + warp * kEngramDim + i] =
+        __float2bfloat16_rn(__fmul_rn(__fmul_rn(x[u], rs), __bfloat162float(hn[warp * kEngramDim + i])));
   }
 }
 
@@ -169,10 +143,15 @@ __device__ __forceinline__ void block_sum(float (&v)[N], float (*red)[12]) {
   }
 }
 
-__global__ void __launch_bounds__(384) k_update(const half* __restrict__ nk, const half* __restrict__ nq,
-                                                const half* __restrict__ bs, const bf16* __restrict__ gamma,
+// W: the weight type of norm_key / norm_query / per-hc scales — bf16 (Hy4.1, as stored) or half (HY4's instance).
+// POST (P2802 engram_post): the previous FFN's iHC post step on the loaded rows first — R'_c = bf16(fmaf(post_c, y, R_c))
+// (kernels/mhc ihc_lib post_elems' operations), y [T][3072], post [T][4]: plain pointers (written by earlier kernels)
+template <typename W, bool POST = false>
+__global__ void __launch_bounds__(384) k_update(const W* __restrict__ nk, const W* __restrict__ nq,
+                                                const W* __restrict__ bs, const bf16* __restrict__ gamma,
                                                 bf16* __restrict__ R, const bf16* __restrict__ P,
-                                                const int* __restrict__ hashes) {
+                                                const int* __restrict__ hashes, const bf16* y = nullptr,
+                                                const float* post = nullptr) {
   const int t = blockIdx.x, h = threadIdx.x * 8;
   __shared__ float red[9][12];
   __shared__ int live_s;
@@ -189,6 +168,16 @@ __global__ void __launch_bounds__(384) k_update(const half* __restrict__ nk, con
   for (int c = 0; c < 4; c++) {
     unpack8(*reinterpret_cast<const uint4*>(pt + c * kHidden + h), k[c]);
     unpack8(*reinterpret_cast<const uint4*>(rt + c * kHidden + h), q[c]);
+  }
+  if constexpr (POST) {
+    float yy[8];
+    unpack8(*reinterpret_cast<const uint4*>(y + size_t(t) * kHidden + h), yy);
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      const float p = post[t * 4 + c];
+#pragma unroll
+      for (int e = 0; e < 8; e++) q[c][e] = rbf(fmaf(p, yy[e], q[c][e]));
+    }
   }
   float ss[9];
 #pragma unroll
@@ -210,8 +199,8 @@ __global__ void __launch_bounds__(384) k_update(const half* __restrict__ nk, con
 #pragma unroll
   for (int c = 0; c < 4; c++) {
     float wk[8], wq[8];
-    unpack8h(*reinterpret_cast<const uint4*>(nk + c * kHidden + h), wk);
-    unpack8h(*reinterpret_cast<const uint4*>(nq + c * kHidden + h), wq);
+    unpackw<W>(*reinterpret_cast<const uint4*>(nk + c * kHidden + h), wk);
+    unpackw<W>(*reinterpret_cast<const uint4*>(nq + c * kHidden + h), wq);
     d[c] = 0.f;
 #pragma unroll
     for (int e = 0; e < 8; e++) {
@@ -233,7 +222,7 @@ __global__ void __launch_bounds__(384) k_update(const half* __restrict__ nk, con
     const float sg = dot > 0.f ? 1.f : (dot < 0.f ? -1.f : 0.f);
     const float g = rbf(__fdiv_rn(1.f, __fadd_rn(1.f, expf(-__fmul_rn(sg, mag)))));
     float sc[8], o[8];
-    unpack8h(*reinterpret_cast<const uint4*>(bs + c * kHidden + h), sc);
+    unpackw<W>(*reinterpret_cast<const uint4*>(bs + c * kHidden + h), sc);
 #pragma unroll
     for (int e = 0; e < 8; e++) {
       const float sig = __fmul_rn(__fmul_rn(gm[e], v[e]), rs[8]);
@@ -246,23 +235,26 @@ __global__ void __launch_bounds__(384) k_update(const half* __restrict__ nk, con
 
 }  // namespace
 
-void embed(const uint16_t* trellis, const half* signs, const int* ids, int T, bf16* R, half* e16, cudaStream_t s) {
+void embed(const bf16* table, const int* ids, int T, bf16* R, cudaStream_t s) {
   if (T <= 0) return;
-  k_embed<<<dim3(T, 12), 256, 0, s>>>(trellis, signs, ids, R, e16);
+  k_embed<<<T, 384, 0, s>>>(table, ids, R);
   CUDA_CHECK(cudaGetLastError());
 }
 
 EngramHash engram_hash_make(const int32_t* lookup, const int64_t (*mult)[3], const int64_t (*prime)[16],
-                            const int64_t (*off)[16]) {
+                            const int64_t (*off)[16], int n_lookup) {
+  if (n_lookup <= kPad || n_lookup > kVocab) qlog::fail("engram", "hash: lookup of %d ids (V %d)", n_lookup, kVocab);
   EngramHash h;
   int64_t par[12 + 64 + 64];
   for (int l = 0; l < 4; l++) {
     for (int i = 0; i < 3; i++) par[l * 3 + i] = mult[l][i];
     for (int k = 0; k < 16; k++) par[12 + l * 16 + k] = prime[l][k], par[76 + l * 16 + k] = off[l][k];
   }
+  std::vector<int32_t> tm(lookup, lookup + n_lookup);
+  tm.resize(kVocab, lookup[kPad]);  // padded-vocab ids hash as pad (vLLM FlashEngramLayout)
   CUDA_CHECK(cudaMalloc(&h.token_map, sizeof(int) * kVocab));
   CUDA_CHECK(cudaMalloc(&h.par, sizeof par));
-  CUDA_CHECK(cudaMemcpy(h.token_map, lookup, sizeof(int) * kVocab, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(h.token_map, tm.data(), sizeof(int) * kVocab, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(h.par, par, sizeof par, cudaMemcpyHostToDevice));
   h.pad_c = lookup[kPad];
   return h;
@@ -278,10 +270,13 @@ void engram_hash(const EngramHash& h, const int* ids, int T, const int* starts, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_lookup(const EngramTable& tab, const half* head_norm, const int* hashes, int rank, int T, bf16* X,
-                   half* rows_out, cudaStream_t s) {
+void engram_lookup(const EngramTable& tab, const bf16* head_norm, const int* hashes, int rank, int T, bf16* X,
+                   cudaStream_t s) {
   if (T <= 0) return;
-  k_lookup<<<T, 256, 0, s>>>(tab.rows, tab.row0, tab.row1, tab.head_bias, head_norm, hashes, rank, X, rows_out);
+  if (tab.form == kEngramFp8)
+    k_lookup<kEngramFp8><<<T, 256, 0, s>>>(tab.rows, tab.scale, tab.row0, tab.row1, head_norm, hashes, rank, X);
+  else
+    k_lookup<kEngramBf16><<<T, 256, 0, s>>>(tab.rows, nullptr, tab.row0, tab.row1, head_norm, hashes, rank, X);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -304,8 +299,20 @@ void engram_gate_free(EngramGate& g) {
 }
 void engram_update(const EngramGate& g, bf16* R, const bf16* P, const int* hashes, int T, cudaStream_t s) {
   if (T <= 0) return;
-  k_update<<<T, 384, 0, s>>>(g.nk, g.nq, g.bs, g.gamma, R, P, hashes);
+  k_update<bf16><<<T, 384, 0, s>>>(g.nk, g.nq, g.bs, g.gamma, R, P, hashes);
+  CUDA_CHECK(cudaGetLastError());
+}
+void engram_update_post(const EngramGate& g, bf16* R, const bf16* P, const int* hashes, const bf16* y,
+                        const float* post, int T, cudaStream_t s) {
+  if (T <= 0) return;
+  k_update<bf16, true><<<T, 384, 0, s>>>(g.nk, g.nq, g.bs, g.gamma, R, P, hashes, y, post);
+  CUDA_CHECK(cudaGetLastError());
+}
+void engram_update_fp16(const half* nk, const half* nq, const half* bs, const bf16* gamma, bf16* R, const bf16* P,
+                        const int* hashes, int T, cudaStream_t s) {
+  if (T <= 0) return;
+  k_update<half><<<T, 384, 0, s>>>(nk, nq, bs, gamma, R, P, hashes);
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace hy4
+}  // namespace hy41

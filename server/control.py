@@ -1,6 +1,9 @@
 """Host-side control of the server. Runs on the head node (rank 0) and reaches the workers (rank 1 … world − 1:
 cluster.worker for world 2, else cluster.nodes) by ssh. Stdlib only (Python >= 3.11 on the host). ./start.sh and
 ./stop.sh call it. A model runs on the worlds its server/model.py WORLDS lists; everything here is per rank.
+World 1: one node — no worker, no link probe, no copies, one container (every worker step says "world 1: skip"),
+named <…>-tp1-<…> (plus.toml container's -tp<N>-, names.container) with its saved logs in <work>/results/serve-tp1/;
+./start-tp1.sh is ./start.sh at world 1 (XX_CLUSTER_WORLD=1), for a model whose WORLDS has 1.
 World 2: one pair, its two CX7 rails (NCCL + RDMA). World > 2: a ring (cluster.nodes in cable order, the last cabled
 back to the head) — every rank's rails to its two neighbours probed at each start (settings.ring_rails), the engine's
 ring transport, the command link and the ranks' rendezvous over the addresses ssh reaches (not the cables: the head
@@ -23,7 +26,15 @@ has none to the ranks across the ring), and big copies (image, checkpoint, repo)
                                         --dry-run: what it would do, nothing fetched or changed
                                         (cluster.weights_on "rank": the model's own download, if it has one —
                                         model.download_rank; its words are the model's)
-  stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days
+  --ablit (with start / restart / check / download) the model's uncensored variant: the settings its
+                                        server/model.py ablit_sets(S) gives, under --set (a model without the hook
+                                        stops); the folder it names must be there (else the model's how; the model's
+                                        ablit_check looks further), the files its download_extra names are fetched
+                                        by the start where missing; download --ablit: the model's ablit_make makes
+                                        that folder, if it has one
+  stop                                  both ranks down; their logs are kept in <work>/results/serve/ for 7 days;
+                                        the server of whichever world runs here (the model's WORLDS: its container
+                                        on this node — ./stop.sh is one for every world; world 1: serve-tp1/)
   status                                containers and /health
   logs [N]                              rank 0's last N screen lines
   pair NAME [--timeout S] [--models-parent | --no-models] -- CMD...
@@ -52,7 +63,8 @@ import settings  # noqa: E402
 
 LABEL = names.LABEL
 SERVE = os.environ.get(names.env("CONTAINER")) or names.CONTAINER  # model-tp<nodes>-engine; the development server
-# runs as <container>-dev (XX_CONTAINER), so it never touches a server the model proxy started from the deployed copy
+# runs as <container>-dev (XX_CONTAINER), so it never touches a server the model proxy started from the deployed copy;
+# world 1 names it <…>-tp1-<…> (names.container: Ctl.serve — ./start-tp1.sh), every other world as it is
 # The development server (tools/dev.sh: a -dev container) runs each node's development image <image>:dev (the one the
 # development tools use), never built, tagged or copied here; the deployed server the <image>:<Dockerfile sha> one
 DEV = SERVE.endswith("-dev")
@@ -68,6 +80,10 @@ VARIANTS = getattr(model, "VARIANTS", {})
 SHARED = getattr(model, "SHARED", {})
 NEED_MEM_GIB = getattr(model, "NEED_MEM_GIB", 0)
 WEIGHT_GLOBS = " ".join(getattr(model, "WEIGHT_GLOBS", ("*.safetensors",)))
+# MODEL (server/model.py CKPT_MARKER / CKPT_INDEX, optional): the file that marks a checkpoint in its folder and its shard
+# index (Hugging Face's by default; e.g. Mistral's params.json / consolidated.safetensors.index.json)
+MARKER = getattr(model, "CKPT_MARKER", "config.json")
+INDEX = getattr(model, "CKPT_INDEX", "model.safetensors.index.json")
 PARTIAL = f".{names.STEM}-download"  # in a checkpoint folder while ./start.sh download fills it (a rerun resumes there)
 # MODEL (server/model.py EXTRA_FILES, optional): files from another repo beside the checkpoint (fetched with it, checked
 # by sha256, mounted read-only, named to the engine in an environment variable, a patch off on a node without it)
@@ -81,6 +97,13 @@ DOWNLOAD_EXTRA = getattr(model, "download_extra", None)
 # the nodes, the copy path, the image, the weights check), args = the words after `download` (--set taken out) → the
 # exit code. Without the hook such a model's download says that its parts are cut by the model's split tool
 DOWNLOAD_RANK = getattr(model, "download_rank", None)
+# MODEL (server/model.py ablit_check(ctl) / ablit_make(ctl, args), optional): --ablit's folder beyond its MARKER on this
+# node — ablit_check: the model's own look at it on the nodes once the MARKER is there (→ (what is wrong, "" = good; the
+# [ablit] line's words, "" = none)); ablit_make: ./start.sh download --ablit makes the folder where it is missing (args =
+# the words after `download`; → the exit code). Without them: the MARKER only, and download --ablit stops on a missing
+# folder as start does
+ABLIT_CHECK = getattr(model, "ablit_check", None)
+ABLIT_MAKE = getattr(model, "ablit_make", None)
 
 
 def q(s):
@@ -88,9 +111,24 @@ def q(s):
 
 
 class Ctl:
-    def __init__(self, overrides):
+    def __init__(self, overrides, ablit=False):
         # XX_<SECTION>_<KEY> from this shell (an old alias name too) → --set for the containers (the API key goes as -e)
-        self.overrides = settings.env_sets(REPO) + list(overrides)
+        env = settings.env_sets(REPO)
+        # --ablit: the model's uncensored variant — MODEL: server/model.py ablit_sets(S) → (its settings
+        # ["section.key=value", …], what to do when the checkpoint folder it names is missing); laid over the files and
+        # the environment, under --set (a key --set gives keeps the --set value); no hook: this model has none (stop)
+        self.ablit, self.ablit_how, self.ablit_set = [], "", [o.split("=", 1)[0] for o in overrides]
+        if ablit:
+            hook = getattr(model, "ablit_sets", None)
+            if hook is None:
+                qlog.fail("ablit", f"{getattr(model, 'NAME', 'this model')} has no uncensored variant in this engine "
+                                   "(server/model.py ablit_sets) — start without --ablit")
+            try:
+                sets, self.ablit_how = hook(settings.load(REPO, env + list(overrides)))
+            except ValueError as e:
+                qlog.fail("ablit", str(e))
+            self.ablit = list(sets)
+        self.overrides = env + self.ablit + list(overrides)
         self.S = settings.load(REPO, self.overrides)
         c, p = self.S["cluster"], self.S["paths"]
         # ranks: 0 = this node, 1 … world − 1 = the workers in rank order (ssh targets)
@@ -101,14 +139,19 @@ class Ctl:
         self.repo = {0: REPO, **{r: p["worker_repo"] or REPO for r in self.wranks}}
         w = p["work"]
         self.work = {r: (self.repo[r] + w[len(REPO):]) if r and w.startswith(REPO + os.sep) else w for r in self.ranks}
-        self.both = "both" if self.world == 2 else f"all {self.world}"  # (messages)
+        self.both = "both" if self.world == 2 else f"all {self.world}"  # (messages; world 1: the two below)
+        self.nodes_txt = f"{self.both} nodes" if self.world > 1 else "this node"
+        self.ranks_txt = f"{self.both} ranks" if self.world > 1 else "rank 0"
         # cluster.weights_on: the one node with the checkpoint's weight files (None: every node has its own copy);
         # "rank": every node has only its own rank's part (per_rank)
         wo = c["weights_on"]
-        if wo not in ("both", "head", "worker", "rank") or (wo in ("head", "worker") and self.world != 2):
+        if wo not in ("both", "head", "worker", "rank") or (wo in ("head", "worker") and self.world > 2) or \
+                (wo == "worker" and self.world == 1):
             qlog.fail("settings", f"cluster.weights_on {wo!r}: \"both\", \"head\", \"worker\" or \"rank\"" +
-                      (" — world > 2 takes \"both\" or \"rank\"" if self.world != 2 else ""))
-        self.holder = {"both": None, "head": 0, "worker": 1, "rank": None}[wo]
+                      (" — world > 2 takes \"both\" or \"rank\"" if self.world > 2 else
+                       " — world 1 takes \"both\", \"head\" or \"rank\"" if self.world == 1 else ""))
+        # (world 1: "head" is "both" — the files on the one node, nothing served over a link)
+        self.holder = None if self.world == 1 else {"both": None, "head": 0, "worker": 1, "rank": None}[wo]
         self.per_rank = wo == "rank"
         self.rails, self.links = {}, {}  # rank → its rails (link()); world > 2: rank → its XX_LINKS value
         # world > 2 (link_ring): the cables a rank (settings.ring_rails), each worker's command-link address and the
@@ -118,6 +161,17 @@ class Ctl:
             img = p["image"] or names.IMAGE
             self.tag = f"{img}:dev" if DEV else f"{img}:{hashlib.sha256(f.read()).hexdigest()[:8]}"
         self.host = socket.gethostname()
+        # the server's container at this world (world 1: -tp1-, names.container) and its saved logs' folder under
+        # <work>/results (world 1: serve-tp1 — mounted at the container's /work/results/serve, run()); alt: the
+        # containers of the model's other worlds (server/model.py WORLDS) by name → world, as ./stop.sh finds the
+        # one running here and start / status / check name it ({} for a model of one world)
+        self.serve = names.container(self.world, SERVE)
+        self.logdir = "serve-tp1" if self.world == 1 else "serve"
+        self.alt = {}
+        for w in getattr(model, "WORLDS", (2,)):
+            n = names.container(w, SERVE)
+            if n != self.serve:
+                self.alt.setdefault(n, w)
 
     # ---- shell on either node ------------------------------------------------------------------------------------
     def sh(self, rank, cmd, timeout=None):
@@ -133,6 +187,8 @@ class Ctl:
 
     def workers_txt(self):
         """the workers for a message: 'rank 1 <host>' (world 2), else 'ranks 1 … N <h1>, <h2>, …'"""
+        if self.world == 1:
+            return "no workers (world 1)"
         return (f"rank 1 {self.worker}" if self.world == 2 else
                 f"ranks 1 … {self.world - 1} {', '.join(self.node(r) for r in self.wranks)}")
 
@@ -154,10 +210,10 @@ class Ctl:
     def require(self):
         c, p = self.S["cluster"], self.S["paths"]
         miss = [k for k, v in (("cluster.worker" if self.world == 2 else "cluster.nodes", self.worker),
-                               ("paths.weights", p["weights"])) if not v]
+                               ("paths.weights", p["weights"])) if not v and (self.world > 1 or k == "paths.weights")]
         if miss:
             qlog.fail("start", f"set {' and '.join(miss)} in serve.local.toml (see serve.local.toml.example)")
-        if not os.path.isfile(os.path.join(p["weights"], "config.json")):
+        if not os.path.isfile(os.path.join(p["weights"], MARKER)):
             qlog.fail("start", f"no checkpoint at {p['weights']} (paths.weights)")
         for rk in self.wranks:
             r = self.sh(rk, "true", timeout=20)
@@ -185,8 +241,12 @@ class Ctl:
                 qlog.fail("sync", f"copy to {n}:{dst} failed: {r.stderr.strip()[-300:]}")
 
     def link(self):
-        """Rails on both nodes (rail k of the head and of the worker on one subnet). World > 2: link_ring."""
+        """Rails on both nodes (rail k of the head and of the worker on one subnet). World > 2: link_ring. World 1: none
+        (one node — nothing probed)."""
         c = self.S["cluster"]
+        if self.world == 1:
+            self.rails = {0: []}
+            return [], []
         if self.world != 2:
             return self.link_ring()
         try:
@@ -303,6 +363,8 @@ class Ctl:
         return " → ".join(hops)
 
     def link_line(self):
+        if self.world == 1:
+            return "world 1: one node, no link"
         if self.world > 2:  # the ring: every cable's rail 0 (rank → next), the rail count, the smallest MTU
             nr = len(self.rails[0])
             return (f"ring of {self.world} · {nr} rail{'s' if nr > 1 else ''} a cable · " + " · ".join(
@@ -322,7 +384,11 @@ class Ctl:
         p = self.S["paths"]
         work, repo, w = self.work[rank], self.repo[rank], p["weights"]
         mounts = ["-v", f"{work}:/work"]
-        mk = [f"{work}/results/serve"]
+        mk = [f"{work}/results/{self.logdir}"]
+        if self.logdir != "serve":  # (world 1: the server writes /work/results/serve — its timing, http, build and
+            # call logs — into <work>/results/serve-tp1 on the node; the mount point made by us, not by docker as root)
+            mounts += ["-v", f"{work}/results/{self.logdir}:/work/results/serve"]
+            mk.append(f"{work}/results/serve")
         if os.path.normpath(os.path.join(work, "src")) != os.path.normpath(repo):
             mounts += ["-v", f"{repo}:/work/src"]
             mk.append(f"{work}/src")  # the mount point, made by us (not by docker as root)
@@ -330,7 +396,11 @@ class Ctl:
             mounts += ["-v", f"{os.path.dirname(w)}:/models:ro"] if models_parent else \
                       ["-v", f"{w}:/models/{os.path.basename(w)}:ro"]
         rails = self.rails[rank]
-        if self.world == 2:  # NCCL over the pair's rails; the command link and the bootstrap on them too
+        if self.world == 1:  # one node: no NCCL, no transport, no command link — the run's world for the tests
+            # (engine/tests/ext.py run_world reads XX_WORLD)
+            env = {"HOME": "/tmp", "HF_HOME": "/tmp/hf", names.env("WORLD"): "1", names.env("IMAGE"): self.tag,
+                   names.env("COMMIT"): self.commit(), names.env("LOG_HOST"): f"{work}/results/{self.logdir}"}
+        elif self.world == 2:  # NCCL over the pair's rails; the command link and the bootstrap on them too
             env = {"HOME": "/tmp", "HF_HOME": "/tmp/hf", "NCCL_IB_DISABLE": "0",
                    "NCCL_IB_HCA": ",".join(r["hca"] for r in rails)}
             if len(rails) > 1:
@@ -342,15 +412,15 @@ class Ctl:
                        **{names.env("HEAD_IP"): self.rails[0][0]["ip"], names.env("PEER_IP"): self.rails[1][0]["ip"],
                           names.env("PEER_IPS"): ",".join(self.rails[x][0]["ip"] for x in self.wranks),
                           names.env("IMAGE"): self.tag, names.env("COMMIT"): self.commit(),
-                          names.env("LOG_HOST"): f"{work}/results/serve"})
+                          names.env("LOG_HOST"): f"{work}/results/{self.logdir}"})
         else:  # the ring (no NCCL): this rank's links, the head's address it reaches, the workers' command links
             env = {"HOME": "/tmp", "HF_HOME": "/tmp/hf", names.env("LINKS"): self.links[rank],
                    names.env("HEAD_IP"): self.head_for[rank],
                    names.env("PEER_IPS"): ",".join(self.link_addr[x] for x in self.wranks),
                    names.env("IMAGE"): self.tag, names.env("COMMIT"): self.commit(),
-                   names.env("LOG_HOST"): f"{work}/results/serve"}
+                   names.env("LOG_HOST"): f"{work}/results/{self.logdir}"}
         pc = self.S["cluster"]["proxy_cpu"]
-        if pc != -2:  # the transport's proxy thread on that core (world 2: rdma_ar's, world > 2: the ring's)
+        if pc != -2 and self.world > 1:  # the transport's proxy thread on that core (world 2: rdma_ar's, > 2: the ring's)
             env[names.env("RDMA_CPU" if self.world == 2 else "RING_CPU")] = str(pc)
         if self.holder is not None and models_parent is not None:  # cluster.weights_on: the files on one node only —
             # it serves the spans, the other one reads them (core/weights.cc), on the holder's CX7 address
@@ -364,13 +434,18 @@ class Ctl:
         pt = ",".join(x for x in (settings.patches_env(self.S, REPO, self.overrides), *xoff) if x)
         if pt:
             env[names.env("PATCHES")] = pt
+        if self.S["server"].get("host_tz"):  # server.host_tz: the node's local offset (else the image's UTC)
+            tz = self.node_tz(rank)
+            if tz:
+                env["TZ"] = tz
         for k in PASS_ENV:
             if os.environ.get(k):
                 env[k] = os.environ[k]
         ak = names.env("SERVER_API_KEY")
         key = ["-e", ak] if rank == 0 and os.environ.get(ak) else []  # value from env
+        rd = ["--device", "/dev/infiniband"] if self.world > 1 else []  # (world 1: no RDMA)
         a = ["docker", "run", "-d", "--init", "--name", name, "--label", LABEL, "--user", self.ids(rank),
-             "--gpus", "all", "--ipc=host", "--network", "host", "--device", "/dev/infiniband", "--cap-add", "IPC_LOCK",
+             "--gpus", "all", "--ipc=host", "--network", "host", *rd, "--cap-add", "IPC_LOCK",
              "--ulimit", "memlock=-1:-1", "--log-driver", "json-file", "--log-opt", "max-size=50m",
              "--log-opt", "max-file=2", *mounts, "-w", "/work/src", *key]  # a running container's log: ≤ 2 × 50 MB
         for k, v in env.items():
@@ -380,6 +455,12 @@ class Ctl:
                           + " ".join(q(x) for x in a))
         if r.returncode:
             qlog.fail("start", f"{self.node(rank)}: docker run failed: {r.stderr.strip()[-300:]}")
+
+    def node_tz(self, rank):
+        """the node's local time now as a POSIX TZ string ("KST-9", "<+0530>-5:30"), or "" when it cannot say —
+        server.host_tz (a fixed offset: the image needs no zoneinfo; a zone with summer time keeps the start's)"""
+        r = self.sh(rank, "date +%Z%z", timeout=10)
+        return settings.posix_tz(r.stdout.strip()) if r.returncode == 0 else ""
 
     def extra_path(self, e):
         """An EXTRA_FILES entry's file on the nodes: paths.<path_key>, else <weights>/../<dir>/<file>."""
@@ -446,11 +527,15 @@ class Ctl:
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             if r.returncode or not good(wr):
                 qlog.fail("download", f"{e['what']} copy to {n} failed: {(r.stderr or 'sha256 differs').strip()[-200:]}")
-        qlog.ok("download", f"{e['what']} on {self.both} nodes · {f} · sha256 {oid[:12]}")
+        qlog.ok("download", f"{e['what']} on {self.nodes_txt} · {f} · sha256 {oid[:12]}")
 
-    def state(self, rank, name):
-        """'' (none) | running | exited (+ code)"""
-        r = self.sh(rank, f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {name} 2>/dev/null")
+    def state(self, rank, name, unknown=False):
+        """'' (none) | running | exited (+ code); with unknown=True also '?' when a worker's ssh fails (rc 255) or
+        hangs (20 s) — the start wait must not take a lost ssh for a stopped rank"""
+        r = self.sh(rank, f"docker inspect -f '{{{{.State.Status}}}} {{{{.State.ExitCode}}}}' {name} 2>/dev/null",
+                    timeout=20 if unknown else None)
+        if unknown and rank != 0 and r.returncode in (124, 255):
+            return "?"
         return r.stdout.strip()
 
     def screen(self, rank, name, n=None, pat=SCREEN):
@@ -497,8 +582,8 @@ class Ctl:
         WEIGHT_GLOBS in the checkpoint folder (MODEL: model.WEIGHT_GLOBS, default *.safetensors)."""
         w = q(self.S["paths"]["weights"])
         sh = WEIGHT_GLOBS if WEIGHT_GLOBS == "*.safetensors" else f"$(ls {WEIGHT_GLOBS} 2>/dev/null)"
-        r = self.sh(rank, f"cd {w} 2>/dev/null && echo $(md5sum < model.safetensors.index.json | cut -c1-8) "
-                          f"$(md5sum < config.json | cut -c1-8) $(ls {WEIGHT_GLOBS} 2>/dev/null | wc -l) "
+        r = self.sh(rank, f"cd {w} 2>/dev/null && echo $(md5sum < {q(INDEX)} | cut -c1-8) "
+                          f"$(md5sum < {q(MARKER)} | cut -c1-8) $(ls {WEIGHT_GLOBS} 2>/dev/null | wc -l) "
                           f"$(stat -c %s {sh} 2>/dev/null | awk '{{s+=$1}} END{{print s+0}}')")
         return r.stdout.strip() if r.returncode == 0 else ""
 
@@ -542,11 +627,11 @@ class Ctl:
 
             def key(j):
                 return (j.get("source"), j.get("source_sha256sums"), j.get("rules"),
-                        (j.get("files", {}).get("config.json") or [0, ""])[1])
+                        (j.get("files", {}).get(MARKER) or [0, ""])[1])
             ids = {}
             for r, (bad, j) in parts.items():
                 if not bad and key(j) != key(parts[0][1]):
-                    bad = f"another split than {self.node(0)}'s (rank.json source / rules / config.json)"
+                    bad = f"another split than {self.node(0)}'s (rank.json source / rules / {MARKER})"
                 ids[r] = (f"! {bad}" if bad else
                           f"rank {r}/{self.world} · {len(j['files'])} files · "
                           f"{sum(int(v[0]) for v in j['files'].values()) / 2**30:.1f} GiB · rank.json {j['md5']}")
@@ -570,12 +655,14 @@ class Ctl:
             return (f"{p['weights']} · each node its own rank's part (cluster.weights_on rank) · " +
                     " · ".join(f"{self.node(r)} {ids[r].split(' · ')[2]}" for r in self.ranks) + f" · {self.split_of}")
         if not ok:
-            want = (f"the same files at paths.weights on {'both' if self.world == 2 else 'every node'}"
+            want = (("the checkpoint at paths.weights" if self.world == 1 else
+                     f"the same files at paths.weights on {'both' if self.world == 2 else 'every node'}")
                     if self.holder is None else f"the weight files on {self.node(h)}, the same index and config on "
                                                 f"{self.node(1 - h)} (cluster.weights_on {self.S['cluster']['weights_on']})")
             return " · ".join(f"{self.node(r)}: {ids[r] or 'missing'}" for r in self.ranks) + f" — needs {want}"
         i, c, n, b = ids[h].split()
-        where = (f"same on {'both' if self.world == 2 else 'all'}" if self.holder is None else
+        where = ("on this node (world 1)" if self.world == 1 else
+                 f"same on {'both' if self.world == 2 else 'all'}" if self.holder is None else
                  f"on {self.node(h)} · {self.node(1 - h)} reads its half from it (cluster.weights_on "
                  f"{self.S['cluster']['weights_on']})")
         return f"{p['weights']} · index {i} · config {c} · {n} shards · {int(b) / 2**30:.0f} GiB · {where}"
@@ -593,10 +680,10 @@ class Ctl:
         another build)."""
         if DEV:
             miss = [self.node(r) for r in self.ranks if not self.image_id(r)]
-            if miss and (self.world == 2 or self.host in miss):
+            if miss and (self.world <= 2 or self.host in miss):
                 qlog.fail("setup", f"development image {self.tag} missing on {', '.join(miss)} (built by the dev "
                                    "tools)")
-            if self.world == 2:
+            if self.world <= 2:
                 return
         self.build_image()
 
@@ -704,7 +791,8 @@ class Ctl:
                                     f"{t}:{os.path.dirname(tbl[wr])}/"], capture_output=True, text=True)
                 if r.returncode:
                     qlog.fail("setup", f"copying the tensor table to {self.node(wr)} failed: {r.stderr.strip()[-200:]}")
-            qlog.ok("setup", f"tensor table · {self.host} and {', '.join(self.node(r) for r in self.wranks)}")
+            qlog.ok("setup", f"tensor table · {self.host}" + (f" and {', '.join(self.node(r) for r in self.wranks)}"
+                                                              if self.wranks else f" (world 1{wa and ':' + wa})"))
 
     def check(self):
         """Everything start needs, one line each; nothing is changed. Exit 1 if anything is missing."""
@@ -716,10 +804,12 @@ class Ctl:
                 bad.append(what)
         c, p, sv = self.S["cluster"], self.S["paths"], self.S["server"]
         ws = ", ".join(self.node(r) for r in self.wranks if self.node(r)) or "(cluster.nodes not set)"
-        wk = (f"worker {c['worker'] or '(cluster.worker not set)'}" if self.world == 2 and not c["nodes"] else
+        unused = [k for k in ("worker", "worker_addr", "nodes", "node_addrs") if c[k]]
+        wk = ("world 1 · one node" + (f" (cluster.{', '.join(unused)} not used)" if unused else "") if self.world == 1
+              else f"worker {c['worker'] or '(cluster.worker not set)'}" if self.world == 2 and not c["nodes"] else
               f"world {self.world} · workers {ws}")
-        line(bool(self.worker), "settings", f"{wk} · weights "
-                                            f"{p['weights'] or '(paths.weights not set)'} · work {p['work']}")
+        line(bool(self.worker) or self.world == 1, "settings", f"{wk} · weights "
+             f"{p['weights'] or '(paths.weights not set)'} · work {p['work']}")
         if bad:
             return 1
         worlds = getattr(model, "WORLDS", (2,))
@@ -733,6 +823,9 @@ class Ctl:
                                                                     (r.stderr.strip() or r.stdout.strip())[-160:]))
         if "ssh" in bad:
             return 1
+        if self.world == 1:  # one node: no worker to reach, no link to probe or ping, nothing to copy
+            line(True, "ssh", "world 1: skip (no worker)")
+            line(True, "link", "world 1: skip (no CX7 link, no MTU ping)")
         try:
             self.link()
             ok = True
@@ -740,6 +833,8 @@ class Ctl:
             ok = False
         if not ok:
             bad.append("link")
+        elif self.world == 1:
+            pass
         elif self.world == 2:
             pings = []
             for h, w in zip(self.rails[0], self.rails[1]):
@@ -767,7 +862,12 @@ class Ctl:
                     ok, why = False, "no answer in 40 s"
                 line(ok, f"copy path {self.node(wr)}", f"ssh over the cables {self.host} → {self.data_path(wr)}" +
                      ("" if ok else f" FAILED: {why}"))
-        running = {r: self.state(r, SERVE).startswith("running") for r in self.ranks}
+        running = {r: self.state(r, self.serve).startswith("running") for r in self.ranks}
+        for n, w in self.alt.items():  # the model's other world's server on these nodes: start refuses while it runs
+            on = [self.node(r) for r in self.ranks if not running[r] and self.state(r, n).startswith("running")]
+            if on:
+                line(False, "server", f"{n} (world {w}) running on {', '.join(on)} — ./stop.sh on "
+                                      f"{'this node' if on == [self.host] else 'its head'} first")
         for r in self.ranks:
             n = self.node(r)
             d = self.sh(r, "docker info --format '{{.ServerVersion}}' 2>&1; command -v nvidia-container-cli nvidia-ctk")
@@ -799,7 +899,7 @@ class Ctl:
                  f" · /health {self.health() or 'no answer'}")
             busy = self.busy()
             if busy == 0:  # idle server: its CPU use should stay near zero (a few % of one core at most)
-                cpu = {r: self.sh(r, f"docker stats --no-stream --format '{{{{.CPUPerc}}}}' {SERVE}").stdout.strip()
+                cpu = {r: self.sh(r, f"docker stats --no-stream --format '{{{{.CPUPerc}}}}' {self.serve}").stdout.strip()
                        for r in self.ranks if running[r]}
                 hi = [r for r, v in cpu.items() if float(v.rstrip("%") or 0) > 3.0]
                 line(not hi, "idle CPU", " · ".join(f"{self.node(r)} {v}" for r, v in cpu.items()) + " (idle; ≤ 3% each)")
@@ -807,8 +907,8 @@ class Ctl:
             # world > 2: every rank listens on nccl_port + 1 (the ring's bootstrap with its neighbours) and, with a second
             # ring (P714 comm2), on nccl_port + 17
             ring = [c["nccl_port"] + 1, c["nccl_port"] + 17] if self.world > 2 else []
-            ports = {0: [sv["port"], c["nccl_port"], c["nccl_port"] + 1] + ring[1:],
-                     **{r: [c["link_port"]] + ring for r in self.wranks}}
+            ports = {0: [sv["port"]] + ([c["nccl_port"], c["nccl_port"] + 1] + ring[1:] if self.world > 1 else []),
+                     **{r: [c["link_port"]] + ring for r in self.wranks}}  # (world 1: the HTTP port only)
             if self.holder is not None:  # cluster.weights_on: the node with the files serves the other's reads there
                 ports[self.holder].append(c["weights_port"])
             for r, ps in ports.items():
@@ -817,6 +917,9 @@ class Ctl:
                      ("free" if not used else f"in use: {', '.join(used)}"))
         ok, h, ids = self.ckpt()
         line(ok, "weights", self.ckpt_txt(ok, h, ids))
+        if self.ablit:
+            miss, txt = self.ablit_state(check=True)
+            line(not miss, "ablit", txt + (f" — {miss}" if miss else ""))
         seen = {}  # MODEL: EXTRA_FILES entries with "check" (the line's name) — one line a name; missing is not an error
         for e in EXTRA:
             if e.get("check"):
@@ -825,7 +928,7 @@ class Ctl:
             miss = [self.node(r) for r in self.ranks
                     if any(self.sh(r, f"test -f {q(self.extra_path(e))}").returncode for e in es)]
             d = os.path.dirname(self.extra_path(es[0]))
-            line(None if miss else True, what, f"{d} · " + (f"present on {self.both} nodes" if not miss else
+            line(None if miss else True, what, f"{d} · " + (f"present on {self.nodes_txt}" if not miss else
                  f"missing on {', '.join(miss)} → {es[0]['off']} (patches.{es[0]['patch']} off; ./start.sh download "
                  "fetches it)"))
         if bad:
@@ -891,8 +994,8 @@ class Ctl:
         what = f"{repo} @ {rev[:7]}" + (f" ({VARIANTS[known][0]}, ~{VARIANTS[known][2]} GiB)" if known else "")
         if not w:
             qlog.fail("download", "set paths.weights in serve.local.toml (where the checkpoint goes, same path on "
-                                  f"{self.both} nodes)")
-        has = self.sh(hr, f"test -f {q(w)}/config.json && test ! -e {q(w)}/{PARTIAL}").returncode == 0
+                                  f"{self.nodes_txt})")
+        has = self.sh(hr, f"test -f {q(w)}/{q(MARKER)} && test ! -e {q(w)}/{PARTIAL}").returncode == 0
         src = os.path.join(w, "SOURCE")
         srctxt = self.sh(hr, f"cat {q(src)} 2>/dev/null").stdout
         if has and variant and srctxt and rev[:7] not in srctxt:
@@ -902,7 +1005,7 @@ class Ctl:
             qlog.info("download", f"dry run · nothing is fetched or changed · {what}" + (
                 f" · the weight files on {hn}, the small files on the other node (cluster.weights_on)" if small else ""))
             for r in self.ranks:
-                st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/config.json ]; then "
+                st = self.sh(r, f"if [ -f {q(w)}/{PARTIAL} ]; then echo partial; elif [ -f {q(w)}/{q(MARKER)} ]; then "
                                 f"echo checkpoint; elif [ -z \"$(ls -A {q(w)} 2>/dev/null)\" ]; then echo empty; else echo "
                                 f"not-empty; fi", timeout=20)
                 if st.returncode:
@@ -921,7 +1024,7 @@ class Ctl:
         linked = {}
         if only or not has:
             if self.sh(hr, f"test -n \"$(ls -A {q(w)} 2>/dev/null)\" && test ! -e {q(w)}/{PARTIAL}").returncode == 0:
-                qlog.fail("download", f"{w} exists{' on ' + hn if hr else ''}, is not empty and has no config.json — "
+                qlog.fail("download", f"{w} exists{' on ' + hn if hr else ''}, is not empty and has no {MARKER} — "
                                       "choose an empty folder")
             self.build_image((0, hr) if hr else (0,))
             self.sh(hr, f"mkdir -p {q(w)} && touch {q(w)}/{PARTIAL}")
@@ -950,7 +1053,7 @@ class Ctl:
                     for k in self.ranks}
             if err or not sums[hr] or any(sums[k] != sums[hr] for k in others):
                 qlog.fail("download", f"trial copy / comparison failed: {err} · {sums}")
-            qlog.ok("download", f"trial ok · {len(sums[hr].splitlines())} file(s) on {self.both} nodes · "
+            qlog.ok("download", f"trial ok · {len(sums[hr].splitlines())} file(s) on {self.nodes_txt} · "
                                 f"{' · '.join(x.split()[1] + ' ' + x.split()[0][:8] for x in sums[hr].splitlines())}")
             return
         for wr in others:
@@ -972,7 +1075,7 @@ class Ctl:
         ok, h, ids = self.ckpt()
         if not ok:
             qlog.fail("download", "the nodes differ: " + self.ckpt_txt(ok, h, ids))
-        qlog.ok("download", (f"checkpoint on {self.both} nodes" if not small else
+        qlog.ok("download", (f"checkpoint on {self.nodes_txt}" if not small else
                              f"checkpoint on {self.node(h)} · its small files on {self.node(1 - h)}") +
                 f" · {ids[h].split()[2]} shards · {int(ids[h].split()[3]) / 2**30:.0f} GiB")
         for e in EXTRA:  # MODEL: EXTRA_FILES
@@ -1080,52 +1183,95 @@ class Ctl:
             if bad:
                 qlog.fail("download", f"{n}: {', '.join(bad)} differs after the copy")
         qlog.ok("download", f"{', '.join(x[3] for x in fs)} in {w} on " +
-                (f"{self.both} nodes" if self.holder is None else self.node(hr)) + (" · present" if not todo else "") +
+                (f"{self.nodes_txt}" if self.holder is None else self.node(hr)) + (" · present" if not todo else "") +
                 " · " + ", ".join(f"{os.path.basename(x[3])} sha256 {x[4][:12]}" for x in fs if x[4]))
+
+    def ablit_state(self, check=False):
+        """--ablit → (what to do, "" = ready; the line's words): the settings it made (a key --set gave: that value,
+        marked); a paths.weights it set without a checkpoint there on this node (its MARKER) → the model's how; the
+        files model.download_extra(S) names (e.g. an edit file) present where the weight files are, or fetched by the
+        start (download_hook, as ./start.sh download)."""
+        words, miss = [], ""
+        for o in self.ablit:
+            key, v = o.split("=", 1)
+            sec, k = key.split(".", 1)
+            fv = self.S[sec][k]
+            words.append(f"{key} = {fv}" + (" (--set)" if key in self.ablit_set else ""))
+            if key == "paths.weights" and key not in self.ablit_set and not os.path.isfile(os.path.join(fv, MARKER)):
+                miss = f"{fv}: no checkpoint there on {self.host} (no {MARKER}) — {self.ablit_how}"
+        if not miss and ABLIT_CHECK:  # MODEL: ablit_check(ctl) — the model's look at the folder on the nodes
+            miss, more = ABLIT_CHECK(self)
+            words += [more] if more else []
+        hr = self.holder or 0
+        for x in ([] if miss or not DOWNLOAD_EXTRA else DOWNLOAD_EXTRA(self.S) or ()):
+            have = self.sh(hr, f"test -f {q(os.path.join(self.S['paths']['weights'], x[3]))}").returncode == 0
+            words.append(f"{x[3]} " + ("present" if have else "missing → the start fetches it" if check else
+                                       "missing → fetched now") + (f" on {self.node(hr)}" if hr else ""))
+        return miss, "on (--ablit) · " + " · ".join(words)
+
+    def ablit_ready(self):
+        """start / restart / download --ablit: stop with the model's how when its folder is missing, else say the line."""
+        if self.ablit:
+            miss, txt = self.ablit_state()
+            if miss:
+                qlog.fail("ablit", miss)
+            qlog.ok("ablit", txt)
 
     # ---- commands ------------------------------------------------------------------------------------------------
     def start(self):
         self.require()
-        st = {r: self.state(r, SERVE) for r in self.ranks}
+        st = {r: self.state(r, self.serve) for r in self.ranks}
         if any(s.startswith("running") for s in st.values()):
             qlog.fail("start", "already running (" + ", ".join(f"{self.node(r)} {s.split()[0]}" for r, s in st.items()
                                                             if s) + ") — ./start.sh restart, or ./stop.sh")
+        for n, w in self.alt.items():  # the model's other world's server on one of these nodes (its name says which)
+            on = [self.node(r) for r in self.ranks if self.state(r, n).startswith("running")]
+            if on:
+                qlog.fail("start", f"{n} (world {w}) is running on {', '.join(on)} — ./stop.sh on "
+                                   f"{'this node' if on == [self.host] else 'its head'} first")
         for r, s in st.items():
             if s:  # a stopped container from an earlier run: keep its log, remove it
-                qlog.info("start", f"{self.node(r)}: earlier run's log kept · {self.keep_logs(r, SERVE, 'serve')}")
-                self.sh(r, f"docker rm -f {SERVE} >/dev/null 2>&1")
+                qlog.info("start", f"{self.node(r)}: earlier run's log kept · {self.keep_logs(r, self.serve, self.logdir)}")
+                self.sh(r, f"docker rm -f {self.serve} >/dev/null 2>&1")
             self.clear_build_locks(r)
         self.sync()
         self.link()
         self.prepare()
+        if self.ablit:  # --ablit: the files its settings ask for (model.download_extra), fetched where missing
+            self.download_hook()
         sv = self.S["server"]
         qlog.info("start", f"link · {self.link_line()}")
         cmd = ["python3", "/work/src/server/main.py", "--model",
                f"/models/{os.path.basename(self.S['paths']['weights'])}", "--table", f"/work/results/{self.table_rel()}"] + \
               [x for o in self.overrides for x in ("--set", o)]
         for wr in self.wranks:
-            self.run(wr, SERVE, cmd)
-        self.run(0, SERVE, cmd)
+            self.run(wr, self.serve, cmd)
+        self.run(0, self.serve, cmd)
         c = self.commit()
         qlog.info("start", f"plus {settings.version()}{' · ' + c if c else ''} · rank 0 {self.host} · "
                            f"{self.workers_txt()} · image {self.tag} · loading (the first start on a machine also "
                            "compiles the engine)")
-        t0 = time.time()
+        t0, gone = time.time(), {}
         while self.health() != 200:  # any rank gone → all down
             for r in self.ranks:
-                s = self.state(r, SERVE)
+                s = self.state(r, self.serve, unknown=True)
+                if s == "?":  # ssh did not answer: unknown, look again next round (start_timeout still bounds the wait)
+                    continue
+                gone[r] = 0 if s else gone.get(r, 0) + 1
+                if not s and gone[r] < 2:  # "no container" counts only when seen twice in a row
+                    continue
                 if not s.startswith("running"):
                     if s:
-                        print(self.screen(r, SERVE, 6, SCREEN + "|Error|error"))
+                        print(self.screen(r, self.serve, 6, SCREEN + "|Error|error"))
                     self.down(quiet=True)
-                    qlog.fail("start", f"{self.node(r)}: rank {r} stopped ({s or 'gone'}) — {self.both} ranks are down; "
-                                       f"logs in {self.work[r]}/results/serve/")
+                    qlog.fail("start", f"{self.node(r)}: rank {r} stopped ({s or 'gone'}) — {self.ranks_txt} "
+                                       f"{'are' if self.world > 1 else 'is'} down; logs in {self.work[r]}/results/{self.logdir}/")
             if time.time() - t0 > sv["start_timeout"]:
                 self.down(quiet=True)
-                qlog.fail("start", f"not ready in {sv['start_timeout']} s (server.start_timeout) — {self.both} ranks are "
-                                   "down")
+                qlog.fail("start", f"not ready in {sv['start_timeout']} s (server.start_timeout) — {self.ranks_txt} "
+                                   f"{'are' if self.world > 1 else 'is'} down")
             time.sleep(3)
-        print(self.screen(0, SERVE, pat=r"^(.\[36m)?\[(build|engine|comm|rdma|link|serve)\]"))
+        print(self.screen(0, self.serve, pat=r"^(.\[36m)?\[(build|engine|comm|rdma|link|serve)\]"))
         qlog.ok("start", f"ready · {time.time() - t0:.0f} s · http://{self.host}:{sv['port']}/v1")
 
     def down(self, quiet=False):
@@ -1139,29 +1285,39 @@ class Ctl:
                 qlog.warn("stop", f"{self.node(wr)} not reachable — stopping " +
                           ("the head only" if self.world == 2 else "the others"))
         ranks = (0,) + tuple(wr for wr in self.wranks if reach[wr])
-        st = {r: self.state(r, SERVE) for r in ranks}
-        base = {r: self.others(r, SERVE if st[r] else None) for r in ranks}  # (what is not this server's, now)
+        st = {r: self.state(r, self.serve) for r in ranks}
+        if not st[0]:  # none of this world's here: the model's other world's server (./stop.sh is one for every world)
+            for n, w in self.alt.items():
+                if self.state(0, n):
+                    if not quiet:
+                        qlog.info("stop", f"{n} here (world {w})")
+                    try:
+                        o = Ctl(self.overrides + [f"cluster.world={w}"])
+                    except settings.SettingsError as e:
+                        qlog.fail("stop", f"{n} (world {w}): {e}")
+                    return o.down(quiet)
+        base = {r: self.others(r, self.serve if st[r] else None) for r in ranks}  # (what is not this server's, now)
         if st[0].startswith("running"):
             if not quiet:
                 qlog.info("stop", f"stopping · running requests get up to {drain} s (server.drain_seconds)")
             t0 = time.time()
-            self.sh(0, f"docker stop -t {drain + 30} {SERVE} >/dev/null")
+            self.sh(0, f"docker stop -t {drain + 30} {self.serve} >/dev/null")
             if not quiet:
                 qlog.info("stop", f"rank 0 down · {time.time() - t0:.0f} s")
         t0 = time.time()
         for wr in ranks[1:]:
             if not st[wr].startswith("running"):
                 continue
-            while self.state(wr, SERVE).startswith("running") and time.time() - t0 < 30:
+            while self.state(wr, self.serve).startswith("running") and time.time() - t0 < 30:
                 time.sleep(1)
-            if self.state(wr, SERVE).startswith("running"):
+            if self.state(wr, self.serve).startswith("running"):
                 qlog.warn("stop", f"rank {wr} still running 30 s after rank 0 — stopping it")
-                self.sh(wr, f"docker stop -t 10 {SERVE} >/dev/null")
+                self.sh(wr, f"docker stop -t 10 {self.serve} >/dev/null")
         kept = []
         for r in ranks:
             if st[r]:
-                kept.append(f"{self.node(r)}:{self.keep_logs(r, SERVE, 'serve')}")
-                self.sh(r, f"docker rm -f {SERVE} >/dev/null 2>&1")
+                kept.append(f"{self.node(r)}:{self.keep_logs(r, self.serve, self.logdir)}")
+                self.sh(r, f"docker rm -f {self.serve} >/dev/null 2>&1")
             self.clear_build_locks(r)
         left, mem = [], []
         for r in ranks:
@@ -1171,7 +1327,7 @@ class Ctl:
         if left:
             qlog.warn("stop", "left over: " + "; ".join(left))
         if not quiet:
-            qlog.ok("stop", (f"{self.both} ranks down" if len(ranks) == self.world else "head down" if len(ranks) == 1
+            qlog.ok("stop", (f"{self.ranks_txt} down" if len(ranks) == self.world else "head down" if len(ranks) == 1
                              else f"{len(ranks)} of {self.world} ranks down") + " · nothing left over (container, GPU, "
                     f"processes, ports, /dev/shm, RDMA, checkpoint pages) · {' · '.join(mem)} · logs {', '.join(kept)}"
                     if kept and not left else ("nothing was running" if not kept else "down (see above)"))
@@ -1288,7 +1444,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
         except ValueError:
             return None
 
-    def leftovers(self, rank, name=SERVE, base=None):
+    def leftovers(self, rank, name=None, base=None):
         """What a stopped server (or pair run: its container `name`) could leave on a node: its container, GPU
         processes, server processes, listening ports (HTTP, NCCL bootstrap, RDMA all-reduce, command link), NCCL / CUDA
         files in /dev/shm, user RDMA queue pairs, and the checkpoint's pages in the page cache (the checkpoint folder's
@@ -1296,6 +1452,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
         here). base: others() from before the stop / run — GPU processes, server processes, /dev/shm files and queue
         pairs that were there then and not this run's are not counted (None: every one on the node is). → (problems,
         "N GiB free")"""
+        name = name or self.serve
         sv, cl = self.S["server"], self.S["cluster"]
         ports = [sv["port"], cl["nccl_port"], cl["nccl_port"] + 1, cl["link_port"]]
         if self.world > 2:  # (P714 comm2: the second ring's bootstrap)
@@ -1326,14 +1483,25 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
         return bad, f"{out.get('m', '?')} GiB free"
 
     def status(self):
+        other = None  # the model's other world's server on the head instead of this world's: /health is its
         for r in self.ranks:
-            s = self.sh(r, f"docker ps -a --filter name=^{SERVE}$ --format '{{{{.Status}}}}'").stdout.strip()
+            s = self.sh(r, f"docker ps -a --filter name=^{self.serve}$ --format '{{{{.Status}}}}'").stdout.strip()
             qlog.info("status", f"rank {r} {self.node(r)}: {s or 'no container'}")
+            for n, w in (self.alt.items() if r == 0 and not s else ()):
+                a = self.sh(0, f"docker ps -a --filter name=^{n}$ --format '{{{{.Status}}}}'").stdout.strip()
+                if a:
+                    qlog.warn("status", f"{self.node(0)}: {n} (world {w}) {a} — not world {self.world}'s; "
+                                        "./stop.sh stops it")
+                    other = w
+                    break
         h = self.health()
-        (qlog.ok if h == 200 else qlog.warn)("status", f"/health {h or 'no answer'}")
+        if other is not None:
+            qlog.warn("status", f"/health {h or 'no answer'} (the world {other} server's)")
+        else:
+            (qlog.ok if h == 200 else qlog.warn)("status", f"/health {h or 'no answer'}")
 
     def logs(self, n):
-        print(self.screen(0, SERVE, n))
+        print(self.screen(0, self.serve, n))
 
     def pair(self, name, cmd, timeout, models_parent):
         """(development: tools/tp2.sh's shape for any world — tools/tpn.sh) CMD + --rank R on every rank: ranks
@@ -1359,7 +1527,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
             over = time.time() - t0 > timeout
             if bad or over:
                 qlog.warn(tag, (f"rank {bad[0]} {st[bad[0]] or 'gone'}" if bad else f"over {timeout} s") +
-                          f" — stopping {self.both}")
+                          f" — stopping {self.both if self.world > 1 else 'it'}")
                 for r in self.ranks:
                     self.sh(r, f"docker stop -t 5 {cname} >/dev/null 2>&1")
                 break
@@ -1376,7 +1544,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
         if left:  # (as ./stop.sh checks a server's ranks)
             qlog.warn(tag, "left over: " + "; ".join(left))
         else:
-            qlog.ok(tag, f"nothing left over on {self.both} nodes (containers, GPU, processes, ports, /dev/shm, RDMA)")
+            qlog.ok(tag, f"nothing left over on {self.nodes_txt} (containers, GPU, processes, ports, /dev/shm, RDMA)")
         if any(rc[r] != "0" for r in self.ranks):
             for wr in self.wranks:
                 if rc[wr] != "0" or rc[0] != "0":
@@ -1387,7 +1555,7 @@ print(json.dumps({"g": sorted(gpu - ours), "p": sorted(srv - ours), "s": sorted(
 
 
 def main(argv):
-    over, rest = [], []
+    over, rest, ablit = [], [], False
     i = 0
     while i < len(argv):
         if argv[i] == "--":
@@ -1397,13 +1565,20 @@ def main(argv):
             over.append(argv[i + 1])
             i += 2
             continue
-        rest.append(argv[i])
+        if argv[i] == "--ablit":
+            ablit = True
+        else:
+            rest.append(argv[i])
         i += 1
     cmd = rest[0] if rest else "start"
     try:
-        c = Ctl(over)
+        c = Ctl(over, ablit)
     except settings.SettingsError as e:
         qlog.fail("start", str(e))
+    if cmd == "download" and c.ablit and ABLIT_MAKE:  # MODEL: ablit_make(ctl, args) — the folder made where missing
+        return ABLIT_MAKE(c, rest[1:]) or 0
+    if cmd in ("start", "restart", "download"):
+        c.ablit_ready()
     if cmd == "start":
         c.start()
     elif cmd == "restart":

@@ -60,13 +60,16 @@ struct Args {
   const float* xs;  // activation scales, 4 bytes a token a 128-k group (fp8b fp32, mxfp8_a8 4 × ue8m0): [M][ldxs]
   int ldxs;
   float lim;
+  float rc, rci;  // kEpiRelu2: c, fl(1/c)
 };
 
-// the epilogue of a CTA's tile (both prefill kernels): acc of warp (wrow, wcol) → E[token][row] fp32 in shared
-// memory (aliasing the pipeline: the caller has drained it) in EPP passes of EP tokens, then the store with the op
-template <class P, class C>
+// the epilogue of a CTA's tile (the prefill kernels): acc of warp (wrow, wcol) → E[token][row] fp32 in shared
+// memory (aliasing the pipeline: the caller has drained it; or a buffer of its own) in EPP passes of EP tokens, then
+// the store with the op. Threads 0 … C::NTH − 1 store; sync() is their barrier (__syncthreads, or a named barrier where
+// other warps of the CTA do not take part: gemm_pfmx4.cuh)
+template <class P, class C, class Sync>
 __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const float (&acc)[4][C::NJ][4], uint8_t* sm,
-                                         int nl, int row0, int tok0) {
+                                         int nl, int row0, int tok0, Sync sync) {
   constexpr int BN = C::BN, BM = C::BM, NJ = C::NJ;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int wrow = warp / C::WC, wcol = warp - wrow * C::WC;
@@ -77,7 +80,7 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
   const int nout = P_.glu ? P_.n / 2 : P_.n;
 #pragma unroll 1
   for (int pass = 0; pass < C::EPP; pass++) {
-    if (pass) __syncthreads();  // the previous pass's readers are done
+    if (pass) sync();  // the previous pass's readers are done
 #pragma unroll
     for (int mi = 0; mi < 4; mi++)
 #pragma unroll
@@ -89,7 +92,7 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
         E[m * C::ES + r + 8] = acc[mi][nj][2];
         E[(m + 1) * C::ES + r + 8] = acc[mi][nj][3];
       }
-    __syncthreads();
+    sync();
     const int tb = tok0 + pass * EP;  // the pass's first token
     // kEpiGluQ (where the tile holds whole quantization groups: fp8b 256-row tiles, mxfp8_a8 any): a warp a
     // token, lane i holds features F·i … F·i + F − 1 of the tile's BN / 2
@@ -134,6 +137,10 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
       } else {
 #pragma unroll
         for (int i = 0; i < 8; i++) v[i] = E[m * C::ES + j8 + i];
+        if (P_.epi == kEpiRelu2) {
+#pragma unroll
+          for (int i = 0; i < 8; i++) v[i] = relu2c(bf16r(v[i]), a.rc, a.rci);
+        }
       }
       if (P_.epi == kEpiF32) {
         float4* yp = reinterpret_cast<float4*>(reinterpret_cast<float*>(P_.y) + (size_t)tok * P_.ldy + f);
@@ -160,6 +167,11 @@ __device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const fl
           make_uint4(o[0], o[1], o[2], o[3]);
     }
   }
+}
+template <class P, class C>  // every thread of the CTA stores
+__device__ __forceinline__ void pf_store(const Args& a, const Part& P_, const float (&acc)[4][C::NJ][4], uint8_t* sm,
+                                         int nl, int row0, int tok0) {
+  pf_store<P, C>(a, P_, acc, sm, nl, row0, tok0, [] { __syncthreads(); });
 }
 
 template <class P, int BN, int BM, int ST, int KS, int NJ, int EPP, bool LATE>

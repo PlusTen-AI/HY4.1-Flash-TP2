@@ -1,17 +1,17 @@
-// indexpool.h — Hy4 flash IndexPool, the DSA layers' token selector (docs/model.md "IndexPool"), with the TP2 position
+// indexpool.h — Hy4.1 flash (HY4's kernels, the same target) IndexPool, the DSA layers' token selector (docs/model.md "IndexPool"), with the TP2 position
 // split. Numerics follow vLLM c58be70 (hy_v4_flash/nvidia/indexpool_ops.py, indexpool_prepare.py, compressed_indexer.py)
 // at every rounding point its Triton code shows; where vLLM's order is not observable (cuBLAS / DeepGEMM sums) the order
 // is fixed here and written next to the kernel. Every row's result is the same chain of operations for any M.
 //
 // One DSA layer, one step (both ranks run every call; only the pooling, scoring and local selection are split):
-//   idx_proj    x [M, 3072] bf16 → k̃ [M, 128] bf16 = bf16(RMSNorm(bf16(x · token_key_projectionᵀ))), hw [M, 16] bf16 =
-//               bf16(x · head_weight_projectionᵀ). fp16 weights, exact products, fp32 FMA chains: per output
-//               Σ_{s<32} (FMA chain over k ∈ [96s, 96s+96) from 0), the 32 segment sums added in order.
+//   idx_proj    y [M, 144] fp32 = x · [token_key_projection ‖ head_weight_projection]ᵀ (BF16, the caller's common
+//               linear: bf16 MMA, fp32 sums) → k̃ [M, 128] bf16 = bf16(RMSNorm(bf16(y[0:128]))), hw [M, 16] bf16 =
+//               bf16(y[128:144]) (idx_proj_epi; HY4's fp16 projection kernels are not ported).
 //   idx_pool    groups completed in the step and owned by this rank: [V|G] = raw · [key_value ; key_gate]ᵀ (fp32 FMA
 //               chains over k ascending), per-channel softmax over the 4 members (+ intra_group_ape), Σ in member order,
 //               RMSNorm(key_norm) in vLLM's lane-block order, bf16, RFQ at position 4g → the pool page. Then the step's
 //               last ≤ 16 raw keys go to the tail ring (members of open groups come from there in later steps).
-//   idx_query   qi [M, 16, 128] bf16 (query_projection, EXL3) → q8 [M, 16, 128] e4m3 + wq [M, 16] fp32 =
+//   idx_query   qi [M, 16, 128] bf16 (query_projection, the common BF16 linear) → q8 [M, 16, 128] e4m3 + wq [M, 16] fp32 =
 //               fp32(hw) · 16^-½ · 128^-½ · s_q (the query scale folded into the head weight).
 //   idx_select  scores L_g = s_g · Σ_h wq_h · ReLU(q8_h · k8_g) of this rank's groups g < p/4 (e4m3 MMA, fp32), then
 //               this rank's top min(511, local) by (higher score, lower g) → cand [M][512] (fixed size: one all-gather).
@@ -26,7 +26,7 @@
 #include "core/common.h"
 #include "kernels/idxsel/idxsel.h"
 
-namespace hy4 {
+namespace hy41 {
 
 constexpr int kIdxPageGroups = 64;           // groups per pool page (= 256 tokens: one rank page)
 constexpr int kIdxPage = 64 * kIdxKeyBytes;  // page bytes: 64 × 128 B e4m3 keys, then 64 fp32 scales
@@ -38,10 +38,8 @@ constexpr int kIdxProjN = kIdxDim + kIdxHeads;  // 144: token key ‖ head weigh
 // indices). Its context before the step is pos0 tokens. Steps with n ≤ 13 may be rolled back (the ring holds 16).
 using IdxSeq = idxsel::Seq;
 
-// One DSA layer's IndexPool weights (replicated on both ranks), the packed forms made by idx_pack.
+// One DSA layer's IndexPool weights (replicated on both ranks; pool packed by idx_pack_pool).
 struct IdxW {
-  const half* proj = nullptr;      // [3072][144] fp16, k-major: token_key_projection ‖ head_weight_projection (prefill)
-  const half* proj_nk = nullptr;   // [144][3072] fp16, the same rows as stored (decode, M ≤ 16)
   const bf16* tk_norm = nullptr;   // [128] token_key_norm
   const float* pool = nullptr;     // [128 k][32 lanes][8] fp32: lane l's key_value then key_gate columns
                                    //   l, 32 + l, 64 + 2l, 65 + 2l (the channels a lane owns in the pooling kernel)
@@ -79,13 +77,16 @@ __host__ __device__ inline int idx_local_groups(int U, int rank, int nrank) {
 
 // ---- weights (once per layer, at load) ---------------------------------------------------------------------------
 void idx_rope_inv(float* inv, float theta, cudaStream_t s);  // vLLM's θ ** (−arange(0, 64, 2) / 64), on the GPU
-// tk [128, 3072] fp16, hwp [16, 3072] fp16 → proj [3072][144], proj_nk [144][3072]; wv, wg [128, 128] fp32 → pool
-void idx_pack(const half* tk, const half* hwp, const float* wv, const float* wg, half* proj, half* proj_nk,
-              float* pool, cudaStream_t s);
+// wv, wg [128, 128] fp32 (key_value / key_gate projections) → pool
+void idx_pack_pool(const float* wv, const float* wg, float* pool, cudaStream_t s);
+
+// M-RoPE: the engine's per-slot table (consts.h RopeTab) idx_pool / idx_query read for the rotary position of a group key
+// (its first member's position, vLLM indexpool_prepare's group coordinates) and of a query; null (default) = row index
+void idx_rope_tab(const RopeTab* rt);
 
 // ---- one step ----------------------------------------------------------------------------------------------------
-// y: scratch [M][144] fp32
-void idx_proj(const bf16* x, int M, const IdxW& w, float* y, bf16* kt, bf16* hw, cudaStream_t s);
+// y [M][144] fp32 (the projections' sums) → kt [M, 128], hw [M, 16]
+void idx_proj_epi(const float* y, int M, const IdxW& w, bf16* kt, bf16* hw, cudaStream_t s);
 // kt [M, 128]: this step's k̃ (rows as in seqs); writes the pooled groups this rank owns, then the tail ring
 void idx_pool(const bf16* kt, const IdxSeq* seqs, int B, int M, const IdxW& w, IdxCache c, cudaStream_t s);
 void idx_query(const bf16* qi, const bf16* hw, const IdxSeq* seqs, int B, int M, const IdxW& w, uint8_t* q8,
@@ -108,8 +109,10 @@ void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
                     IdxCache c, float* L, int ldl, cudaStream_t s);
 // P2114 (tests): sample page stride, rows a pass, the path's least local groups (0 = by context / workspace / 12288)
 void idx_p330_st(int st, int rows, int min_n);
+// P2126 (tests): the sample rank of T0 and the candidate room (0: the rule) — to send rows down its fallback
+void idx_p2126_force(int r, int room);
 // P2114 stage by stage (tests): ms[5] = sample score, T0, main score, select, main score keeping nothing
 void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
                    IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms);
 
-}  // namespace hy4
+}  // namespace hy41

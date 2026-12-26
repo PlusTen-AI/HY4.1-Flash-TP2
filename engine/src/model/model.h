@@ -1,19 +1,23 @@
-// model.h — one step of Hy4 flash on this rank (TP=2; docs/model.md, docs/design.md), kernels from src/kernels/*.
+// model.h — one step of Hy4.1 flash on this rank (TP=2; docs/model.md, docs/design.md), kernels from src/kernels/*.
+// Ported from HY4 (models/hy4-flash, the same target architecture): its step, caches, IndexPool / attention / iHC
+// kernels and DFly interface; the linears on the checkpoint's own formats (consts.h).
 // A step takes M = Σ_b T_b rows: rows of sequence b are consecutive positions starting at the slot's history length
 // (caches are positional; the caller continues a slot's sequence or resets it). Every rank makes the same calls in the
 // same order (collectives in every layer). Output: fp32 logits [R, 120832] on both ranks (each rank computes its vocab
 // half with lm_head, the halves are all-gathered).
 //
-// TP = 2 layout (results/runs/2026-11-27-session2/plan.md decision 4, tools/tensor_table.py):
+// TP = 2 layout (HY4's: tools/tensor_table.py):
 //   DSA (12 layers): MLA latent rows and IndexPool keys split by position — token t on rank (t >> 8) & 1. Each rank
 //     scores its own groups (local top-511 → all-gather → idx_merge: the same global list on both), attends with all 32
 //     heads over its own positions (fp32 partials), the partials are exchanged and merged (attn_merge2), then 16 heads a
 //     rank for W_UV · gate · o_proj (partial sums → bf16 all-reduce → post_proj_norm).
 //   SWA (30 layers): KV replicated (a ring of kWindow + logit_rows rows a slot), heads 32 + 32.
-//   MoE: router, latent projections replicated; every routed expert's and the shared expert's intermediate 768 + 768.
+//   MoE: router, latent projections replicated; every routed expert's and the shared expert's intermediate 768 + 768
+//     (the experts' down input quantized per token over the rank's 768 — design decision ②).
 //   Engram: hash heads 0–7 on rank 0, 8–15 on rank 1 (each rank's table rows), partial projections all-reduced.
 //   Every all-reduce of bf16 partials is bf16(a + b), then the RMSNorm that vLLM fuses with it.
 #pragma once
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -30,21 +34,21 @@
 #include "core/weights.h"
 #include "kernels/attn/attn.h"
 #include "kernels/engram/engram.h"
-#include "kernels/exl3/exl3.h"
+#include "kernels/gemm/gemm.h"
 #include "kernels/ihc/ihc.h"
 #include "kernels/indexpool/indexpool.h"
+#include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "kernels/sample/sample.h"
+#include "model/vision.h"
 
-namespace hy4 {
+namespace hy41 {
 
 // Debugging (core/stage.h): chk_stage marks, sync mode (HY4_SYNC / sync_mode()), per-stage times (prof_take).
 
-// SpecSeq / SpecStats (core/spec.h): one sequence in speculative generation, the round's phase times. Here (DFly2,
-// model/dfly.cc): drafts = the drafter's 5 proposals for positions pos + 1 … (greedy, from the target row that
-// produced `last`: its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41); conf = the
-// checkpoint's confidence head on each draft's corrected hidden h' (model.dfly_layers.confidence_head: fp32 bias +
-// Σ w·h', host, fixed order), read by P803's gate only; qp is not used.
+// SpecSeq / SpecStats (core/spec.h): one sequence in speculative generation, the round's phase times. Here (DFly2.1,
+// model/dfly.cc — its owner's): drafts = the drafter's proposals (≤ kDflyBlock − 1) for positions pos + 1 … from the
+// target row that produced `last` (its final hidden and the IndexPool selections of layers 25 / 29 / 33 / 37 / 41).
 
 // P125 kv_pool: a step (or a spec round) needs pool chunks the pool does not have → KvFull (core/cache.h), thrown
 // before anything changed, on both ranks at the same call; the server ends that slot's request and goes on.
@@ -59,6 +63,7 @@ struct EngineCfg {
   int max_rows = 4096;   // M per step (prefill chunk)
   int logit_rows = 64;   // rows that can get logits in one step (≥ a verify / copy round)
   int pool_tokens = 0;   // (kept for the binding's signature; the managed pool needs no warm-up room)
+  int engram_form = 1;   // [engram] form: 1 fp8 (rows converted at load: Hy4's QAT form, the served default), 0 bf16
 };
 
 class Engine {
@@ -102,9 +107,22 @@ class Engine {
   int rank() const { return c_.rank; }
   const EngineCfg& cfg() const { return c_; }
 
-  // ---- Engram (layers 1, 11, 21, 31): this rank's hash heads' table rows (32 GB) into managed memory --------------
+  // ---- Engram (layers 1, 11, 21, 31): EngineCfg::engram_form. fp8: this rank's hash heads' rows converted at load into
+  // managed memory (30.1 GiB a rank). bf16 (the lossless base path): no reservation — rank 0 maps the checkpoint's
+  // tables (mmap, the page cache) and gathers every step's rows of all 16 heads on the host; rank 1 gets its heads'
+  // rows from rank 0 by a gather before the step (cluster.weights_on "head": rank 1 has no file)
   void engram_init();
   bool engram() const { return eng_ready_; }
+
+  // ---- images (model/vision.h; server/media.py) -------------------------------------------------------------------
+  // The tower on every rank (tensor table vit.* rep; no collective). set_input_embeds: the next step's rows that take
+  // the tower's staging rows (in order) in place of their token embeddings (all 4 residual streams; the step runs
+  // eagerly). set_mrope: the slot's M-RoPE positions (consts.h RopeTab: pos3 flat [3 · e] for its rows < e, later rows
+  // p + delta; [] and 0: plain positions again — also after reset), read by the rotary kernels (attention prep /
+  // absorb, IndexPool keys / queries) and so by every step of the slot, its cached decode and the drafter's rows.
+  Vision* vision() const { return vis_.get(); }
+  void set_input_embeds(const std::vector<int>& rows);
+  void set_mrope(int slot, const std::vector<int>& pos3, int delta);
 
   // ---- P125 kv_pool: accounting of the growing caches (DSA MLA rows, IndexPool pages) in 2 MiB chunks -----------
   // The growing caches of all slots live in cudaMallocManaged arrays (preferred location + accessed by the GPU) of
@@ -121,6 +139,10 @@ class Engine {
   size_t kv_total() const { return pool_on_ ? kv_total_ : 0; }
   // both nodes' MemAvailable in GiB [rank0, rank1] (a collective: every rank calls it in the same order)
   std::vector<double> mem_free_gib();
+  // iface test call hidden_hash (pf_timeline's arms): FNV-1a 64 (16 hex digits) of the last step's head inputs for its
+  // rows 0 … rows − 1 — the residual R [rows][4][3072] bf16, the last FFN's normed output [rows][3072] bf16 and its post
+  // weights [rows][4] fp32 (a prompt chunk: every row; with P261 the head's gather made them whole on each rank)
+  std::string hidden_hash(int rows);
 
   // ---- P146 prefix_ckpt (needs P125) ---------------------------------------------------------------------------------
   // What a slot holds beyond its positional rows only moves forward: the 30 SWA rings (positions Q − R … Q − 1 by
@@ -145,18 +167,16 @@ class Engine {
   size_t ckpt_chunks(int id) const { return ck_.at(id).pos >= 0 ? ckpt_need(ck_[id].pos) : 0; }
   size_t ckpt_held(int slot) const;
 
-  // ---- DFly2 speculative decoding (model/dfly.cc) --------------------------------------------------------------------
+  // ==== DFly section (public; model/dfly.cc — the drafter's owner may append declarations here) =========================
   void dfly_init();
   bool dfly() const { return dfl_ != nullptr; }
   // the first token of a sequence whose prompt ran in the last step (its logits row lrow), sampled as run() samples
   // (ctr = q.pos = the token's position); sets q.last, q.pos, q.src_ok. No drafts yet (spec_draft).
   int spec_first(SpecSeq& q, int lrow);
-  // drafts (greedy; P3201: drawn from q for temp > 0) at the sequences' anchors (q.last at q.pos) from each slot's kept
-  // source row (position q.pos − 1)
+  // drafts at the sequences' anchors (q.last at q.pos) from each slot's kept source row (position q.pos − 1)
   void spec_draft(const std::vector<SpecSeq*>& seqs);
-  // verify [last, drafts…] of every sequence in one target step, accept (greedy: the target's argmax; temp > 0:
-  // spec_accept with the greedy drafts' one-hot q, or — P3201 — the q rows the drafts were drawn from), keep the
-  // accepted rows, the source row, then draft the next round.
+  // verify [last, drafts…] of every sequence in one target step, accept (core/spec), keep the accepted rows, the
+  // source row, then draft the next round.
   // Returns per sequence the emitted tokens (1 … k + 1, ≤ cap). The caches and the history end as plain decoding of
   // the emitted tokens would have left them.
   std::vector<std::vector<int>> spec_round(const std::vector<SpecSeq*>& seqs, bool draft_next = true);
@@ -164,10 +184,15 @@ class Engine {
   // it), then the DFly drafts unless every copied token and then `follow` (≥ 0) came out.
   std::vector<int> spec_copy(SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next);
   const float* spec_logits(int* rows) const;   // the last verify step's logits [rows, V]
-  const float* draft_logits(int* rows) const;  // the last drafting's logits [5][B][V] (tests)
+  const float* draft_logits(int* rows) const;  // the last drafting's logits [drafts][B][V] (tests)
   SpecStats spec_stats(bool reset);
   // per sequence of the last spec_round / spec_copy, the drafts (copied tokens) it verified (iface 1 spec_verified)
   const std::vector<int>& spec_verified() const;
+  // the verify lengths' round cost table (rule ③): ms of a round of B = 1 … nb sequences and R = 0 … rmax verify rows,
+  // flattened [B][rmax + 1]; empty: none (each sequence by the gate HY41_DFLY_GATE). A collective (rank 0's numbers)
+  void spec_round_cost(const std::vector<float>& ms, int rmax);
+  void spec_calib(const std::vector<float>& xy);  // the confidence's calibration (dfly.cc; empty: none)
+  // ==== end of the DFly section (public) ================================================================================
 
   struct AttnW;
   struct FfnW;
@@ -183,9 +208,8 @@ class Engine {
   cudaStream_t s_ = nullptr;
   std::vector<std::unique_ptr<Layer>> L_;
   IhcW head_;
-  Exl3Mat lm_;
-  uint16_t* emb_ = nullptr;  // embed_tokens.trellis [V, 1164]
-  half* emb_signs_ = nullptr;
+  Lin lm_;                    // lm_head: this rank's vocabulary half [60416, 3072] BF16, fp32 logits
+  bf16* emb_ = nullptr;       // embed_tokens.weight [V, 3072] BF16 (replicated)
   std::vector<void*> arena_;  // device weight blocks
   uint8_t* ar_ptr_ = nullptr;
   size_t ar_left_ = 0;
@@ -196,13 +220,15 @@ class Engine {
   template <typename T>
   void want(const std::string& name, T** dst) { lq_.emplace_back(name, (void**)dst); }
   void flush();
-  void want_exl3(Exl3Mat& m, const std::string& key);  // m must stay where it is until flush()
-  size_t xws_bytes_ = 0;                                // the EXL3 tiled path's workspace
-  void load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer = true);
+  std::vector<Lin> lins_;       // every Lin of the engine (freed at the end)
+  std::vector<GemmLin> glins_;  // every format-GEMM weight (freed at the end; their k sizes the GemmWs)
+  // lin_upload of this rank's slices (BF16 only), kept for freeing; pack12 −1: by P013 / P098 (lin_pack12, lin12_prefill)
+  Lin lin(const std::vector<std::string>& names, int pack12 = -1);
+  GemmLin glin(const std::string& name);                                     // FP8 block → kGemmFp8e8Rq
+  void load_attn(AttnW& a, const std::string& p, bool dsa, bool fp8, bool indexer = true);  // fp8: q_b / gate / o FP8 block
   void load_experts(FfnW& f, const std::string& p);
+  uint8_t *exp_host_ = nullptr, *exp_dev_ = nullptr;  // the experts' staging (pinned host, device) during the load
   void load_layer(int i);
-  void grow_xws();
-  size_t xws_have_ = 0;
 
   // caches
   int dsa_of_[kLayers], swa_of_[kLayers];  // layer → DSA / SWA index (−1)
@@ -232,22 +258,53 @@ class Engine {
   std::vector<Ckpt> ck_;
   void ckpt_move(int slot, uint8_t* buf, bool save);
 
+  // images
+  std::unique_ptr<Vision> vis_;
+  std::vector<int> vgiven_;                  // set_input_embeds' rows (the next step's)
+  std::vector<std::array<int, 3>> vruns_;    // the step's given rows as runs (row, staging row, n)
+  int* d_iota_ = nullptr;                    // device 0 … max_rows − 1 (the runs' row maps)
+  RopeTab* rtab_d_ = nullptr;                // device [slots] (attn_rope_tab / idx_rope_tab)
+  std::vector<RopeTab> rtab_h_;              // host copies; p3 device memory of each slot's table
   // Engram
   std::vector<std::unique_ptr<EngramL>> eng_;
   EngramHash ehash_{};
   bool eng_ready_ = false;
+  // form bf16 through mmap (engram_rows: before each step, outside its graph)
+  bool eng_mmap_ = false;
+  struct EngMap {
+    const uint8_t* rows = nullptr;  // the table's row 0 in the mapping (rank 0)
+    void* map = nullptr;
+    size_t len = 0;
+  } emap_[4];
+  std::vector<int32_t> etm_;           // host copy of the hash's token map [V]
+  int64_t emul_[4][3] = {}, epr_[4][16] = {}, eoff_[4][16] = {};
+  int epad_ = 0;                       // token_map[pad]
+  bf16* erow_h_ = nullptr;             // pinned [2][4][max_rows][8][96]: this rank's heads' rows | rank 1's (rank 0)
+  int* esyn_h_ = nullptr;              // pinned [4][max_rows][16]: each row's index in the step's rows (−1: no update)
+  bf16 *erow_d_ = nullptr, *erow_r_ = nullptr;  // device: the same two halves; the gather's [rank 0's | rank 1's] part
+  int* esyn_d_ = nullptr;
+  std::vector<int> ehash_h_;           // [4][M][16] the step's hashes (host)
+  int ehash_m_ = 0;                    // rows of the step ehash_h_ holds (checked against d_hash_ at the next step)
+  long ehash_ok_ = 0;
+  void engram_rows(const std::vector<int>& ids, const std::vector<int>& ss, const std::vector<int>& look);
 
   // activations [max_rows, …]
   MoeScratch* moe_ = nullptr;
-  bf16 *R_, *inp_, *aout_, *fout_, *zb_, *cqr_, *cq_, *kvr_, *krow_, *q_, *q576_, *o_, *g_, *y_;
-  bf16 *kt_, *hw_, *qi_, *ex_, *ep_, *g1_, *u1_, *a1_, *xl_, *yl_;
-  float *post_a_, *post_f_, *ihc_ws_, *part_, *recv_, *idx_y_, *wq_, *z32_, *mw_;
+  bf16 *R_, *inp_, *aout_, *fout_, *zb_, *qkv_, *cq_, *krow_, *q_, *q576_, *o_, *g_, *y_;
+  uint8_t *cq8_ = nullptr, *cqs_ = nullptr;  // P4781: q_b's e8b activation [MR][1024] + UE8M0 [MR][8] (attn.prep)
+  // P4784 gate_q8: the SWA gate's e8b activation (attn.g8 on this rank's rows, gathered) — q [MR][kGqLd] (3072 used) +
+  // UE8M0 [MR][kGqLd / 128] (24 used): rows of 4096 / 32 bytes — core/program's row gathers take 16-byte multiples and
+  // e8b scales a row are ldq / 128 bytes
+  static constexpr int kGqLd = 4096;
+  uint8_t *gq8_ = nullptr, *gqs8_ = nullptr;
+  bf16 *kt_, *hw_, *qi_, *ex_, *ep_, *g1_, *u1_, *a1_, *xl_, *yl_, *zs_;
+  float *post_a_, *post_f_, *ihc_ws_, *part_, *recv_, *idx_y_, *wq_, *z32_, *mw_, *ep32_;
   uint8_t* q8_ = nullptr;
   IdxCand *cand_, *cand2_;
   int *d_ids_, *d_idx_, *d_hash_, *d_mids_, *d_lrows_, *d_starts_, *d_look_;
   AttnRow* d_arow_ = nullptr;
   IdxSeq* d_iseq_ = nullptr;
-  void *xws_ = nullptr, *aws_ = nullptr, *iws_ = nullptr;
+  void *aws_ = nullptr, *iws_ = nullptr;
   size_t iws_bytes_ = 0;
   // logit rows [logit_rows, …]
   bf16 *Rg_, *fg_, *hbuf_;
@@ -257,9 +314,9 @@ class Engine {
 
   // DFly sources: per slot the final hidden of the row that produced its last token and the 5 layers' selections
   bf16* src_h_ = nullptr;   // [slots][3072]
-  int* src_sel_ = nullptr;  // [slots][5][2048]
+  int* src_sel_ = nullptr;  // [slots][kDflyLayers][2048]
   std::vector<long> src_pos_;  // −1: none
-  int* sel_st_ = nullptr;   // the step's stashed lists [5][logit_rows][2048] of rows d_st_
+  int* sel_st_ = nullptr;   // the step's stashed lists [kDflyLayers][logit_rows][2048] of rows d_st_
   int* d_st_ = nullptr;     // rows stashed (step-local) [logit_rows]
   int n_st_ = 0;
   bool verify_ = false;     // the step is a verify: all its rows stashed
@@ -286,33 +343,39 @@ class Engine {
   StepInputs si_;
   Lanes lanes_;
   static constexpr int kSides = 4;  // side streams (1 attention pieces / shared expert, 2 router, 3 P759, 4 Engram)
-  void* sws_[kSides + 1] = {};      // the side streams' EXL3 workspaces (decode-path rows)
-  size_t xws_side_ = 0;
+  GemmWs gws_[kSides + 1] = {};     // the format GEMM's scratch per stream (0 main: max_rows; sides: decode-path rows)
+  int gkind_ = kGemmDec;            // the step's kind for the format GEMM (decode / verify vs prefill chunk)
   bf16* ep4_ = nullptr;             // [4][logit_rows][kEngramProjN]: the Engram projections of a decode-path step
+  float* ep4f_ = nullptr;           // … their fp32 sums before the bias / rounding
   IdxSeq* d_lseq_ = nullptr;        // [kPfMaxLanes] the lanes' sequences (device)
   static constexpr int kPfMaxLanes = 8;
   int M_ = 0, B_ = 0, NR_ = 0, maxpos_ = 0;  // the step: rows, sequences, logit rows, max position (graph: bucketed)
   bool dn_ = false;                 // P2412: the sublayers' output norms folded into the next iHC pre
+  bool epost_ = false;              // P2802: the Engram layers' iHC post step folded into engram.update
   struct Bufs {
-    int R, INP, AOUT, FOUT, ZB, PA, PF, CQR, KVR, CQ, KROW, Q, Q576, O, G, Y, KT, HW, QI, Q8, WQ, CAND, CAND2, IDX,
-        PART, RECV, HASH, EP, MIDS, MW, XL, YL, Z32, A1, HEAD, MLA, IDXC, SWAN, SWAO;
+    int R, INP, AOUT, FOUT, ZB, PA, PF, CQ, KROW, Q, Q576, O, G, Y, KT, HW, QI, Q8, WQ, CAND, CAND2, IDX,
+        PART, RECV, HASH, EP, MIDS, MW, XL, YL, Z32, A1, HEAD, MLA, IDXC, SWAN, SWAO, QKV, ZS, GQ, GQS;
   } b_{};
   void build_program();  // layer.cc
-  void* ws(int sid) const { return sid ? sws_[sid] : xws_; }
+  GemmWs& gws(int sid) { return gws_[sid]; }
+  // an attention projection of layer L that is FP8 block on layers 1–41 and BF16 on layer 0: y bf16 [M, n]
+  void aproj(const Lin& l, const GemmLin& g, const bf16* x, int ldx, int M, bf16* y, int sid, cudaStream_t s);
+  // the format GEMM on an e8b activation already quantized (P4780: q e4m3 [M][ldq], qs UE8M0 [M][ldq / 128])
+  void aproj_q(const GemmLin& g, const uint8_t* q, const uint8_t* qs, int ldq, int M, bf16* y, int sid, cudaStream_t s);
   bf16* ep_of(int e) const;  // an Engram layer's projection rows of this step
 
-  // DFly (model/dfly.cc)
+  // ==== DFly section (private; model/dfly.cc — the drafter's owner may append members here) ==========================
   static void dfly_delete(Dfly* d);
   std::unique_ptr<Dfly, void (*)(Dfly*)> dfl_{nullptr, &dfly_delete};
   std::unique_ptr<Spec> spec_;  // the rounds (core/spec.h): verify, accept, commit, draft
   SpecTarget target();
   void dfly_forward(const std::vector<SpecSeq*>& seqs);
-  void dfly_load_head();  // P3203 draft_head (dfly.cc)
   // a draft layer's DSA attention (q_b + absorb done by the caller when side: the gate then comes from side stream 0)
   void dfly_attn(AttnW& a, int d, int M, const bf16* x, const int* list, int ld, const AttnRow* rows, bf16* out,
                  bool side);
   void spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
                    const std::vector<int>& keep);
+  // ==== end of the DFly section (private) ===============================================================================
 };
 
-}  // namespace hy4
+}  // namespace hy41

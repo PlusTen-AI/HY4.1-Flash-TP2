@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""prompts.py — the correctness gate's prompts as token ids: the checkpoint's own chat_template.jinja rendered with
-jinja2 (as transformers' apply_chat_template does: sandboxed env, trim_blocks, lstrip_blocks, loopcontrols, tojson with
-ensure_ascii=False) and encoded with tokenizer.json (no special tokens added). reasoning_effort high (thinking on).
-  python3 tools/ref/prompts.py <model_dir> <out.json>
-Three conversations: ko_short (a Korean question, ~100 tokens), en_tools (~1K: tools, a past tool call and its result,
-the model answers from it) and doc_long (~4K: past the indexer's 2,048 + the 512 window, so IndexPool really selects)."""
+"""prompts.py — Hy4.1 flash prompts as token ids: the checkpoint's own chat_template.jinja (byte-identical to Hy4 flash's)
+rendered with jinja2 (as transformers' apply_chat_template does: sandboxed env, trim_blocks, lstrip_blocks, loopcontrols,
+tojson with ensure_ascii=False) and encoded with tokenizer.json (no special tokens added). reasoning_effort high
+(thinking on). Carried over from models/hy4-flash/tools/ref/prompts.py.
+  python3 tools/ref/prompts.py <model_dir> <out.json> [gate|kl]
+gate (default): ko_short (~100 tokens), en_tools (~1K: tools, a past tool call and its result) and doc_long (~4K: past
+the indexer's 2,048 + the 512 window, so IndexPool really selects).
+kl: the Engram BF16-vs-FP8 KL set (one run, answer tokens) — two prose (ko_prose, en_prose) and two code (code_write,
+code_fix) single-turn questions."""
 import hashlib
 import json
 import os
@@ -121,8 +124,28 @@ def convs(readme):
     }
 
 
+def kl_convs():
+    u = lambda t: dict(messages=[{"role": "user", "content": t}])  # noqa: E731
+    return {
+        "ko_prose": u("요즘 회사에서 하루 종일 회의에 시달려서 정작 집중해서 일할 시간이 없어. 회의를 줄이면서도 팀과 소통이 "
+                      "끊기지 않게 하려면 어떻게 해야 할지, 내가 내일부터 바로 해 볼 수 있는 방법 위주로 정리해 줘."),
+        "en_prose": u("Explain to a curious twelve-year-old why the sky is blue during the day but turns red and orange "
+                      "at sunset, and why clouds look white. Use one everyday comparison and keep it to a few short "
+                      "paragraphs."),
+        "code_write": u("Write a Python function `merge_intervals(intervals: list[tuple[int, int]]) -> "
+                        "list[tuple[int, int]]` that merges overlapping or touching intervals and returns them sorted. "
+                        "Include a docstring, handle the empty list, and add three small doctest examples. Then state "
+                        "its time and space complexity."),
+        "code_fix": u("This JavaScript function should return the average of the numbers in an array, but it gives "
+                      "wrong results and sometimes NaN. Find every bug, explain each one in a sentence, and give the "
+                      "fixed code.\n\n```js\nfunction average(nums) {\n  let sum;\n  for (let i = 0; i <= nums.length; "
+                      "i++) {\n    sum += nums[i];\n  }\n  return sum / nums.length - 1;\n}\n```"),
+    }
+
+
 def main():
     model, out = sys.argv[1], sys.argv[2]
+    which = sys.argv[3] if len(sys.argv) > 3 else "gate"
     tpath = os.path.join(model, "chat_template.jinja")
     src = open(tpath, encoding="utf-8").read()
     print(f"[prompts] template sha256 {hashlib.sha256(src.encode()).hexdigest()[:16]} · tokenizer sha256 "
@@ -133,7 +156,7 @@ def main():
     readme = open(os.path.join(model, "README.md"), encoding="utf-8").read()
     readme = readme[readme.index("## Model Introduction"):]  # skip the badges / table of contents
     res = {}
-    for name, kw in convs(readme).items():
+    for name, kw in (convs(readme) if which == "gate" else kl_convs()).items():
         if "doc" in kw:
             # the longest prefix of whole lines that keeps the prompt at ≤ 4,200 tokens
             lines, lo, hi = kw["doc"].split("\n"), 1, None

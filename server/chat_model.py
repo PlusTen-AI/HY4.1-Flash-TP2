@@ -1,15 +1,47 @@
-"""Hy4 flash's part of the chat side (server/chat.py is the common frame, docs/iface.md §2): the template's markers
-(server/proto/chat_template.jinja, tencent/Hy4-flash @ 1e3e400), the efforts onto its reasoning_effort, and the
-tool-call grammar of vLLM's hy_v4 tool parser with its argument typing (proto/tool_args.py). The reply flow is the
-common BlockParser (vLLM's hy_v4 reasoning and tool parsers, on token ids so text the model spells in pieces stays text):
-the reply starts in reasoning when the prompt ends with an open <think> (a leading <think> is dropped); </think>
-switches to content; with tools offered, <tool_calls> (or a bare <tool_call>, as vLLM) starts the tool block of
-<tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>; each call is emitted at its </tool_call> (the
-one-call stop token ends the reply there), arguments typed by the tool's schema as vLLM's _parse_value and dumped as
-JSON (ensure_ascii False); text between and after the calls is dropped (vLLM). A call that breaks the grammar (vLLM
-strict: empty name, unbalanced tags, text left between arguments) is returned as content text. Added tokens marked
-special (turn markers, …) never show in text; the think / tool / arg tags outside the places above are text, as vLLM's
-skip_special_tokens decoding keeps them. <｜hy_end｜> (generation_config eos 120025) ends the reply. Stdlib only."""
+"""Hy4.1 flash's part of the chat side (server/chat.py is the common frame, docs/iface.md §2): the template's markers
+(server/proto/chat_template.jinja = the checkpoint's, tencent/Hy4.1-flash-INT4 @ 511b3709), the efforts onto its
+reasoning_effort, the content format and image placement as the official server hands them to the template, and the
+reply parser — vLLM's hy_v4 reasoning and tool parsers (vLLM @ c5b74da, the model card's serving command
+`--reasoning-parser hy_v4 --tool-call-parser hy_v4`), on token ids.
+
+Content (vLLM's HYV4Renderer, renderers/hy_v4.py: the checkpoint's own template is served with content format
+"string"): a message's text parts are joined by "\\n"; a user message's images go first, each its placeholder
+(<｜hy_image▁start｜><｜hy_image▁pad｜><｜hy_image▁end｜>, the template's), "\\n" between them and before the text —
+vLLM's string-format placement (renderers/chat_utils/chat_message.py get_full_multimodal_text_prompt, interleave off;
+its "<image>" stand-in becomes those tokens, hy_v4/common/mm_preprocess.py). server/media.py expands each pad into the
+picture's rows.
+
+Efforts (the template knows reasoning_effort high — its default — and no_think): none / no_think / enable_thinking false
+→ no_think; minimal, low → high with [thinking] budget_low; medium → high with budget_medium; high, xhigh, max or none
+named → high with budget_high (0 = no budget, the default at every level).
+
+Reply flow (vLLM's parsers, the tags on their token ids: a tag the model spells as BPE text is text — toolstd rule 6):
+- reasoning (the prompt ends with an open <think>): up to </think>; a <think> it writes is dropped (the reasoning
+  parser's streaming path); after </think> the content.
+- content: with tools offered, <tool_calls> — or a bare <tool_call> before any <tool_calls> (vLLM recovers the
+  envelope) — starts the tool block, the text before it stays content. Without tools the tags are text (they are not
+  special tokens: vLLM's decoding keeps them).
+- the block, parsed whole at its </tool_calls> as vLLM's strict extractor parses it (hy_v4_tool_parser.py
+  _extract_tool_calls_strict, the parser's strict=True): as many <tool_call> as </tool_call>, every body
+  NAME<arg_key>k</arg_key><arg_value>v</arg_value>… with a non-empty name (stripped), the argument tags balanced and
+  nothing but whitespace between the pairs; text between calls is not checked; keys as written, values typed by the
+  tool's schema (proto/tool_args.py, vLLM's _parse_value), dumped as JSON (ensure_ascii False); a later duplicate key
+  wins. At least one call. Anything else — or a tool schema the typing trips on (e.g. a "type" that is a number) —
+  → the block as content text and no calls (vLLM: the raw output, its except Exception). The text
+  after the block is dropped (vLLM keeps only the content before it) — after a block returned as text it stays text.
+- a call to a tool the request does not declare: passed, with a warning (vLLM does not check names).
+- the reply's end (its end token, finish "stop") before </tool_calls>: a bare block gets the envelope closed (vLLM) — all
+  calls closed → the calls, one left open → the block as text; a <tool_calls> block without its end → text (vLLM:
+  "Malformed tool block wrapper"). The one-call stop (parallel_tool_calls false / named: the scheduler ends the reply
+  at the first </tool_call>) closes the block there.
+- cut by max_tokens (finish "length") inside a call: every call of the reply dropped, no block text, the content before
+  kept, the finish staying "length" (ours, every engine's rule — vLLM would return the cut markup as content); every call closed
+  when cut (only the envelope's end missing) → the calls.
+- tool_choice "none": a block the model writes anyway is dropped (the common frame's rule).
+The block is sent when it is complete (streaming too), so a reply that is cut later never has sent half its calls.
+Added tokens marked special (turn markers, …) never show in text. <｜hy_end｜> (generation_config eos 120025) ends the
+reply. Stdlib only."""
+from proto.stream import Detok, add_call, qlog
 from proto.tool_args import _parse_value
 
 # ---- the template ---------------------------------------------------------------------------------------------------
@@ -27,24 +59,37 @@ KEY = f"<arg_key{HYTK}>"
 KEY_END = f"</arg_key{HYTK}>"
 VALUE = f"<arg_value{HYTK}>"
 VALUE_END = f"</arg_value{HYTK}>"
-# a call body's structure (parse_call): the argument tags — and the turn markers, which split a body's text as 0.2.2's
-# parser did (a call holding one breaks the grammar)
-GRAMMAR = (KEY, KEY_END, VALUE, VALUE_END, START, MIDDLE, END)
+GRAMMAR = (KEY, KEY_END, VALUE, VALUE_END)  # a call body's tags (Chat.ids: the parser reads them by id)
 KNOWN_ROLES = ("system", "user", "assistant", "tool")  # roles the template compares against (others print their name)
-KWARGS = ("preserved_thinking", "raw_last_assistant", "fallback_strategy")  # client template kwargs passed through
+# client chat_template_kwargs passed through (vLLM passes every one): the template's own switches
+KWARGS = ("preserved_thinking", "raw_last_assistant", "fallback_strategy", "add_vision_id")
 MSG_STARTS = (START,)  # the marker that opens every message (its role follows as text): the scheduler keeps a prefix
 # checkpoint at the start of a prompt's last message (P146)
+CONTENT_FORMAT = "string"  # vLLM's HYV4Renderer for the checkpoint's own template
+MEDIA_TYPES = ("image_url", "image", "video_url", "video")
 
 
 def prepare_message(m):
-    """The template only compares, tests for emptiness and concatenates client strings: nothing to do first."""
-    return m
+    """A user message whose content holds image parts (the common frame keeps them in a list, in authored order) →
+    vLLM's string-format content: the pictures first, "\\n" between them and before the joined text (no text: only
+    between them). Other messages as they are."""
+    c = m.get("content")
+    if not isinstance(c, list) or not any(isinstance(p, dict) and p.get("type") in MEDIA_TYPES for p in c):
+        return m
+    media = [p for p in c if isinstance(p, dict) and p.get("type") in MEDIA_TYPES]
+    texts = [p["text"] if isinstance(p, dict) else p for p in c
+             if not (isinstance(p, dict) and p.get("type") in MEDIA_TYPES)]
+    out = []
+    for i, p in enumerate(media):
+        if i:
+            out.append({"type": "text", "text": "\n"})
+        out.append(p)
+    if texts:
+        out.append({"type": "text", "text": "\n" + "\n".join(texts)})
+    return dict(m, content=out)
 
 
 # ---- efforts --------------------------------------------------------------------------------------------------------
-# The template knows reasoning_effort high and no_think: none / no_think / enable_thinking false → no_think; minimal,
-# low → high with [thinking] budget_low; medium → high with budget_medium; high, xhigh, max or none named → high with
-# budget_high (0 = no budget)
 EFFORT_LEVEL = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 EFFORT_DEFAULT = "high"
 OFF_CLOSES_THINK = False  # the template has an off value of its own (no_think)
@@ -60,48 +105,196 @@ def tool_kwargs(body, kw):
     return kw
 
 
-# ---- tool calls -----------------------------------------------------------------------------------------------------
-def parse_call(parser, body):
-    """One call's ids (between <tool_call> and </tool_call>) → (name, arguments dict), or None when it breaks the
-    grammar (vLLM's hy_v4: NAME<arg_key>k</arg_key><arg_value>v</arg_value>…, values typed by the tool's schema)."""
-    c, items, run = parser.c, [], []
-    key, key_end, value, value_end = c.ids[KEY], c.ids[KEY_END], c.ids[VALUE], c.ids[VALUE_END]
-    for t in body:  # ("m", id) markers and ("t", text) runs
-        if t in c.markers:
-            if run:
-                items.append(("t", c.decode(run)))
-                run = []
-            items.append(("m", t))
-        else:
-            run.append(t)
-    if run:
-        items.append(("t", c.decode(run)))
-    i, name = 0, ""
-    if i < len(items) and items[i][0] == "t":
-        name, i = items[i][1].strip(), i + 1
-    if not name:
-        return None
-    args = {}
-    while i < len(items):
-        if items[i][0] == "t":
-            if items[i][1].strip():  # text between arguments
-                return None
-            i += 1
+# ---- the reply parser -----------------------------------------------------------------------------------------------
+# the block's tags as private characters while it is parsed (lone surrogates: decoded text never holds one)
+_TAGS = (CALLS, CALLS_END, CALL, CALL_END, KEY, KEY_END, VALUE, VALUE_END)
+_MARK = {t: chr(0xD800 + i) for i, t in enumerate(_TAGS)}
+_UNMARK = {ord(v): k for k, v in _MARK.items()}
+M_CALLS, M_CALLS_END, M_CALL, M_CALL_END, M_KEY, M_KEY_END, M_VALUE, M_VALUE_END = (_MARK[t] for t in _TAGS)
+
+
+class Broken(ValueError):
+    pass
+
+
+def _bodies(block):
+    """vLLM's tool_call_regex findall (<tool_call>(.*?)</tool_call>, non-overlapping) on the block's text"""
+    out, i = [], 0
+    while True:
+        a = block.find(M_CALL, i)
+        if a < 0:
+            return out
+        b = block.find(M_CALL_END, a + 1)
+        if b < 0:
+            return out
+        out.append(block[a + 1:b])
+        i = b + 1
+
+
+def _pairs(args):
+    """vLLM's func_args_regex findall and its sub("") remainder: <arg_key>(.*?)</arg_key><arg_value>(.*?)</arg_value>"""
+    pairs, rest, i = [], [], 0
+    while True:
+        a = args.find(M_KEY, i)
+        if a < 0:
+            break
+        b = args.find(M_KEY_END + M_VALUE, a + 1)  # (the lazy key group runs to the first </arg_key><arg_value>)
+        if b < 0:  # no match from this <arg_key>: the regex moves on one character
+            rest.append(args[i:a + 1])
+            i = a + 1
             continue
-        if items[i] != ("m", key):
-            return None
-        i += 1
-        k = ""
-        if i < len(items) and items[i][0] == "t":
-            k, i = items[i][1], i + 1
-        if items[i:i + 2] != [("m", key_end), ("m", value)]:  # <arg_value> right after </arg_key>
-            return None
-        i += 2
-        v = ""
-        if i < len(items) and items[i][0] == "t":
-            v, i = items[i][1], i + 1
-        if items[i:i + 1] != [("m", value_end)]:
-            return None
-        i += 1
-        args[k] = _parse_value(v, name, k, parser.schemas)
-    return name, args
+        c = args.find(M_VALUE_END, b + 2)
+        if c < 0:
+            rest.append(args[i:a + 1])
+            i = a + 1
+            continue
+        rest.append(args[i:a])
+        pairs.append((args[a + 1:b], args[b + 2:c]))
+        i = c + 1
+    rest.append(args[i:])
+    return pairs, "".join(rest)
+
+
+def parse_block(block, schemas):
+    """The block's text between its envelope tags (tags as markers) → [(name, arguments)], or Broken —
+    vLLM's _extract_tool_calls_strict."""
+    if block.count(M_CALL) != block.count(M_CALL_END):
+        raise Broken("Malformed tool_call wrapper count.")
+    bodies = _bodies(block)
+    if block.count(M_CALL) != len(bodies):
+        raise Broken("Malformed tool_call body.")
+    calls = []
+    for body in bodies:
+        k = body.find(M_KEY)
+        name, args = (body.strip(), "") if k < 0 else (body[:k].strip(), body[k:].strip())
+        if not name:
+            raise Broken("Empty function name in tool call.")
+        if args.count(M_KEY) != args.count(M_KEY_END) or args.count(M_VALUE) != args.count(M_VALUE_END):
+            raise Broken("Malformed argument tag count.")
+        pairs, rest = _pairs(args)
+        if rest.strip():
+            raise Broken("Unparsed argument payload remains.")
+        name = name.translate(_UNMARK)
+        out = {}
+        for key, value in pairs:
+            key, value = key.translate(_UNMARK), value.translate(_UNMARK)
+            out[key] = _parse_value(value, name, key, schemas)
+        calls.append((name, out))
+    if not calls:
+        raise Broken("No valid tool calls extracted.")
+    return calls
+
+
+class Parser:
+    """Token ids of a reply → events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk),
+    ("tool", call). tools: the request's tool list (None: tool tags stay text); suppress: tool_choice "none" (a block the
+    model writes anyway is dropped); max_calls: parallel_tool_calls false / named → the first call only."""
+
+    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
+        self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
+        self.schemas = [t["function"] for t in self.tools] if self.tools else None
+        self.names = {t["function"]["name"] for t in self.tools or ()}
+        self.state = "reasoning" if thinking else "content"
+        self.det = Detok(chat)
+        self.ncall, self.max_calls = 0, max_calls
+        self.block, self.bare = [], False  # the block's ids; whether a bare <tool_call> opened it
+        ids = chat.ids
+        self.mark = {ids[t]: _MARK[t] for t in _TAGS}
+
+    def _text(self, ev, txt, kind=None):
+        if txt:
+            kind = kind or ("reasoning" if self.state == "reasoning" else "content")
+            if ev and ev[-1][0] == kind:
+                ev[-1] = (kind, ev[-1][1] + txt)
+            else:
+                ev.append((kind, txt))
+
+    def _block_text(self):
+        """the block's ids as text, its tags as markers (special tokens skipped, as vLLM's decoding)"""
+        out, run = [], []
+        for t in self.block:
+            m = self.mark.get(t)
+            if m is None:
+                run.append(t)
+                continue
+            if run:
+                out.append(self.c.decode(run))
+                run = []
+            out.append(m)
+        if run:
+            out.append(self.c.decode(run))
+        return "".join(out)
+
+    def _open_call(self, text):
+        """whether a call is still open at the block's end (a <tool_call> after the last </tool_call>)"""
+        return text.rfind(M_CALL) > text.rfind(M_CALL_END)
+
+    def _close(self, ev, end):
+        """the block ends: end = "tag" (its </tool_calls>), "stop" (the reply's end token, or the one-call stop),
+        "length" (max_tokens) → its calls, or its text as content, or nothing"""
+        text = self._block_text()
+        self.block = []
+        if self.suppress:
+            self.state = "after"
+            return
+        if end == "length" and (self._open_call(text) or M_CALL_END not in text):  # cut inside a call (or before the
+            # first one): every call of the reply dropped, no block text
+            if qlog:
+                qlog.warn("parse", "tool call cut by max_tokens: every call of the reply dropped")
+            self.state = "after"
+            return
+        one = end == "stop" and self.max_calls is not None and text.endswith(M_CALL_END)
+        if end == "tag" or end == "length" or self.bare or one:
+            body = text[1:] if not self.bare else text  # (after <tool_calls>; a bare block from its <tool_call>)
+            if end == "tag":
+                body = body[:-1]  # (its </tool_calls>)
+            try:
+                calls = parse_block(body, self.schemas)
+            except Exception as e:  # noqa: BLE001  (Broken, or a schema the argument typing trips on: vLLM's except
+                calls, why = None, str(e) or type(e).__name__  # Exception → the raw output too)
+        else:
+            calls, why = None, "Malformed tool block wrapper."
+        if calls is None:
+            if qlog:
+                qlog.warn("parse", f"malformed tool block kept as text ({why})")
+            self._text(ev, text.translate(_UNMARK), "content")
+            self.state = "raw"
+            return
+        for name, args in calls:
+            if name not in self.names and qlog:  # passed, as vLLM's hy_v4 passes it (no name check)
+                qlog.warn("parse", f"tool call to {name!r}, which the request does not declare: passed through",
+                          key=("parse", "undeclared"))
+            if self.max_calls is not None and self.ncall >= self.max_calls:
+                break
+            add_call(ev, self.ncall, name, args)
+            self.ncall += 1
+        self.state = "after"
+
+    def feed(self, ids, final=False):
+        c, ev = self.c, []
+        for t in ids:
+            st = self.state
+            if st == "reasoning":
+                if t == c.think_end:
+                    self._text(ev, self.det.flush())
+                    self.state = "content"
+                elif t != c.think:  # (a <think> the reasoning writes is dropped, first or not)
+                    self._text(ev, self.det.add([t]))
+            elif st == "content":
+                if self.tools is not None and t in (c.calls, c.call):
+                    self._text(ev, self.det.flush())
+                    self.state, self.block, self.bare = "block", [t], t == c.call
+                else:
+                    self._text(ev, self.det.add([t]))
+            elif st == "block":
+                self.block.append(t)
+                if t == c.calls_end:
+                    self._close(ev, "tag")
+            elif st == "raw":  # after a block returned as text: the rest is content too (vLLM's raw output)
+                self._text(ev, self.det.add([t]), "content")
+            # "after": the text after the block is dropped (vLLM keeps only the content before it)
+        if final:
+            if self.state == "block":
+                self._close(ev, "length" if final == "length" else "stop")
+            self._text(ev, self.det.flush())
+        return ev

@@ -35,6 +35,14 @@ void init(int rank, const std::string& ip, int port) {
   CUDA_CHECK(cudaEventCreate(&E0));
   CUDA_CHECK(cudaEventCreate(&E1));
 }
+// any world through the Topo constructor (test_comm.py --parts w1: world 1, no transport, no bootstrap)
+void init_world(int world, int rank, const std::string& ip, int port) {
+  PLUS_NS::Topo t;
+  t.world = world, t.rank = rank, t.head_ip = ip, t.port = port;
+  C = std::make_unique<PLUS_NS::Comm>(t);
+  CUDA_CHECK(cudaEventCreate(&E0));
+  CUDA_CHECK(cudaEventCreate(&E1));
+}
 void close_all() {
   CUDA_CHECK(cudaDeviceSynchronize());
   C.reset();
@@ -58,6 +66,15 @@ int ar_async(torch::Tensor t) {
                    : C->all_reduce_bf16_async(reinterpret_cast<PLUS_NS::bf16*>(t.data_ptr()), t.numel(), cur());
 }
 void join(int t) { C->join(t, cur()); }
+// P261 / P905 reduce-scatter of t ([world·n], n = numel / world): this rank's part summed (async: a P075 ticket)
+int rs(torch::Tensor t, bool async_) {
+  const size_t n = size_t(t.numel()) / size_t(C->world());
+  if (is_f32(t))
+    return async_ ? C->reduce_scatter_f32_async(t.data_ptr<float>(), n, cur())
+                  : (C->reduce_scatter_f32(t.data_ptr<float>(), n, cur()), -1);
+  auto* b = reinterpret_cast<PLUS_NS::bf16*>(t.data_ptr());
+  return async_ ? C->reduce_scatter_bf16_async(b, n, cur()) : (C->reduce_scatter_bf16(b, n, cur()), -1);
+}
 
 // pieces: src [M, w] (row stride from the tensor), dst (row stride from the tensor), rank r's part at off + r·stride
 std::vector<PLUS_NS::AgPiece> pieces(const std::vector<torch::Tensor>& src, const std::vector<torch::Tensor>& dst,
@@ -75,6 +92,13 @@ int ag(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vect
   auto v = pieces(src, dst, off, stride);
   if (async) return C->all_gather_rows_async(v.data(), int(v.size()), M, cur());
   C->all_gather_rows(v.data(), int(v.size()), M, cur());
+  return -1;
+}
+int xg(std::vector<torch::Tensor> src, std::vector<torch::Tensor> dst, std::vector<int64_t> off,
+       std::vector<int64_t> stride, int M, bool async) {  // P710 exchange_rows (comm.h)
+  auto v = pieces(src, dst, off, stride);
+  if (async) return C->exchange_rows_async(v.data(), int(v.size()), M, cur());
+  C->exchange_rows(v.data(), int(v.size()), M, cur());
   return -1;
 }
 void ag_flat(torch::Tensor send, torch::Tensor recv) {  // recv = [rank0 | rank1]
@@ -236,6 +260,7 @@ std::vector<double> time_pre(int64_t pre_bytes, int iters, int reps) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("init", &init);
+  m.def("init_world", &init_world);
   m.def("close", &close_all);
   m.def("set_patch", &set_patch);
   m.def("patch_on", &patch_on);
@@ -243,7 +268,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ar", &ar);
   m.def("ar_async", &ar_async);
   m.def("join", &join);
+  m.def("rs", &rs);
   m.def("ag", &ag);
+  m.def("xg", &xg);
   m.def("ag_flat", &ag_flat);
   m.def("time_ar", &time_ar);
   m.def("time_ag", &time_ag);

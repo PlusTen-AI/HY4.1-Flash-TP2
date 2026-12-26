@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""test_attn_dec.py — decode / verify attn_core (M ≤ 64, the chunk path) and its patches (P29x), one GPU:
-1. bitwise: each P29x patch on vs off (the base), M = 1 … 64, DSA partial (split 2, rank 0) / final (split 1, + o32,
-   exact_p) at 8K / 128K, SWA (ring + step rows, + o32, exact_p)
-2. µs per call (CUDA events, median of 15; L2 flushed, then a spin predecessor so the launch is hidden): M = 1 / 6,
-   DSA partial at 8K / 128K and SWA, base → patches
-  tools/agent.sh attndec --gpu python3 engine/tests/test_attn_dec.py"""
+"""test_attn_dec.py — the decode / verify attention + IndexPool path (rank 0 of TP2, one GPU, synthetic tensors at the
+engine's shapes; 8K context): per kernel its µs inside a CUDA graph (calls back to back as in the step graph, each call
+on its own layer's buffers: L2-cold weights / caches), and each layer kind's chain as one graph — SWA: prep · core ·
+ring store · out (W_UV · gate); DSA: prep · idx proj epi · idx pool · idx query · idx select · idx merge · core (part)
+· merge2 · out. Rows 1 (B 1), 8 (B 1 × 8), 32 (B 4 × 8).
+
+  --patch <variants>  ';' between variants, ',' between the patches of one: every output of both chains bitwise
+                   against the defaults and the chains' µs of every arm (interleaved)
+  python3 engine/tests/test_attn_dec.py [--patch …]      (dev container, one GPU)"""
 import argparse
 import os
 import statistics
 import sys
 
+import numpy as np
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,310 +21,251 @@ sys.path.insert(0, HERE)
 import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--log", default="/tmp/build-attn.log")
-ap.add_argument("--patches", default="attn_dec,attn_kvb12,attn_mrow", help="comma list of patch names to compare with the base")
-ap.add_argument("--no-time", action="store_true")
-ap.add_argument("--model", default="", help="checkpoint dir: also the kv_b 12-bit fit (section 3)")
+ap.add_argument("--patch", default="")
+ap.add_argument("--reps", type=int, default=15)
+ap.add_argument("--layers", type=int, default=12, help="layers a graph (distinct buffers each)")
+ap.add_argument("--rows", default="1,8,32")
+ap.add_argument("--log", default="/tmp/build-attnd.log")
+ap.add_argument("--build", action="store_true")
 a = ap.parse_args()
-m = ext.load("attn", ["src/kernels/attn/attn.cu", "src/core/kv_pool.cc", "src/model/patches.cc"], log=a.log,
-             ldflags=["-lcuda"])
+m = ext.load("attnd", ["src/kernels/attn/attn.cu", "src/kernels/indexpool/indexpool.cu", "src/model/patches.cc"],
+             log=a.log, ldflags=["-lcuda"])
+print(f"[attnd] built (log {a.log})", flush=True)
+if a.build:
+    sys.exit(0)
 dev = "cuda"
-BF, F32, I32 = torch.bfloat16, torch.float32, torch.int32
-DSA_T, SWA_T, RING = 1e7, 1e4, 520
-E = torch.empty(0, device=dev)
-m.dec_step(True)  # decode / verify rows at any M (M ≥ 65: never the prefill-rule P2025)
-gen = torch.Generator().manual_seed(7)
-torch.manual_seed(7)
-PATCHES = [p for p in a.patches.split(",") if p]
-ROWS128 = ("attn_mrow",)  # patches also checked at M = 65 … 128 (decode / verify steps up to 128 rows)
+BF = torch.bfloat16
+KR, SLAB, RING, S, P0, LD = 576, 16 * 512 + 32, 576, 4, 8192, 2048
+g = torch.Generator(device=dev).manual_seed(20261226)
+rng = np.random.default_rng(20261226)
+VARIANTS = [v.split(",") for v in a.patch.split(";") if v]
+bad = []
+m.dec_step(True)
 
 
-def say(tag, msg):
-    print(f"[{tag}] {msg}", flush=True)
+def P(t):
+    return t.data_ptr() if t is not None else 0
 
 
-def rows_t(rows):
-    return torch.tensor(rows, dtype=I32, device=dev).view(-1, 5)
+def rn(*s, sc=1.0, dt=BF):
+    return (torch.randn(*s, device=dev, generator=g) * sc).to(dt)
 
 
-def verify_rows(p0, n, slot=0):  # one sequence's verify block p0 … p0 + n − 1
-    return rows_t([(p0 + j, slot, 0, p0, p0 + n - 1) for j in range(n)])
+def e4m3(*s, sc=100.0):
+    return (torch.randn(*s, device=dev, generator=g) * sc).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-def dsa_lists(p0, n, ld=2048):
-    """rows p0 … p0+n−1 of one sequence: the same 511 groups (most of a verify block's selection), each row's own tail"""
-    U = p0 // 4
-    g = torch.randperm(U, generator=gen)[:511].sort().values
-    sel = (g[:, None] * 4 + torch.arange(4)).flatten()
-    out = torch.full((n, ld), -1, dtype=I32)
-    for j in range(n):
-        p = p0 + j
-        idx = torch.cat([sel, torch.arange(4 * U, p + 1)])[:ld]
-        out[j, :len(idx)] = idx.to(I32)
-    return out.to(dev)
+def lg(U, rank, nrank=2):
+    Pg, rem = U >> 6, U & 63
+    return 64 * ((Pg - rank + nrank - 1) // nrank if Pg > rank else 0) + (rem if Pg % nrank == rank else 0)
 
 
-def mixed_lists(M, ctx, ld=2048):  # M rows of several sequences (bitwise tests): independent selections, some holes
-    out, pos = [], []
-    for i in range(M):
-        p = int(torch.randint(2048, ctx - 8, (1,), generator=gen)) if i % 5 else int(torch.randint(1, 2047, (1,), generator=gen))
-        li = dsa_lists(p, 1, ld)[0] if p >= 2048 else torch.cat([torch.arange(p + 1, dtype=I32),
-                                                                   torch.full((ld - p - 1,), -1, dtype=I32)]).to(dev)
-        if i % 7 == 3:
-            li[torch.randperm(min(p + 1, ld), generator=gen)[:9].to(dev)] = -1
-        out.append(li)
-        pos.append(p)
-    return torch.stack(out), rows_t([(p, i % 3, i, p, p) for i, p in enumerate(pos)])
-
-
-def q_rand(M, H, scale):
-    return (torch.randn(M, H, 576, device=dev) * scale).to(BF)
-
-
-def core(*args, xp=False):
-    return m.core(*args, xp)
-
-
-ok_all = True
-
-
-def check(tag, cond, msg):
-    global ok_all
-    ok_all &= bool(cond)
-    say(tag, ("ok   " if cond else "FAIL ") + msg)
-
-
-def bits(ts):
-    return [t.view(torch.int16) if t.element_size() == 2 else t.view(I32) for t in ts]
-
-
-def same(x, y):
-    return all(torch.equal(u, v) for u, v in zip(bits(x), bits(y)))
-
-
-# ---- data -------------------------------------------------------------------------------------------------------
-CTXS = (8192, 131072)
-caches = {}
-for ctx in CTXS:  # rank 0's half (split 2), single-rank full (split 1, 8K only)
-    caches[ctx] = (torch.randn(3, ctx // 2 + 256, 576, device=dev) * 0.7).to(BF)
-full8 = (torch.randn(3, 8192, 576, device=dev) * 0.7).to(BF)
-ring = (torch.randn(3, RING, 576, device=dev) * 0.7).to(BF)
-
-
-def swa_case(M, nseq=1):
-    """nseq sequences of verify blocks (M rows total), positions ≥ 600 (or one at 300: window reaches 0)"""
-    rows, krow = [], []
-    per = [M // nseq + (1 if i < M % nseq else 0) for i in range(nseq)]
-    for s, n in enumerate(per):
-        if n == 0:
-            continue
-        p0 = 300 if s == 1 else 9000 + 37 * s
-        r0 = len(rows)
-        rows += [(p0 + j, s % 3, r0, p0, p0 + n - 1) for j in range(n)]
-        krow.append((torch.randn(n, 576, device=dev) * 0.7).to(BF))
-    return rows_t(rows), torch.cat(krow).contiguous()
-
-
-# ---- 1. bitwise: patch vs base ----------------------------------------------------------------------------------
-SINK = (torch.randn(32, device=dev) * 2).float()
-KVB = {}  # P2023: (uk_hi, uv_hi, handle) of a random fp16-as-bf16 kv_b with real-like exponents (or the checkpoint's)
-
-
-def kvb_rand():
-    if "rand" not in KVB:
-        w = (torch.randn(32 * 448, 512, device=dev) * 0.02).to(BF)
-        w[torch.rand(w.shape, device=dev) < 1e-4] = 0  # some exceptions (zeros below the window)
-        w.view(-1)[::50000] *= 1e-4
-        kvb = w.to(torch.float16).contiguous()
-        uk_hi, uk_lo, uv_hi, uv_lo, haslo = m.wkvb_prep(kvb)
-        assert not haslo
-        KVB["rand"] = (uk_hi, uv_hi, m.wkvb_pack12(kvb))
-    return KVB["rand"]
-
-
-def calls(name, M, ctx, xp):
-    """closures returning lists of output tensors on fixed inputs (made here once)"""
-    out = []
-    if name in ("attn_dec", "attn_mrow"):
-        li, rw = mixed_lists(M, ctx)
-        q = q_rand(M, 32, 0.15)
-        out.append(lambda: core(q, 0, 32, SINK, li, E, rw, caches[ctx], 0, 2, 0, 2, xp=xp))  # DSA partial (engine)
-        if ctx == 8192:
-            out.append(lambda: core(q, 0, 32, SINK, li, E, rw, full8, 0, 1, 0, 1, xp=xp))  # DSA final + o32
-        rs, kr = swa_case(M, 1 + M % 3)
-        out.append(lambda: core(q, 0, 32, SINK, E, kr, rs, ring, RING, 1, 0, 1, xp=xp))  # SWA final + o32
-    elif name == "attn_kvb12" and not xp and ctx == 8192:
-        uk_hi, uv_hi, hd = kvb_rand()
-        q = torch.randn(M, 32, 256, device=dev).to(BF)
-        rw = verify_rows(9000, M)
-        o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
-        gt = torch.randn(M, 32 * 256, device=dev).to(BF)
-        out.append(lambda: [m.q_absorb12(q, uk_hi, rw, DSA_T, hd)])
-    elif name == "dec_pdl" and not xp:  # P380: every decode attention kernel it launches as a programmatic dependent
-        out += calls("attn_dec", M, ctx, xp)
-        if ctx == 8192:
-            uk_hi, uv_hi, _ = kvb_rand()
-            q = torch.randn(M, 32, 256, device=dev).to(BF)
-            rw = verify_rows(9000, M)
-            o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
-            gt = torch.randn(M, 32 * 256, device=dev).to(BF)
-            pa, pb = (torch.randn(M, 16 * 512 + 32, device=dev) for _ in range(2))
-            pa[:, 16 * 512:] = pa[:, 16 * 512:].abs()
-            pb[:, 16 * 512:] = pb[:, 16 * 512:].abs()
-            cq, kv = torch.randn(M, 1024, device=dev).to(BF), torch.randn(M, 640, device=dev).to(BF)
-            wq, wkv = torch.randn(1024, device=dev).to(BF), torch.randn(512, device=dev).to(BF)
-            rs, kr = swa_case(M, 1 + M % 3)
-
-            def prep():
-                cqo, krow = torch.empty(M, 1024, device=dev, dtype=BF), torch.empty(M, 576, device=dev, dtype=BF)
-                m.prep(cq, wq, cqo, kv, wkv, rw, DSA_T, E, 0, 1, 0, krow)
-                return [cqo, krow]
-
-            def store():
-                c = ring.clone()
-                m.ring_store(kr, rs, c, RING)
-                return [c]
-            out += [lambda: [m.q_absorb(q, uk_hi, E, rw, DSA_T)], lambda: [m.out(o, uv_hi, E, gt)],
-                    lambda: m.merge2(pa, pb, SINK[:16].contiguous()), prep, store]
+def dsa_list(p, prev=None, keep=0.9):  # 511 complete groups + the open group, positions ascending (IndexPool's
+    U = p // 4                         # list shape); keep: that share of the previous row's groups (a verify block)
+    if prev is None:
+        gs = np.sort(rng.choice(U, min(511, U), replace=False))
+    else:
+        kp = prev[(rng.random(len(prev)) < keep) & (prev < U)]
+        new = np.setdiff1d(rng.choice(U, 600, replace=False), kp)[:511 - len(kp)]
+        gs = np.sort(np.concatenate([kp, new]))
+    dsa_list.last = gs
+    idx = np.concatenate([(gs[:, None] * 4 + np.arange(4)).ravel(), np.arange(4 * U, p + 1)])
+    out = np.full(LD, -1, dtype=np.int32)
+    out[:len(idx)] = idx
     return out
 
 
-for name in PATCHES:
-    res, good, n = [], True, 0
-    for M in (1, 2, 3, 5, 6, 7, 11, 16, 17, 23, 24, 40, 64) + ((65, 96, 127, 128) if name in ROWS128 else ()):
-        for ctx in CTXS:
-            for xp in (False, True):
-                if xp and (ctx != 8192 or M not in (1, 6, 23)):
-                    continue
-                for i, fn in enumerate(calls(name, M, ctx, xp)):
-                    m.set_patch(name, False)
-                    b = [t.clone() for t in fn()]
-                    m.set_patch(name, True)
-                    p = fn()
-                    eq = same(b, p)
-                    good &= eq
-                    n += 1
-                    if not eq:
-                        res.append(f"M={M} {ctx >> 10}K{' xp' if xp else ''} call {i} DIFF")
-    m.set_patch(name, False)
-    check("1 " + name, good and n > 0, f"patch vs base bitwise, {n} calls, M = 1 … 64 (attn_dec: × 8K / 128K, DSA "
-          "partial split 2, DSA final + o32, SWA + o32, exact_p at M = 1 / 6 / 23; attn_kvb12: absorb, out 32 heads "
-          "and heads 16…31)" + (": " + ", ".join(res[:12]) if res else ""))
-
-# ---- 3. kv_b 12-bit fit (P013's per-row window: 16 exponents at the row's top; below it = exceptions) ----------
-if a.model:
-    import json
-    from safetensors import safe_open
-    wmap = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
-    tot = {"W_UK": [0, 0, 0], "W_UV": [0, 0, 0]}
-    for L in range(42):
-        nm = f"model.layers.{L}.self_attn.kv_b_proj.weight"
-        with safe_open(os.path.join(a.model, wmap[nm]), "pt") as fh:
-            w = fh.get_tensor(nm).to(dev)
-        assert w.dtype == torch.float16, w.dtype
-        H = w.shape[0] // 448
-        bfw = w.float().to(BF)
-        lo_nz = int((bfw.float() != w.float()).sum())
-        w3 = bfw.view(H, 448, 512)
-        for tag, wt in (("W_UK", w3[:, :192].transpose(1, 2)), ("W_UV", w3[:, 192:])):  # [H][N][K] as k_bmm reads
-            u = wt.contiguous().view(torch.int16).int() & 0xFFFF
-            u = u.reshape(-1, u.shape[-1])
-            e2 = ((u >> 7) & 0xFF) >> 1
-            b = (e2.amax(1, keepdim=True) - 7).clamp_min(0)
-            tot[tag][0] += int((e2 < b).sum())
-            tot[tag][1] += u.numel()
-            tot[tag][2] += lo_nz
-    if "attn_kvb12" in PATCHES:  # the 12-bit copies of two real layers (DSA 0, SWA 2): patch vs base bitwise
-        bad, nc = [], 0
-        for L in (0, 2):
-            nm = f"model.layers.{L}.self_attn.kv_b_proj.weight"
-            with safe_open(os.path.join(a.model, wmap[nm]), "pt") as fh:
-                kvb = fh.get_tensor(nm).to(dev)[:32 * 448].contiguous()
-            uk_hi, _, uv_hi, _, _ = m.wkvb_prep(kvb)
-            hd = m.wkvb_pack12(kvb)
-            if hd < 0:
-                bad.append(f"layer {L}: not packed")
-                continue
-            for M in (1, 6, 16, 17, 64):
-                q = torch.randn(M, 32, 256, device=dev).to(BF)
-                o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
-                gt = torch.randn(M, 32 * 256, device=dev).to(BF)
-                rw = verify_rows(9000, M)
-                for fn in (lambda: [m.q_absorb12(q, uk_hi, rw, DSA_T, hd)],):
-                    m.set_patch("attn_kvb12", False)
-                    b = [t.clone() for t in fn()]
-                    m.set_patch("attn_kvb12", True)
-                    nc += 1
-                    if not same(b, fn()):
-                        bad.append(f"layer {L} M={M}")
-            m.set_patch("attn_kvb12", False)
-        check("3 kv_b", not bad, f"attn_kvb12 on the checkpoint's kv_b (layers 0, 2): {nc} absorb calls patch vs "
-              "base bitwise" + (": " + ", ".join(bad) if bad else ""))
-    for tag, (x, n, lz) in tot.items():
-        say("3 kv_b", f"{tag} 42 layers: fp16 values not exactly bf16 {lz} · 12-bit window exceptions {x} of {n} "
-            f"({100 * x / n:.4f} %)")
-
-if a.no_time:
-    say("attn_dec", "ALL OK" if ok_all else "FAILURES above")
-    sys.exit(0 if ok_all else 1)
-
-# ---- 2. µs per call ---------------------------------------------------------------------------------------------
-e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+def make(B, R):
+    M = B * R
+    rows = []
+    seqs = []
+    for b in range(B):
+        for j in range(R):
+            rows.append([P0 + j, b, b * R, P0, P0 + R - 1])
+        seqs.append([b, P0, b * R, R])
+    rows = torch.tensor(rows, dtype=torch.int32, device=dev)
+    seqs = torch.tensor(seqs, dtype=torch.int32, device=dev)
+    ls = []
+    for b in range(B):
+        for j in range(R):
+            ls.append(dsa_list(P0 + j, None if j == 0 else dsa_list.last))
+    lst = torch.from_numpy(np.stack(ls)).to(dev)
+    ctx = P0 + R
+    crows = ((ctx >> 9) + 1) * 256
+    U = (P0 + R) // 4 + 1
+    pages = (lg(U, 0) + 63) // 64 + 1
+    L = []
+    for _ in range(a.layers):  # one layer's buffers (distinct: the step's layers do not share weights or caches)
+        d = dict(
+            qkv=rn(M, 1600, sc=0.5), cq=torch.empty(M, 1024, dtype=BF, device=dev), krow=torch.empty(M, KR, dtype=BF, device=dev),
+            ring=rn(S, RING, KR, sc=0.7), dkv=rn(S, crows, KR, sc=0.7), q576=rn(M, 32, KR, sc=0.15),
+            o32=torch.empty(M, 32, 512, dtype=BF, device=dev), o16=torch.empty(M, 16, 512, dtype=BF, device=dev),
+            part=torch.empty(2, M, SLAB, device=dev), recv=torch.randn(2, M, SLAB, device=dev, generator=g),
+            uv32=rn(32, 256, 512, sc=0.02), uv16=rn(16, 256, 512, sc=0.02), g32=rn(M, 32 * 256), g16=rn(M, 16 * 256),
+            y32=torch.empty(M, 32 * 256, dtype=BF, device=dev), y16=torch.empty(M, 16 * 256, dtype=BF, device=dev),
+            yp=torch.randn(M, 144, device=dev, generator=g) * 0.5, kt=torch.empty(M, 128, dtype=BF, device=dev),
+            hw=torch.empty(M, 16, dtype=BF, device=dev), qi=rn(M, 16, 128, sc=0.5),
+            q8=torch.empty(M, 16, 128, dtype=torch.uint8, device=dev), wq=torch.empty(M, 16, device=dev),
+            cpool=torch.zeros(S, pages, 64 * 132, dtype=torch.uint8, device=dev),
+            tail=rn(S, 16, 128, sc=0.5), cand=torch.empty(M, 512, 2, dtype=torch.int32, device=dev),
+            idx=torch.empty(M, LD, dtype=torch.int32, device=dev))
+        d["recv"][:, :, 16 * 512 + 16:] = d["recv"][:, :, 16 * 512 + 16:].abs() * 50 + 1
+        d["cpool"][:, :, :8192] = e4m3(S, pages, 8192)
+        d["cpool"][:, :, 8192:] = torch.exp2(torch.randint(-12, -6, (S, pages, 64), device=dev, generator=g).float()) \
+            .view(torch.uint8).view(S, pages, 256)
+        L.append(d)
+    W = dict(wq=torch.ones(1024, dtype=BF, device=dev), wkv=torch.ones(512, dtype=BF, device=dev),
+             sink=torch.randn(32, device=dev, generator=g), tkn=torch.ones(128, dtype=BF, device=dev),
+             pool=torch.randn(128, 32, 8, device=dev, generator=g) * 0.05,
+             ape=torch.randn(4, 128, device=dev, generator=g) * 0.1, kn=torch.ones(128, device=dev),
+             inv=torch.empty(32, device=dev))
+    m.rope_inv(P(W["inv"]))
+    # the peer's candidates (rank 1's lists): one select on a rank-1 cache, the same queries
+    pages1 = (lg(U, 1) + 63) // 64 + 1
+    c1 = torch.zeros(S, pages1, 64 * 132, dtype=torch.uint8, device=dev)
+    c1[:, :, :8192] = e4m3(S, pages1, 8192)
+    c1[:, :, 8192:] = torch.exp2(torch.randint(-12, -6, (S, pages1, 64), device=dev, generator=g).float()) \
+        .view(torch.uint8).view(S, pages1, 256)
+    iws = torch.zeros(m.idx_ws(M, ctx), dtype=torch.uint8, device=dev)
+    aws = torch.zeros(m.ws_bytes(M, 32, 2304) // 4 + 1, device=dev)
+    cand2 = torch.empty(2, M, 512, 2, dtype=torch.int32, device=dev)
+    Wa = (P(W["tkn"]), P(W["pool"]), P(W["ape"]), P(W["kn"]), P(W["inv"]))
+    d0 = L[0]
+    m.query(P(d0["qi"]), P(d0["hw"]), P(seqs), B, M, *Wa, P(d0["q8"]), P(d0["wq"]))
+    m.select(P(d0["q8"]), P(d0["wq"]), P(seqs), B, M, ctx, P(c1), P(d0["tail"]), pages1, 1, P(cand2[1]), P(iws),
+             iws.numel())
+    return dict(M=M, B=B, rows=rows, seqs=seqs, lst=lst, crows=crows, pages=pages, ctx=ctx, L=L, W=W, Wa=Wa, iws=iws,
+                aws=aws, cand2=cand2)
 
 
-def tm(fn, warm, n=15):
-    """L2 flushed, the call's own inputs rewritten (as its predecessors in a step leave them in L2), then a spin
-    predecessor so the call is enqueued behind it; events around the call only"""
-    ts = []
-    for _ in range(n):
-        m.flush()
-        for t in warm:
-            t.add_(0)
-        torch.cuda._sleep(200000)
-        e0.record()
+# the kernels of a layer kind, each a call on layer d's buffers
+def pring(M):  # layer.cc's P2039 rule
+    return m.patch_on("attn_prep_ring") and M <= RING - 512
+
+
+def outmg(M):  # layer.cc's P2041 rule
+    return m.patch_on("attn_out_mg") and M <= 16
+
+
+def k_swa(E):
+    M, rows, W = E["M"], E["rows"], E["W"]
+    return [
+        ("swa prep", lambda d: m.prep(P(d["qkv"]), 1600, P(W["wq"]), P(d["cq"]), P(W["wkv"]), P(rows), M, 1e4,
+                                      P(d["ring"]), RING, RING, 1, 0, P(d["krow"]), int(pring(M)))),
+        ("swa core", lambda d: m.core(P(d["q576"]), P(W["sink"]), 0, 0, P(d["krow"]), P(rows), M, P(d["ring"]), RING,
+                                      RING, 1, 0, P(d["o32"]), 0, P(E["aws"]))),
+        ("swa ring", lambda d: None if pring(M) else m.ring(P(d["krow"]), P(rows), M, P(d["ring"]), RING, RING)),
+        ("swa out", lambda d: m.out(P(d["o32"]), P(d["uv32"]), 32, P(d["g32"]), M, P(d["y32"]))),
+    ]
+
+
+def k_dsa(E):
+    M, B, rows, seqs, W, Wa = E["M"], E["B"], E["rows"], E["seqs"], E["W"], E["Wa"]
+    cr = E["crows"]
+    return [
+        ("dsa prep", lambda d: m.prep(P(d["qkv"]), 1600, P(W["wq"]), P(d["cq"]), P(W["wkv"]), P(rows), M, 1e7,
+                                      P(d["dkv"]), cr, 0, 2, 0, P(d["krow"]), 0)),
+        ("idx proj epi", lambda d: m.proj_epi(P(d["yp"]), M, *Wa, P(d["kt"]), P(d["hw"]))),
+        ("idx pool", lambda d: m.pool(P(d["kt"]), P(seqs), B, M, *Wa, P(d["cpool"]), P(d["tail"]), E["pages"], 0)),
+        ("idx query", lambda d: m.query(P(d["qi"]), P(d["hw"]), P(seqs), B, M, *Wa, P(d["q8"]), P(d["wq"]))),
+        ("idx select", lambda d: m.select(P(d["q8"]), P(d["wq"]), P(seqs), B, M, E["ctx"], P(d["cpool"]), P(d["tail"]),
+                                          E["pages"], 0, P(E["cand2"][0]), P(E["iws"]), E["iws"].numel())),
+        ("idx merge", lambda d: m.merge(P(E["cand2"]), P(seqs), B, M, P(d["idx"]))),
+        ("dsa core", lambda d: m.core(P(d["q576"]), P(W["sink"]), P(E["lst"]), LD, 0, P(rows), M, P(d["dkv"]), cr, 0, 2,
+                                      0, 0, P(d["part"]), P(E["aws"]))),
+        ("dsa merge2", lambda d: None if outmg(M) else m.merge2(P(d["part"][0]), P(d["recv"][1]), P(W["sink"]), M,
+                                                                P(d["o16"]))),
+        ("dsa out", lambda d: m.out_merge(P(d["part"][0]), P(d["recv"][1]), P(W["sink"]), P(d["uv16"]), P(d["g16"]), M,
+                                          P(d["y16"])) if outmg(M) else
+         m.out(P(d["o16"]), P(d["uv16"]), 16, P(d["g16"]), M, P(d["y16"]))),
+    ]
+
+
+def graph(fn):  # one graph of fn(); fn issues work on the current stream
+    st = torch.cuda.Stream()
+    st.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(st):
+        fn()  # (the first calls set the kernels' shared-memory attributes: not inside a capture)
+    torch.cuda.current_stream().wait_stream(st)
+    torch.cuda.synchronize()
+    gr = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gr):
         fn()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1))
-    return statistics.median(ts) * 1e3
+    return gr
 
 
-cases = []  # (tag, fn, warm tensors, patch)
-for M in (1, 6):
-    for ctx in CTXS:
-        p0 = ctx - 8
-        li = dsa_lists(p0, M)
-        own = int((((li[li >= 0] >> 8) & 1) == 0).sum()) // M
-        rw = verify_rows(p0, M)
-        q = q_rand(M, 32, 0.15)
-        cases.append((f"DSA part M={M} {ctx >> 10}K ({own} keys/row, floor {own * 1152 / 273e3:.1f})",
-                      (lambda q=q, li=li, rw=rw, ctx=ctx: core(q, 0, 32, SINK, li, E, rw, caches[ctx], 0, 2, 0, 2)),
-                      [q, li, rw], "attn_dec"))
-    rs, kr = swa_case(M)
-    q = q_rand(M, 32, 0.15)
-    cases.append((f"SWA M={M} (floor {512 * 1152 / 273e3:.1f})",
-                  (lambda q=q, rs=rs, kr=kr: core(q, 0, 32, SINK, E, kr, rs, ring, RING, 1, 0, 0)), [q, rs, kr],
-                  "attn_dec"))
-if "attn_kvb12" in PATCHES:
-    uk_hi, uv_hi, hd = kvb_rand()
-    for M in (1, 6):
-        q = torch.randn(M, 32, 256, device=dev).to(BF)
-        rw = verify_rows(9000, M)
-        o = (torch.randn(M, 32, 512, device=dev) * 0.5).to(BF)
-        o16 = o[:, 16:].contiguous()
-        gt = torch.randn(M, 32 * 256, device=dev).to(BF)
-        g16 = gt[:, 16 * 256:].contiguous()
-        cases.append((f"absorb 32 heads M={M} (floor 12-bit {32 * 512 * 192 * 1.5 / 273e3:.1f})",
-                      (lambda q=q, rw=rw: m.q_absorb12(q, uk_hi, rw, DSA_T, hd)), [q, rw], "attn_kvb12"))
-for tag, fn, warm, nm in cases:
-    if nm not in PATCHES:
+def time_graphs(grs):  # µs per replay of each graph, the graphs interleaved
+    for gr in grs:
+        gr.replay()
+    torch.cuda.synchronize()
+    ts = [[] for _ in grs]
+    for rd in range(a.reps):
+        for j in range(len(grs)):
+            k = (j + rd) % len(grs)
+            s0, e0 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            s0.record()
+            grs[k].replay()
+            e0.record()
+            e0.synchronize()
+            ts[k].append(s0.elapsed_time(e0) * 1e3)
+    return [statistics.median(x) for x in ts]
+
+
+def outputs(E):  # what the chains write (compared bitwise between arms)
+    keys = ("cq", "krow", "ring", "dkv", "o32", "part", "y32", "y16", "kt", "hw", "cpool", "tail", "q8", "wq", "idx")
+    return [E["L"][i][k].clone() for i in range(len(E["L"])) for k in keys] + [E["cand2"][0].clone()]
+
+
+def setp(names, on):  # "-name": that patch off in the variant (back on after)
+    for n in names:
+        if n.startswith("-"):
+            m.patch(n[1:], not on)
+        else:
+            m.patch(n, on)
+
+
+for R in (int(x) for x in a.rows.split(",")):
+    B = 4 if R == 32 else 1
+    R1 = 8 if R == 32 else R
+    E = make(B, R1)
+    nl = len(E["L"])
+    sw, ds = k_swa(E), k_dsa(E)
+    if not VARIANTS:
+        per = []
+        for name, f in sw + ds:  # each kernel: nl calls back to back, layer by layer
+            per.append((name, graph(lambda f=f: [f(d) for d in E["L"]])))
+        tl = time_graphs([gr for _, gr in per])
+        chains = [graph(lambda: [f(d) for d in E["L"] for _, f in sw]), graph(lambda: [f(d) for d in E["L"] for _, f in ds])]
+        tc = time_graphs(chains)
+        print(f"[attnd] {E['M']} row(s): " + " · ".join(f"{n} {t / nl:.1f}" for (n, _), t in zip(per, tl)) +
+              f" µs a call | chain a layer: SWA {tc[0] / nl:.1f} (sum {sum(t for (n, _), t in zip(per, tl) if n.startswith('swa')) / nl:.1f})"
+              f" · DSA {tc[1] / nl:.1f} (sum {sum(t for (n, _), t in zip(per, tl) if not n.startswith('swa')) / nl:.1f}) µs", flush=True)
         continue
-    fn()
-    m.set_patch(nm, False)
-    t0 = tm(fn, warm)
-    m.set_patch(nm, True)
-    t1 = tm(fn, warm)
-    m.set_patch(nm, False)
-    say("2 µs", f"{tag}: base {t0:.1f} → {nm} {t1:.1f}")
-say("attn_dec", "ALL OK" if ok_all else "FAILURES above")
-sys.exit(0 if ok_all else 1)
+    arms = [[]] + VARIANTS
+    res, grs = [], []
+    for v in arms:
+        setp(v, True)
+        torch.manual_seed(0)
+        E2 = E  # the same buffers: each arm overwrites them from the same inputs
+        for d in E2["L"]:
+            pass
+        gr_s = graph(lambda: [f(d) for d in E["L"] for _, f in sw])
+        gr_d = graph(lambda: [f(d) for d in E["L"] for _, f in ds])
+        gr_s.replay(), gr_d.replay()
+        torch.cuda.synchronize()
+        res.append(outputs(E))
+        grs.append((gr_s, gr_d))
+        setp(v, False)
+    marks = [all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(res[0], r)) for r in res[1:]]
+    for v, mk in zip(VARIANTS, marks):
+        if not mk:
+            bad.append(f"{E['M']} rows {'+'.join(v)}")
+    t = time_graphs([x for pair in grs for x in pair])
+    print(f"[attnd] {E['M']} row(s) chain a layer SWA / DSA: off {t[0] / nl:.1f} / {t[1] / nl:.1f} µs · " + " · ".join(
+        f"[{'+'.join(v)}] {'same' if mk else 'DIFF'} {t[2 + 2 * i] / nl:.1f} / {t[3 + 2 * i] / nl:.1f}"
+        for i, (v, mk) in enumerate(zip(VARIANTS, marks))), flush=True)
+    del E
+    torch.cuda.empty_cache()
+if VARIANTS:
+    print(f"[attnd] {'all same' if not bad else 'DIFF: ' + ', '.join(bad)}", flush=True)
+sys.exit(1 if bad else 0)

@@ -1,4 +1,4 @@
-// attn.h — the absorbed MLA attention core of Hy4 flash, both layer kinds (docs/model.md "Attention"; vLLM @c58be70:
+// attn.h — the absorbed MLA attention core of Hy4.1 flash (HY4's kernels, the same target), both layer kinds (docs/model.md "Attention"; vLLM @c58be70:
 // hy_v4_flash/nvidia/attention.py, layers/attention/mla_attention.py, hy_v4/nvidia/flashmla_sparse.py). Not here: the
 // EXL3 projections (q_a / kv_a / q_b / gate / o) and the IndexPool selection.
 //
@@ -31,7 +31,7 @@
 #pragma once
 #include "core/common.h"
 
-namespace hy4 {
+namespace hy41 {
 
 // One step row: position, sequence slot, index (in this call's rows) of its sequence's first row in this step and that
 // row's position, the sequence's last position in this step.
@@ -50,6 +50,10 @@ struct AttnCache {
   long rows = 0;       // rows per slot
   int ring = 0;
   int split = 1, rank = 0;
+  // P2039 attn_prep_ring (SWA, a call of ≤ ring − 512 rows): attn_prep also stores the step's rows into the ring
+  // (attn_ring_store's rows and bytes), so the separate store is not launched. Such a call's rows overwrite ring slots
+  // of positions older than every row's window (pend − R < p0 − 511): the core of the same step reads none of them.
+  int prep_ring = 0;
 };
 
 // kv_b_proj prepared for the absorbed form (attn_wkvb_prep), H heads: W_UK_h[n][k] = kv_b[448h + k][n] (n < 512 latent,
@@ -83,10 +87,24 @@ bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_h
 // exceptions than the kernel holds.
 bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(void* ctx, size_t bytes), void* ctx);
 
+// M-RoPE: the engine's per-slot table (device RopeTab [slots], consts.h) that attn_prep / attn_q_absorb read for a
+// row's rotary position (rope_pos: its row index while the slot has no pictures); null (the default) = the row index
+void attn_rope_tab(const RopeTab* rt);
+
 // cq [M, ldcq] raw c_q (1024) → cq_out [M, ldo] (null: skipped); kv [M, ldkv] raw (cols 0…575) → krow [M, 576] (null:
 // not written) and, for a DSA cache (c.kv non-null, c.ring == 0), the rows this rank owns. theta: 1e7 DSA, 1e4 SWA.
 void attn_prep(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv, const bf16* wkv,
                const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, cudaStream_t s);
+// P4781: attn_prep (c_q given) whose normed c_q rows are also quantized by the e8b act quant (q_b's activation): q e4m3
+// [M, ldq], qs UE8M0 [M, ldq / 128] = gemm_act_quant(kGemmFp8e8, cq_out)'s bytes; everything else attn_prep's bits
+void attn_prep_e8(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
+                  const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, uint8_t* q,
+                  int ldq, uint8_t* qs, cudaStream_t s);
+// attn_prep (c_q given) whose normed c_q rows are also quantized by the INT4 W4A8 per-token rule — the DFly drafter's
+// q_b input (P3214): q e4m3 [M, ldq], qs [M] = dlin_act(cq_out)'s bytes; everything else attn_prep's bits. ldq % 8 == 0
+void attn_prep_q8(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
+                  const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, uint8_t* q,
+                  int ldq, float* qs, cudaStream_t s);
 
 // q [M, H, 256] (q_b_proj out: nope 192 | pe 64) → q576 [M, H, 576]: cols 0…511 = bf16(q_nope · W_UK), 512… = RoPE(q_pe)
 void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M, float theta, bf16* q576,
@@ -116,8 +134,25 @@ void attn_merge2(const float* pa, const float* pb, const float* sink, int M, bf1
 // o [M, H, 512] bf16, W_UV of those H heads (w.heads = H) → y [M, ldy] (head h at cols 256h …):
 // y = bf16(bf16(o_h · W_UV_hᵀ) · sigmoid(gate)), gate [M, ldg] bf16 laid out like y
 void attn_out(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M, bf16* y, int ldy, cudaStream_t s);
+// P2041 attn_out_mg: attn_merge2 + attn_out in one launch — each CTA folds the two ranks' partials (pa / pb: one 16-head
+// set's [M][kAttnSlab], sink[16]) of its head into the A tile it loads (k_merge2's fold / final / bf16 rounding per
+// element), then W_UV · gate as attn_out: the same o, the same y (w.heads = 16, no W_UV lo copy)
+void attn_out_merge(const float* pa, const float* pb, const float* sink, const AttnWkvb& w, const bf16* gate, int ldg,
+                    int M, bf16* y, int ldy, cudaStream_t s);
+
+// P4781 q_fuse: q_b + attn_q_absorb in one kernel (q never stored): the q_b weight in the format GEMM's e8b layout
+// (GemmLin w / s of an H·256 × 1024 split-1 kGemmFp8e8 weight), its activation quantized by gemm_act_quant(kGemmFp8e8)
+// (xq e4m3 [M, ld], xs UE8M0 [M, ld / 128]) → q576 [M, H, 576]: the bytes of attn_q_absorb on that GEMM's bf16 output.
+// W_UK without a lo half.
+void attn_q_fused(const uint8_t* qbw, const uint8_t* qbs, const uint8_t* xq, const uint8_t* xs, int ld, int M,
+                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s);
+
+// P4780 out_q8: attn_out's y quantized in its store as o_proj's e8b activation (gemm_act_quant(kGemmFp8e8, y) bytes, no
+// bf16 y): q e4m3 [M, ldq] (head h at cols 256h …), qs UE8M0 [M, ldq / 128]; W_UV without a lo half
+void attn_out_q(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M, uint8_t* q, int ldq, uint8_t* qs,
+                cudaStream_t s);
 
 // SWA: krow [M, 576] → ring rows (pos % R) of the rows within the last R positions of their sequence's step
 void attn_ring_store(const bf16* krow, const AttnRow* rows, int M, AttnCache c, cudaStream_t s);
 
-}  // namespace hy4
+}  // namespace hy41

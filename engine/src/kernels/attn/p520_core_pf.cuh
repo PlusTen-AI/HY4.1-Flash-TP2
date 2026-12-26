@@ -27,6 +27,21 @@
 
 namespace p520 {
 
+// P2037 lat_pf_pers: the same kernel as a persistent grid (kernels/latent pfp.cuh k_pfp) — k_pf's bits; P2047
+// lat_pf_free: its two groups free-running (FR)
+template <bool XP, bool FR>
+inline void run_pfp(const CoreP& P, int items, cudaStream_t s) {
+  constexpr int smem = int(sizeof(latent::pfp::Smem<LatPol, XP>)), kThr = latent::pfp::threads<LatPol>();
+  static int nsm = 0;
+  if (!nsm) {
+    int dev;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_CHECK(cudaFuncSetAttribute(latent::k_pfp<LatPol, XP, FR>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  }
+  latent::k_pfp<LatPol, XP, FR><<<std::min(items, nsm), kThr, smem, s>>>(P, items);
+}
+
 // false: not taken (odd head sets, shared memory short): the next path runs
 inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
   if (P.nhs % 2) return false;
@@ -41,6 +56,13 @@ inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
     }
   }
   if (!ok) return false;
+  if (patch::on(patch::attn_pf_rows) && p2043::run(P, exact_p, s)) return true;  // P2043 (SWA: three rows a CTA)
+  if (patch::on(patch::lat_pf_pers) && (!P.list || P.ld % 4 == 0)) {  // P2037 (list rows in 16-byte pieces)
+    const bool fr = patch::on(patch::lat_pf_free);  // P2047
+    if (exact_p) fr ? run_pfp<true, true>(P, rs / 2, s) : run_pfp<true, false>(P, rs / 2, s);
+    else fr ? run_pfp<false, true>(P, rs / 2, s) : run_pfp<false, false>(P, rs / 2, s);
+    return true;
+  }
   if (exact_p) latent::k_pf<LatPol, true><<<rs / 2, kThr, smem1, s>>>(P);
   else latent::k_pf<LatPol, false><<<rs / 2, kThr, smem0, s>>>(P);
   return true;

@@ -18,6 +18,7 @@
 #include "core/stage.h"  // sync_mode
 #include "core/weights.h"
 #include "kernels/sample/sample.h"
+#include "model/patches.h"
 
 namespace PLUS_NS {
 
@@ -226,6 +227,13 @@ T* dup(const void* h, size_t n) {
   CUDA_CHECK(cudaMemcpy(p, h, n * sizeof(T), cudaMemcpyHostToDevice));
   return p;
 }
+// load()'s per-call buffers: dalloc counted (Drafter::buffer_gib; reset at the buffer section's start, this thread's)
+thread_local double t_buf_bytes = 0;
+template <typename T>
+T* dbuf(size_t n) {
+  t_buf_bytes += double(std::max<size_t>(n, 1) * sizeof(T));
+  return dalloc<T>(n);
+}
 float bf2f(uint16_t x) {
   const uint32_t u = uint32_t(x) << 16;
   float f;
@@ -272,12 +280,15 @@ Source st_source(const std::string& file) {
 }
 
 namespace {
-// rows [r0, r0 + nr) × columns [c0, c0 + nc) of NVFP4 tensors, stacked along N in order → one Lin (one global scale)
+// rows [r0, r0 + nr) × columns [c0, c0 + nc) of NVFP4 tensors, stacked along N in order → one Lin (one global scale).
+// muse (Config::muse_round): the Lin in muse-inference's 16-bit decode, c = fl(e4m3 · g) with g the stored _scale_2
+// (kernels/linear lin_nvfp4_muse form 1 — ET dflash_loader.py:476-535: per_tensor_scale = weight_scale_2, no
+// global_scale; the fused parts share g, so each row's weights are those of its own tensor)
 struct Cut {
   const Tensor* t;
   int64_t r0, nr, c0, nc;
 };
-Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes) {
+Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes, bool muse) {
   int64_t N = 0;
   const int64_t K = cuts.at(0).nc;
   const float g = cuts[0].t->g;
@@ -303,12 +314,23 @@ Lin nvfp4_of(const std::vector<Cut>& cuts, const char* what, double* bytes) {
     n0 += c.nr;
   }
   *bytes += double(cw.size() + cs.size());
-  return lin_load_nvfp4(int(N), int(K), cw.data(), cs.data(), g);
+  Lin L = lin_load_nvfp4(int(N), int(K), cw.data(), cs.data(), g);
+  if (muse) lin_nvfp4_muse(L, g, false);
+  return L;
 }
 bf16* vec_bf16(const Tensor& t, int64_t n, const char* what, double* bytes) {
   if (t.fmt != kTBF16 || numel(t.shape) != n) qlog::fail("drafter", "%s: bf16 [%lld] expected", what, (long long)n);
   *bytes += double(n) * 2;
   return dup<bf16>(t.w.data(), size_t(n));
+}
+// a whole matrix [n, k] in its stored format: NVFP4 → its 4-bit Lin (as before); BF16 (a part the checkpoint's packer
+// left unquantized) → a bf16 Lin (kernels/linear lin_make: the same decode kernel family, 64-row passes)
+Lin whole_of(const Tensor& t, int64_t n, int64_t k, const char* what, double* bytes, bool muse) {
+  if (t.fmt == kTNVFP4) return nvfp4_of({{&t, 0, n, 0, k}}, what, bytes, muse);
+  if (t.fmt != kTBF16 || t.shape != std::vector<int64_t>{n, k})
+    qlog::fail("drafter", "%s: NVFP4 or bf16 [%lld, %lld] expected", what, (long long)n, (long long)k);
+  *bytes += double(n) * double(k) * 2;
+  return lin_make(WMat::BF16, int(n), int(k), t.w.data(), nullptr);
 }
 }  // namespace
 
@@ -327,14 +349,16 @@ Drafter::~Drafter() {
 
 void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaStream_t s) {
   C_ = in.cfg, hk_ = hooks, R_ = in.rank, W_ = in.world, comm_ = in.comm;
-  slots_ = in.slots, crows_ = in.ctx_rows, kf8_ = in.k_fp8, vf8_ = in.v_fp8;
+  slots_ = in.slots, crows_ = in.ctx_rows, kf8_ = in.k_fp8, vf8_ = in.v_fp8, wm_ = in.whole_m;
   const Config& c = C_;
   const bool sel = c.markov == Markov::kSelector;
+  const bool mz = c.muse_round;  // every NVFP4 Lin below in muse-inference's 16-bit decode (nvfp4_of)
   if (c.kind != Backbone::kQwen3 || (c.markov != Markov::kVanilla && !sel)) qlog::fail("drafter", "kind not built");
-  if (sel && (c.sel_topk != kSelTop || c.mrank < 16 || c.mrank > kSelRank || c.mrank % 16 || c.anchor_first ||
+  if (sel && (!sel_top_ok(c.sel_topk) || c.mrank < 16 || c.mrank > kSelRank || c.mrank % 16 || c.anchor_first ||
               c.confidence || c.draw_trunc || c.vocab_real != c.vocab))
-    qlog::fail("drafter", "selector: top %d (built: %d), rank %d (≤ %d); anchor_first / confidence / draw_trunc off",
-               c.sel_topk, kSelTop, c.mrank, kSelRank);
+    qlog::fail("drafter", "selector: top %d (built: 16, 32), rank %d (≤ %d); anchor_first / confidence / draw_trunc off",
+               c.sel_topk, c.mrank, kSelRank);
+  top_ = sel ? c.sel_topk : kSelTop;
   if (c.conv_group && (c.conv_group % 8 || c.hidden % c.conv_group || (4 * c.hidden / c.conv_group) % 64))
     qlog::fail("drafter", "conv: hidden %d, group %d", c.hidden, c.conv_group);
   pre_ = in.pre_cut;
@@ -350,10 +374,14 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     qlog::fail("drafter", "world %d: heads %d / %d, inter %d, vocab %d, hidden %d", W_, c.qheads, c.kvheads, c.inter,
                c.vocab, c.hidden);
   if (W_ > 1 && !comm_) qlog::fail("drafter", "world %d without a comm", W_);
-  if (c.layers < 1 || c.layers > kMaxLayers || c.block < 2 || c.block > kMaxBlock || c.block * slots_ > 64)
-    qlog::fail("drafter", "layers %d, block %d × slots %d", c.layers, c.block, slots_);
-  if (c.block * (c.qheads / c.kvheads) % 16 || c.block * (c.qheads / c.kvheads) > 64)
-    qlog::fail("drafter", "attention: block %d × %d q heads a kv head", c.block, c.qheads / c.kvheads);
+  if (c.layers < 1 || c.layers > kMaxLayers || c.block < 2 || c.block > kMaxBlock || in.max_rows < 64 ||
+      c.block * slots_ > in.max_rows)
+    qlog::fail("drafter", "layers %d, block %d × slots %d (rows a call ≤ %d)", c.layers, c.block, slots_, in.max_rows);
+  {  // the block attention's rows a kv head: ≤ 64 (one CTA), or 128 (two CTAs of 64 rows — kernels/dsk attn)
+    const int R = c.block * (c.qheads / c.kvheads);
+    if (R % 16 || R > 128 || (R > 64 && R % 64))
+      qlog::fail("drafter", "attention: block %d × %d q heads a kv head", c.block, c.qheads / c.kvheads);
+  }
   if (!hk_.embed || !hk_.head) qlog::fail("drafter", "hooks: embed and head needed");
   qh_ = c.qheads / W_, kvh_ = c.kvheads / W_, I_ = c.inter / W_, Vp_ = c.vocab / W_, Hp_ = c.hidden / W_;
   nd_ = c.anchor_first ? c.block : c.block - 1;
@@ -368,31 +396,31 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     Layer& Ly = L_[l];
     {
       const Tensor q = src(p + "self_attn.q_proj.weight");
-      Ly.q = nvfp4_of({{&q, at(q, 0, qh_ * D, "q_proj"), qh_ * D, 0, H}}, "q_proj", &wbytes_);
+      Ly.q = nvfp4_of({{&q, at(q, 0, qh_ * D, "q_proj"), qh_ * D, 0, H}}, "q_proj", &wbytes_, mz);
     }
     ks[l] = src(p + "self_attn.k_proj.weight"), vs[l] = src(p + "self_attn.v_proj.weight");
-    Ly.k = nvfp4_of({{&ks[l], at(ks[l], 0, kvh_ * D, "k_proj"), kvh_ * D, 0, H}}, "k_proj", &wbytes_);
-    Ly.v = nvfp4_of({{&vs[l], at(vs[l], 0, kvh_ * D, "v_proj"), kvh_ * D, 0, H}}, "v_proj", &wbytes_);
+    Ly.k = nvfp4_of({{&ks[l], at(ks[l], 0, kvh_ * D, "k_proj"), kvh_ * D, 0, H}}, "k_proj", &wbytes_, mz);
+    Ly.v = nvfp4_of({{&vs[l], at(vs[l], 0, kvh_ * D, "v_proj"), kvh_ * D, 0, H}}, "v_proj", &wbytes_, mz);
     {
       const Tensor o = src(p + "self_attn.o_proj.weight");
-      Ly.o = nvfp4_of({{&o, 0, H, at(o, 1, qh_ * D, "o_proj"), qh_ * D}}, "o", &wbytes_);
+      Ly.o = nvfp4_of({{&o, 0, H, at(o, 1, qh_ * D, "o_proj"), qh_ * D}}, "o", &wbytes_, mz);
     }
     {
       const Tensor ga = src(p + "mlp.gate_proj.weight"), up = src(p + "mlp.up_proj.weight");
       Ly.gu = nvfp4_of({{&ga, at(ga, 0, I_, "gate_proj"), I_, 0, H}, {&up, at(up, 0, I_, "up_proj"), I_, 0, H}},
-                       "gate_up", &wbytes_);
+                       "gate_up", &wbytes_, mz);
     }
     {
       const Tensor dn = src(p + "mlp.down_proj.weight");
-      Ly.down = nvfp4_of({{&dn, 0, H, at(dn, 1, I_, "down_proj"), I_}}, "down", &wbytes_);
+      Ly.down = nvfp4_of({{&dn, 0, H, at(dn, 1, I_, "down_proj"), I_}}, "down", &wbytes_, mz);
     }
     if (c.conv_group) {  // DFlash2: the two convs' kernel_projection (whole: the conv runs on full rows) + base_kernel
       const double w0 = wbytes_;
       const int64_t CG = 4 * H / c.conv_group;
       const Tensor ka = src(p + "attention_conv.kernel_projection.weight");
       const Tensor km = src(p + "mlp_conv.kernel_projection.weight");
-      Ly.ca = nvfp4_of({{&ka, 0, CG, 0, H}}, "attention_conv", &wbytes_);
-      Ly.cm = nvfp4_of({{&km, 0, CG, 0, H}}, "mlp_conv", &wbytes_);
+      Ly.ca = whole_of(ka, CG, H, "attention_conv", &wbytes_, mz);
+      Ly.cm = whole_of(km, CG, H, "mlp_conv", &wbytes_, mz);
       Ly.cab = vec_bf16(src(p + "attention_conv.base_kernel"), 4 * H, "attention_conv.base_kernel", &wbytes_);
       Ly.cmb = vec_bf16(src(p + "mlp_conv.base_kernel"), 4 * H, "mlp_conv.base_kernel", &wbytes_);
       pbytes_[1] += wbytes_ - w0;
@@ -406,34 +434,45 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     kn_all.insert(kn_all.end(), kw, kw + D);
   }
   kn_all_ = dup<bf16>(kn_all.data(), kn_all.size());
-  {  // the context K and V of every layer, one Lin each: row = [layer][kvh][128] (a second copy of the k / v rows)
+  // the context K / V fuse across layers only when every layer's k_proj (and v_proj) has the same global scale; else
+  // ctx_dev runs them layer by layer through Ly.k / Ly.v (no second copy)
+  ctx_split_ = false;
+  for (int l = 1; l < c.layers; l++)
+    ctx_split_ |= std::memcmp(&ks[l].g, &ks[0].g, 4) != 0 || std::memcmp(&vs[l].g, &vs[0].g, 4) != 0;
+  if (!ctx_split_) {  // the context K and V of every layer, one Lin each: row = [layer][kvh][128] (a second copy of the k / v rows)
     std::vector<Cut> kc, vc;
     const int64_t k0 = pre_ ? 0 : R_ * kvh_ * D;  // (the extents were checked above: Ly.k / Ly.v)
     for (int l = 0; l < c.layers; l++)
       kc.push_back({&ks[l], k0, kvh_ * D, 0, H}), vc.push_back({&vs[l], k0, kvh_ * D, 0, H});
-    kc_ = nvfp4_of(kc, "context k", &wbytes_);
-    vc_ = nvfp4_of(vc, "context v", &wbytes_);
+    kc_ = nvfp4_of(kc, "context k", &wbytes_, mz);
+    vc_ = nvfp4_of(vc, "context v", &wbytes_, mz);
   }
   ks.clear(), vs.clear();
   {
     const Tensor fc = src("fc.weight");
-    fc_ = nvfp4_of({{&fc, at(fc, 0, Hp_, "fc"), Hp_, 0, int64_t(c.ntaps) * H}}, "fc", &wbytes_);
+    fc_ = nvfp4_of({{&fc, at(fc, 0, Hp_, "fc"), Hp_, 0, int64_t(c.ntaps) * H}}, "fc", &wbytes_, mz);
   }
   hnorm_ = vec_bf16(src("hidden_norm.weight"), H, "hidden_norm", &wbytes_);
   norm_ = vec_bf16(src("norm.weight"), H, "norm", &wbytes_);
-  if (sel) {  // DFlash2's selector: hidden_projection (whole) and the two codebooks as 4-bit tables (rows looked up)
+  if (sel) {  // DFlash2's selector: hidden_projection (whole) and the two codebooks as tables (rows looked up) — 4-bit,
+              // or bf16 as stored
     const double w0 = wbytes_;
     const Tensor hp = src("candidate_selector.hidden_projection.weight");
-    hp_ = nvfp4_of({{&hp, 0, c.mrank, 0, H}}, "hidden_projection", &wbytes_);
-    auto table = [&](const char* name, uint8_t*& cc, uint8_t*& cs, float& g) {
+    hp_ = whole_of(hp, c.mrank, H, "hidden_projection", &wbytes_, mz);
+    auto table = [&](const char* name, uint8_t*& cc, uint8_t*& cs, float& g, bf16*& tb) {
       const Tensor t = src(name);
-      if (t.fmt != kTNVFP4 || t.shape != std::vector<int64_t>{c.vocab, c.mrank})
-        qlog::fail("drafter", "%s: NVFP4 [%d, %d] expected", name, c.vocab, c.mrank);
+      if ((t.fmt != kTNVFP4 && t.fmt != kTBF16) || t.shape != std::vector<int64_t>{c.vocab, c.mrank})
+        qlog::fail("drafter", "%s: NVFP4 or bf16 [%d, %d] expected", name, c.vocab, c.mrank);
+      if (t.fmt == kTBF16) {
+        tb = dup<bf16>(t.w.data(), size_t(c.vocab) * c.mrank);
+        wbytes_ += double(c.vocab) * c.mrank * 2;
+        return;
+      }
       cc = dup<uint8_t>(t.w.data(), t.w.size()), cs = dup<uint8_t>(t.sc.data(), t.sc.size()), g = t.g;
       wbytes_ += double(t.w.size() + t.sc.size());
     };
-    table("candidate_selector.predecessor_codebook", pcc_, pcs_, pcg_);
-    table("candidate_selector.successor_codebook", scc_, scs_, scg_);
+    table("candidate_selector.predecessor_codebook", pcc_, pcs_, pcg_, pcb_);
+    table("candidate_selector.successor_codebook", scc_, scs_, scg_, scb_);
     pbytes_[2] += wbytes_ - w0;
   } else {
     const double w0 = wbytes_;
@@ -443,7 +482,7 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
     w1c_ = dup<uint8_t>(w1.w.data(), w1.w.size()), w1s_ = dup<uint8_t>(w1.sc.data(), w1.sc.size()), w1g_ = w1.g;
     wbytes_ += double(w1.w.size() + w1.sc.size());
     const Tensor w2 = src("markov_head.markov_w2.weight");
-    w2_ = nvfp4_of({{&w2, at(w2, 0, Vp_, "markov_w2"), Vp_, 0, c.mrank}}, "markov_w2", &wbytes_);
+    w2_ = nvfp4_of({{&w2, at(w2, 0, Vp_, "markov_w2"), Vp_, 0, c.mrank}}, "markov_w2", &wbytes_, mz);
     pbytes_[2] += wbytes_ - w0;
   }
   if (c.confidence) {
@@ -464,40 +503,42 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   }
   // buffers
   const int S = slots_, M = c.block * S, kvw = c.layers * kvh_ * int(D);
-  fco_ = dalloc<bf16>(size_t(kPiece) * Hp_), fcf_ = W_ > 1 ? dalloc<bf16>(size_t(kPiece) * H) : fco_;
-  nrm_ = dalloc<bf16>(size_t(kPiece) * H), cks_ = dalloc<bf16>(size_t(kPiece) * kvw), cvs_ = dalloc<bf16>(size_t(kPiece) * kvw);
+  t_buf_bytes = 0;
+  fco_ = dbuf<bf16>(size_t(kPiece) * Hp_), fcf_ = W_ > 1 ? dbuf<bf16>(size_t(kPiece) * H) : fco_;
+  nrm_ = dbuf<bf16>(size_t(kPiece) * H), cks_ = dbuf<bf16>(size_t(kPiece) * kvw), cvs_ = dbuf<bf16>(size_t(kPiece) * kvw);
   cin_.init({size_t(crows_) * sizeof(CtxRow)});
   cmeta_ = reinterpret_cast<CtxRow*>(cin_.at(0));
   CUDA_CHECK(cudaMallocHost(&hmeta_, size_t(crows_) * sizeof(CtxRow)));
-  emb_ = dalloc<bf16>(size_t(S) * H), mask_ = dalloc<bf16>(H);
-  res_ = dalloc<bf16>(size_t(M) * H), h_ = dalloc<bf16>(size_t(M) * H), q_ = dalloc<bf16>(size_t(M) * qh_ * D);
-  k_ = dalloc<bf16>(size_t(M) * kvh_ * D), v_ = dalloc<bf16>(size_t(M) * kvh_ * D);
-  o_ = dalloc<bf16>(size_t(M) * qh_ * D), part_ = dalloc<bf16>(size_t(M) * H);
-  gu_ = dalloc<bf16>(size_t(M) * 2 * I_), act_ = dalloc<bf16>(size_t(M) * I_);
-  base_ = dalloc<float>(size_t(M) * Vp_);
+  emb_ = dbuf<bf16>(size_t(S) * H), mask_ = dbuf<bf16>(H);
+  res_ = dbuf<bf16>(size_t(M) * H), h_ = dbuf<bf16>(size_t(M) * H), q_ = dbuf<bf16>(size_t(M) * qh_ * D);
+  k_ = dbuf<bf16>(size_t(M) * kvh_ * D), v_ = dbuf<bf16>(size_t(M) * kvh_ * D);
+  o_ = dbuf<bf16>(size_t(M) * qh_ * D), part_ = dbuf<bf16>(size_t(M) * H);
+  gu_ = dbuf<bf16>(size_t(M) * 2 * I_), act_ = dbuf<bf16>(size_t(M) * I_);
+  base_ = dbuf<float>(size_t(M) * Vp_);
   if (!sel) {  // the Markov chain's rows
-    acc_ = dalloc<float>(size_t(S) * Vp_);
-    lat_ = dalloc<bf16>(size_t(S) * c.mrank), mem_ = dalloc<bf16>(size_t(nd_) * S * c.mrank);
-    zh_ = dalloc<bf16>(size_t(nd_) * S * Vp_), full_ = W_ > 1 ? dalloc<bf16>(size_t(S) * c.vocab) : nullptr;
-    apart_ = dalloc<float2>(size_t(S) * logit_blocks(Vp_)), cand_ = dalloc<float2>(S);
-    cands_ = dalloc<float2>(size_t(S) * W_);
+    acc_ = dbuf<float>(size_t(S) * Vp_);
+    lat_ = dbuf<bf16>(size_t(S) * c.mrank), mem_ = dbuf<bf16>(size_t(nd_) * S * c.mrank);
+    zh_ = dbuf<bf16>(size_t(nd_) * S * Vp_), full_ = W_ > 1 ? dbuf<bf16>(size_t(S) * c.vocab) : nullptr;
+    apart_ = dbuf<float2>(size_t(S) * logit_blocks(Vp_)), cand_ = dbuf<float2>(S);
+    cands_ = dbuf<float2>(size_t(S) * W_);
   } else {  // the selector's: candidates by block row, the codebook rows and scores of slots × drafts positions
-    const size_t ne = size_t(S) * nd_ * kSelTop;
-    rec_ = dalloc<SparseCand>(size_t(M) * kSparseRec), cpk_ = dalloc<Cand>(size_t(M) * kSelTop);
-    call_ = W_ > 1 ? dalloc<Cand>(size_t(M) * kSelTop * W_) : cpk_;
-    ids_ = dalloc<int>(size_t(M) * kSelTop), ux_ = dalloc<float>(size_t(M) * kSelTop);
-    hpr_ = dalloc<bf16>(size_t(M) * c.mrank);
-    pidx_ = dalloc<int>(ne), sidx_ = dalloc<int>(ne);
-    prow_ = dalloc<bf16>(ne * c.mrank), srow_ = dalloc<bf16>(ne * c.mrank);
-    S_ = dalloc<float>(ne * kSelTop);
-    old_ = dalloc<int>(size_t(S) * kSelTop);
-    CUDA_CHECK(cudaMemset(old_, 0xFF, size_t(S) * kSelTop * 4));  // −1: nothing written yet
+    const int T = top_;  // (Config::sel_topk: 16 or 32 candidates a draft position)
+    const size_t ne = size_t(S) * nd_ * T;
+    rec_ = dbuf<SparseCand>(size_t(M) * kSparseRec), cpk_ = dbuf<Cand>(size_t(M) * T);
+    call_ = W_ > 1 ? dbuf<Cand>(size_t(M) * T * W_) : cpk_;
+    ids_ = dbuf<int>(size_t(M) * T), ux_ = dbuf<float>(size_t(M) * T);
+    hpr_ = dbuf<bf16>(size_t(M) * c.mrank);
+    pidx_ = dbuf<int>(ne), sidx_ = dbuf<int>(ne);
+    prow_ = dbuf<bf16>(ne * c.mrank), srow_ = dbuf<bf16>(ne * c.mrank);
+    S_ = dbuf<float>(ne * T);
+    old_ = dbuf<int>(size_t(S) * T);
+    CUDA_CHECK(cudaMemset(old_, 0xFF, size_t(S) * T * 4));  // −1: nothing written yet
   }
-  if (c.conv_group) cv_ = dalloc<bf16>(size_t(M) * H), coef_ = dalloc<bf16>(size_t(M) * (4 * H / c.conv_group));
-  zf_ = dalloc<float>(size_t(S) * c.vocab), qp_ = dalloc<float>(size_t(S) * nd_), prob_ = dalloc<float>(S);
-  conf_ = dalloc<float>(size_t(S) * nd_);
-  tok_ = dalloc<int>(S), drafts_ = dalloc<int>(size_t(S) * nd_);
-  aws_ = dalloc<uint8_t>(attn_ws(S, kvh_, c.block * (c.qheads / c.kvheads)));
+  if (c.conv_group) cv_ = dbuf<bf16>(size_t(M) * H), coef_ = dbuf<bf16>(size_t(M) * (4 * H / c.conv_group));
+  zf_ = dbuf<float>(size_t(S) * c.vocab), qp_ = dbuf<float>(size_t(S) * nd_), prob_ = dbuf<float>(S);
+  conf_ = dbuf<float>(size_t(S) * nd_);
+  tok_ = dbuf<int>(S), drafts_ = dbuf<int>(size_t(S) * nd_);
+  aws_ = dbuf<uint8_t>(attn_ws(S, kvh_, c.block * (c.qheads / c.kvheads)));
   // a call's inputs, one block (graph: one pinned copy; else each array)
   in_.init({size_t(S) * sizeof(Seq), size_t(S) * 4, size_t(S) * 4, size_t(S) * 4, size_t(S) * 4, size_t(S) * 4,
             size_t(S) * 8, size_t(nd_) * S * 8, size_t(S) * 4});
@@ -508,7 +549,8 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
   sflag_ = reinterpret_cast<int*>(in_.at(8));  // P807 (sent only while Spec::strict is on)
   CUDA_CHECK(cudaMallocHost(&pin_, size_t(S) * 64 + size_t(kMaxBlock) * S * 8 + 4096));
   CUDA_CHECK(cudaMallocHost(&pout_, size_t(S) * kAgreeRow));
-  agree_ = dalloc<uint8_t>(size_t(S) * kAgreeRow * (1 + W_));
+  agree_ = dbuf<uint8_t>(size_t(S) * kAgreeRow * (1 + W_));
+  bbytes_ = t_buf_bytes;
   // the mask rows: the target's embedding of mask_token
   {
     int* t = dalloc<int>(1);
@@ -531,8 +573,10 @@ void Drafter::load(const Init& in, const Source& src, const Hooks& hooks, cudaSt
              W_, c.layers, weight_gib(), nd_, kf8_ ? "e4m3" : "bf16", vf8_ ? "e4m3" : "bf16", row_bytes(),
              c.window ? (", ring " + std::to_string(ring_rows()) + " rows a slot").c_str() : "");
   if (sel || c.conv_group)  // (the DFlash2 kind: its weights by part — a model sizes its pool around them)
-    qlog::info("drafter", "rank%d · weights by part: linears + norms %.3f · convs %.3f · selector %.3f GiB%s", R_,
-               part_gib(0), part_gib(1), part_gib(2), pre_ ? " (rank part)" : "");
+    qlog::info("drafter", "rank%d · weights by part: linears + norms %.3f · convs %.3f · selector %.3f GiB%s · buffers "
+               "%.3f GiB (%d rows a call%s)%s", R_, part_gib(0), part_gib(1), part_gib(2), pre_ ? " (rank part)" : "",
+               buffer_gib(), M, wm_ ? ", linears at the whole M" : "",
+               ctx_split_ ? " · context K / V by layer (global scales differ)" : "");
 }
 
 void Drafter::caches(const Cache* views) {
@@ -552,7 +596,10 @@ std::vector<CtxRow> Drafter::ctx_meta(const std::vector<int>& pos, const std::ve
   return m;
 }
 
+// a linear of the drafter: 64-row passes of the decode kernel (the base), or with Init::whole_m one call at the whole M
+// (kernels/linear: M ≤ 64 the same decode kernel, above it the tiled kernels — every row the same bits, one weight read)
 void Drafter::lin(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s) {
+  if (wm_) return lin_forward(L, x, y, M, s);
   for (int m0 = 0; m0 < M; m0 += kDecodeRows)
     lin_forward(L, x + size_t(m0) * L.k, y + size_t(m0) * L.n, std::min(kDecodeRows, M - m0), s);
 }
@@ -590,41 +637,57 @@ void Drafter::ctx_dev(const bf16* taps, const CtxRow* meta, int M, cudaStream_t 
       comm_->gather_rows(&pc, 1, n, s, false);
     }
     rms_rows(fcf_, H, n, H, hnorm_, C_.eps, nrm_, H, s, pdl);  // hidden_norm
-    lin(kc_, nrm_, cks_, n, s);  // every layer's k of this rank's heads
-    lin(vc_, nrm_, cvs_, n, s);  // … and v
-    ctx_kv(cks_, cvs_, meta + k0, n, C_.layers, kn_all_, C_.eps, inv_, cache_, s, pdl);
+    if (!ctx_split_) {
+      lin(kc_, nrm_, cks_, n, s);  // every layer's k of this rank's heads
+      lin(vc_, nrm_, cvs_, n, s);  // … and v
+      ctx_kv(cks_, cvs_, meta + k0, n, C_.layers, kn_all_, C_.eps, inv_, cache_, s, pdl);
+      continue;
+    }
+    // layer by layer (the layers' global scales differ): that layer's own k / v Lin, then ctx_kv of one layer — a
+    // Caches view whose layer 0 is layer l (the same rows, norms and RoPE as the fused call's layer l)
+    for (int l = 0; l < C_.layers; l++) {
+      lin(L_[l].k, nrm_, cks_, n, s);
+      lin(L_[l].v, nrm_, cvs_, n, s);
+      Caches c1 = cache_;
+      c1.l[0] = cache_.l[l];
+      ctx_kv(cks_, cvs_, meta + k0, n, 1, kn_all_ + size_t(l) * kHeadDim, C_.eps, inv_, c1, s, pdl);
+    }
   }
 }
 
 // DFlash2's draft chain (Markov::kSelector; drafter.h): the candidates of every block row, the scores of every
 // (predecessor, candidate) pair of the drafts, then the walk — a pick or a draw a draft
-void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStream_t s) {
+void Drafter::selector(int B, bool drawn, bool gc, bool c32, bool pdl, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
-  const int M = c.block * B, row0 = 1, N = nd_, n = B * N * kSelTop;
+  const int T = top_, M = c.block * B, row0 = 1, N = nd_, n = B * N * T;
   sample_cands(base_, M, Vp_, R_ * Vp_, rec_, s);  // this rank's vocabulary part: its candidates from the top
-  cand_pack(rec_, M, cpk_, s, pdl);
+  cand_pack(rec_, M, cpk_, s, pdl, c.muse_round, T);  // (muse: the top T of the bf16 values)
   if (W_ > 1) {
-    const long long w = (long long)sizeof(Cand) * kSelTop;
+    const long long w = (long long)sizeof(Cand) * T;
     const AgPiece pc{cpk_, call_, w, w * W_, 0, w, int(w)};
     comm_->gather_rows(&pc, 1, M, s, false);
   }
-  cand_merge(call_, W_, M, ids_, ux_, s, pdl);
+  cand_merge(call_, W_, M, ids_, ux_, s, pdl, T);
   lin(hp_, h_, hpr_, M, s);
-  sel_index(ids_, prev_, B, c.block, row0, N, pidx_, sidx_, s, pdl);  // (prev_: the anchors until the first pick)
-  nvfp4_rows(pcc_, pcs_, pcg_, c.mrank, pidx_, n, prow_, nullptr, s, pdl);
-  nvfp4_rows(scc_, scs_, scg_, c.mrank, sidx_, n, srow_, nullptr, s, pdl);
-  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl);
+  sel_index(ids_, prev_, B, c.block, row0, N, pidx_, sidx_, s, pdl, T);  // (prev_: the anchors until the first pick)
+  if (pcb_) take_rows(pcb_, c.mrank, pidx_, n, prow_, s, pdl);  // (bf16 tables as stored)
+  else nvfp4_rows(pcc_, pcs_, pcg_, c.mrank, pidx_, n, prow_, nullptr, s, pdl);
+  if (scb_) take_rows(scb_, c.mrank, sidx_, n, srow_, s, pdl);
+  else nvfp4_rows(scc_, scs_, scg_, c.mrank, sidx_, n, srow_, nullptr, s, pdl);
+  sel_edges(prow_, srow_, ux_, hpr_, B, c.block, row0, N, c.mrank, S_, s, pdl, c.muse_round, T);
   for (int t = 0; t < N; t++) {
     if (!drawn) {
-      // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1
-      if (gc) sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
-      sel_pick(S_, ids_, B, c.block, row0, N, t, nd_, prev_, drafts_, qp_, s, pdl);
+      // P809: the walk row (from the predecessor, before the pick moves prev_) → its softmax at the pick, T 1 —
+      // Switches::conf32: over the top candidates (sel_conf) instead of the full-vocabulary row
+      if (gc && c32) sel_conf(S_, ids_, prev_, B, c.block, row0, N, t, prob_, s, pdl, T);
+      else if (gc) sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl, T);
+      sel_pick(S_, ids_, B, c.block, row0, N, t, nd_, prev_, drafts_, qp_, s, pdl, T);
       if (gc) {
-        greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
+        if (!c32) greedy_conf_rows(zf_, B, c.vocab, p_temp_, prev_, prob_, s);
         put_qp(prob_, B, t, nd_, qp_, s, false);
       }
     } else {  // the q row (−inf off the candidates), the draw at the temperature, the row kept for the accept
-      sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl);
+      sel_row(S_, ids_, prev_, B, c.block, row0, N, t, zf_, c.vocab, old_, s, pdl, T);
       sample_rows(zf_, B, c.vocab, p_temp_, p_topk_, p_topp_, p_minp_, p_seed_, p_ctr_ + size_t(t) * B, tok_, prob_, s);
       if (gc) greedy_conf_rows(zf_, B, c.vocab, p_temp_, tok_, prob_, s);  // P809: the call's greedy rows (T 0)
       put(tok_, prob_, B, t, nd_, prev_, drafts_, qp_, zf_, c.vocab, seq_, p_temp_, sp->qs, s, false);
@@ -632,7 +695,7 @@ void Drafter::selector(int B, bool drawn, bool gc, bool pdl, Spec* sp, cudaStrea
   }
 }
 
-void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
+void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool c32, bool pdl, bool agree, Spec* sp, cudaStream_t s) {
   const Config& c = C_;
   const int M = c.block * B, H = c.hidden, grp = c.qheads / c.kvheads;
   const size_t HB = size_t(M) * H;
@@ -649,7 +712,7 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     const bf16* x = h_;
     if (cvn) {
       lin(Ly.ca, h_, coef_, M, s);
-      conv2(h_, coef_, 0, Ly.cab, M, c.block, H, c.conv_group, cv_, s, pdl);
+      conv2(h_, coef_, 0, Ly.cab, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round);
       x = cv_;
     }
     lin(Ly.q, x, q_, M, s), lin(Ly.k, x, k_, M, s), lin(Ly.v, x, v_, M, s);
@@ -659,12 +722,12 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     lin(Ly.o, o_, part_, M, s);
     ar(part_, HB, s);
     pend = part_;
-    if (cvn) conv2(part_, coef_, 1, Ly.cab + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl), pend = cv_;
+    if (cvn) conv2(part_, coef_, 1, Ly.cab + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round), pend = cv_;
     add_norm(res_, pend, Ly.post_ln, M, H, c.eps, h_, s, pdl);
     x = h_;
     if (cvn) {
       lin(Ly.cm, h_, coef_, M, s);
-      conv2(h_, coef_, 0, Ly.cmb, M, c.block, H, c.conv_group, cv_, s, pdl);
+      conv2(h_, coef_, 0, Ly.cmb, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round);
       x = cv_;
     }
     lin(Ly.gu, x, gu_, M, s);
@@ -672,14 +735,14 @@ void Drafter::forward(int B, int hmax, bool drawn, bool gc, bool pdl, bool agree
     lin(Ly.down, act_, part_, M, s);
     ar(part_, HB, s);
     pend = part_;
-    if (cvn) conv2(part_, coef_, 1, Ly.cmb + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl), pend = cv_;
+    if (cvn) conv2(part_, coef_, 1, Ly.cmb + 2 * H, M, c.block, H, c.conv_group, cv_, s, pdl, c.muse_round), pend = cv_;
   }
   add_norm(res_, pend, norm_, M, H, c.eps, h_, s, pdl);   // H: the final norm's rows
   hk_.head(h_, M, base_, s);                              // base logits of every block row (this rank's part)
   const int row0 = c.anchor_first ? 0 : 1, nb = logit_blocks(Vp_);
   const bool st = sp && sp->strict.on();  // P807
   const bool sel = c.markov == Markov::kSelector;
-  if (sel) selector(B, drawn, gc, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
+  if (sel) selector(B, drawn, gc, c32, pdl, sp, s);  // (P807's mask is not applied to its drafts: the q rows are what was drawn)
   for (int i = 0; i < (sel ? 0 : nd_); i++) {
     // vanilla Markov: e = w1[prev] (also kept for the confidence head), bias = e · w2ᵀ (this rank's part)
     nvfp4_rows(w1c_, w1s_, w1g_, c.mrank, prev_, B, lat_, mem_ + size_t(i) * B * c.mrank, s, pdl);
@@ -755,8 +818,11 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
   // P684 / P809: the rule (this drafter's own, else Spec's) cuts the call's sequences when it has ≤ solo of them;
   // gc: the greedy ones' q probabilities are computed for it (P809)
   const SpecRule* rule = sw.rule ? sw.rule : sp ? &sp->rule : nullptr;
-  const bool cut = sw.adapt && sp && B <= rule->solo;
-  const bool gc = cut && sw.greedy && greedy;
+  // Switches::lengths: the model's SpecTarget::lengths picks the rows — every draft kept, the greedy q probabilities
+  // computed at any call size
+  const bool cut = sw.adapt && sp && B <= rule->solo && !sw.lengths;
+  const bool gc = ((cut && sw.greedy) || sw.lengths) && greedy;
+  const bool c32 = sw.conf32 && C_.markov == Markov::kSelector;  // (Switches::conf32: the all-greedy call's q there)
   const bool st = sp && sp->strict.on();  // P807: each sequence's block open after `last` (its first step's mode)
   std::vector<int> hf(st ? B : 0);
   for (int b = 0; b < int(hf.size()); b++) hf[b] = sp->strict.after(sp->strict.state(go[b]->slot), go[b]->last);
@@ -815,14 +881,23 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     int hb = 1024;
     while (hb < hmax && hb < 32768) hb *= 2;
     if (hb < hmax) hb = 1 << 24;
-    auto run = [&] { forward(B, hb, drawn, gc, pdl, agree, sp, s); };
+    if (c.window) {  // a window caps every sequence's keys at window − 1 + block: anchors past it share one grid
+      int wb = 1024;
+      while (wb < c.window + c.block) wb *= 2;
+      hb = std::min(hb, wb);
+    }
+    auto run = [&] { forward(B, hb, drawn, gc, c32, pdl, agree, sp, s); };
     const long qs = drawn ? long(reinterpret_cast<intptr_t>(sp->qs)) : 0L;
-    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3, qs},
+    // (+ the patch state, as the step graphs' key: a test that switches a kernel patch in-process — the linears' P900 /
+    // P2924 picks — gets graphs of that state; serving never switches)
+    const size_t nodes = graphs_.run({B, long(drawn), hb, long(pdl) | long(agree) << 1 | long(st) << 2 | long(gc) << 3 |
+                                      long(c32) << 4, qs,
+                                      long(std::hash<std::string>{}(patch::active()))},
                                      1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
       qlog::info("graph", "rank%d · draft graph %ld (B %d%s): %zu nodes", R_, gn_, B, drawn ? ", drawn" : "", nodes);
   } else {
-    forward(B, hmax, drawn, gc, pdl, agree, sp, s);
+    forward(B, hmax, drawn, gc, c32, pdl, agree, sp, s);
   }
   // read back: drafts, q probabilities, conf (rank 0's under agree) — one wait
   std::vector<int> dr(size_t(B) * nd_);
@@ -851,8 +926,11 @@ void Drafter::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, long max_pos, c
     int n = nd_;
     // P684: a sampled sequence in a call of ≤ solo sequences stops at the rule (a stopping time of the drafts); with
     // P809 a greedy one too, on its argmax probabilities against thg (one rule for every temperature). Calls of more
-    // sequences — and greedy ones without P809 — verify the rule's fixed count (a length chosen before the draws)
-    if (cut && (pr || sw.greedy)) {
+    // sequences — and greedy ones without P809 — verify the rule's fixed count (a length chosen before the draws).
+    // Switches::lengths: every draft (the model's lengths hook chooses)
+    if (sw.lengths) {
+      n = nd_;
+    } else if (cut && (pr || sw.greedy)) {
       n = 1;
       while (rule->next(&qp[size_t(b) * nd_], n, nd_, !pr)) n++;
     } else if (sw.adapt && sp) {

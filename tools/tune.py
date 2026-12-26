@@ -7,11 +7,16 @@ are not bitwise the rule's is dropped (listed). ms per call: min of 3 rounds, in
 ≥ 256 MB rotated). The fastest candidate (not the rule's own pick, where the library names it) is measured again against
 the rule, 5 rounds in alternating order; a row where it beat the rule by ≥ 3 % both times. Neighbouring ranges of one
 pick merge.
-PLUS_TUNE_CALL(name, lib, fmt, "parts", k, epi, "kinds", w12, split) — lib lin | gemm · fmt bf16 | mxfp8 (lin), fp8b |
-a8 | e8 (gemm; e8: one weight, the e8b kernel — dec ≤ 128 rows, pf above) · parts the weights' rows "n" or "n1+n2…"
-(lin: two = a P114 pair with fp32 out, more = P671 / P670 parts; gemm: weights on one activation) · epi bf16 | f32 |
-gluq (a glu weight) · kinds "dec pf" · w12 (lin, bf16): none,
-dec (12-bit copy for M ≤ 64, the bf16 one above: P770), only (kPack12Only), both (kPack12Both) · split 0 = the shape's."""
+PLUS_TUNE_CALL(name, lib, fmt, "parts", k, epi, "kinds", w12, split) — lib lin | gemm · fmt bf16 | mxfp8 | nvfp4 (lin),
+fp8b | a8 | e8 (gemm; e8: one weight, the e8b kernel — dec ≤ 128 rows, pf above) · parts the weights' rows "n" or
+"n1+n2…" (lin: two = a P114 pair with fp32 out, more = P671 / P670 parts; gemm: weights on one activation) · epi bf16 |
+f32 | gluq (a glu weight) | relu2 (kEpiRelu2) · kinds "dec pf" · w12 (lin, bf16): none,
+dec (12-bit copy for M ≤ 64, the bf16 one above: P770), only (kPack12Only), both (kPack12Both) · split 0 = the shape's.
+lin nvfp4 (W4A16, one weight, kind dec): family kLinMid at 8 … 256 rows — P2924's launch shapes or none (the decode
+kernel, also with its half-size chunks ≤ 64 rows / P004); w12 = the weight's decode form f0 | f1 | f2 (lin_nvfp4_muse: forms 1 / 2 run the same kNvMu kernels,
+one key), + "w" when the step reads it from L2 (e.g. P350 prefetches it before its call: timed warm, one copy).
+PLUS_TUNE_GEMM(mx_bc, relu2_c) (optional, once) — the model's gemm_model() arithmetic the gemm calls run with: mxfp8_a8
+activations by ActMxBc (1) or ActMx (0), kEpiRelu2's clamp c (0: none) — Mistral 5's kernels/gemm/gemm.cu."""
 import argparse
 import os
 import re
@@ -25,8 +30,9 @@ import ext  # noqa: E402
 
 TABLE = os.path.join(ROOT, "engine", "src", "model", "tune_table.h")
 MARK = "// rows — tools/tune.py"
-LIN_DEC, LIN_PF, GEMM_DEC, GEMM_PF, GEMM_E8 = range(5)
-EPI = {"bf16": 0, "f32": 1, "gluq": 4}
+LIN_DEC, LIN_PF, GEMM_DEC, GEMM_PF, GEMM_E8, LIN_MID = range(6)
+NV_MU = 5  # linear.cu kNvMu: the key of NVFP4 forms 1 / 2
+EPI = {"bf16": 0, "f32": 1, "gluq": 4, "relu2": 9}
 GFMT = {"fp8b": 2, "a8": 3, "e8": 4}
 GCAND = {(2, False): [0, 3, 9, 10, 12], (2, True): [2, 8], (3, False): [0, 1, 3, 5], (3, True): [0, 1, 3, 5]}
 E8RULE = {"P1000": 10, "P1007": 40, "P1001": 50}  # gemm_path's e8b kernel → its pick (mid / seq: their own tile inside)
@@ -82,6 +88,48 @@ LM = ext.load("tune", ["src/kernels/linear/linear.cu", "src/core/weights.cc", "s
 GM = None
 if any(c["lib"] == "gemm" for c in calls):
     GM = ext.load("gemmlib", ["tests/bind/gemmlib_inst.cu", "src/core/weights.cc"], log="/tmp/build-gemmlib.log")
+    gm = re.search(r"^PLUS_TUNE_GEMM\((.*)\)\s*$", src, re.M)
+    if gm:
+        mx_bc, relu2_c = [x.strip() for x in gm.group(1).split(",")]
+        GM.set_mx(mx_bc not in ("0", "false"), float(relu2_c))
+
+
+class NvLin:  # one NVFP4 W4A16 weight (lin_load_nvfp4 of random codes / e4m3 scales; forms 1 / 2: lin_nvfp4_muse)
+    def __init__(s, c):
+        s.c, s.f32, k, n = c, c["epi"] == "f32", c["k"], c["parts"][0]
+        form = c["w12"]
+        s.warm, form = form.endswith("w"), form.rstrip("w")
+        if form not in ("f0", "f1", "f2") or len(c["parts"]) != 1:
+            sys.exit(f"[tune] {c['name']}: lin nvfp4 takes one weight and w12 f0 | f1 | f2 (+ w)")
+        s.mu = form != "f0"
+
+        def one():
+            codes = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8)
+            sc = (torch.rand(n, k // 16) * 400 + 1).to(torch.float8_e4m3fn).view(torch.uint8)
+            h = LM.load_nvfp4(codes, sc, 1 / 1500, c["split"])
+            if s.mu:  # form 2: c = e4m3 / 1500 (muse's quotient), form 1: c = e4m3 · 1 / 1500
+                LM.nv_muse(h, 1500.0 if form == "f2" else 1 / 1500, form == "f2")
+            return h
+        s.hs = [one()]
+        s.split = LM.info(s.hs[0])[2]
+        ng = 1 if s.warm else max(1, min(64, COLD // (n * k * 9 // 16) + 1))
+        s.groups = [s.hs] + [[one()] for _ in range(ng - 1)]
+
+    def cands(s, M):  # picks at M: 0 / 1 the decode kernel (1: half chunks, ≤ 64 rows), P2924's 10 · mul + q; the rule's
+        cs = LM.mid_cands(s.hs[0], M, s.f32)
+        rp = next((10 * c[8] + c[3] for c in cs if c[7]), 0)
+        return [0] + ([1] if M <= 64 else []) + [10 * c[8] + c[3] for c in cs], rp
+
+    def rule(s, fam, M):
+        return s.cands(M)[1]
+
+    def run(s, fam, v, M):
+        LM.force(fam, v)
+        return LM.run(s.hs, xin(s.c["k"]), M, s.f32)
+
+    def ms(s, fam, v, M, it):
+        LM.force(fam, v)
+        return LM.bench(s.groups, xin(s.c["k"]), M, s.f32, it)
 
 
 class Lin:
@@ -104,7 +152,8 @@ class Lin:
         s.groups = [s.hs] + [[one(n) for n in parts] for _ in range(ng - 1)]
         # the families' keys (core/tune.h) as the calls see them
         s.dec_fmt = -1 if mx else (3 if pk and (mode == 2 or on.get("lin_pack12")) else 0)
-        p098 = pk and (mode == 2 or on.get("lin12_prefill")) and (s.f32 or s.split == 1)
+        # (a K split with P775 lin12_split_pf on: its cluster has the one tile — no choice)
+        p098 = pk and (mode == 2 or on.get("lin12_prefill")) and (s.split == 1 or (s.f32 and not on.get("lin12_split_pf")))
         s.pf_fmt = 3 if p098 else (1 if mx else 0) if s.split == 1 and on.get("gemm_tune") else None
 
     def rule(s, fam, M):
@@ -153,6 +202,8 @@ class Gemm:
 
 
 def tops(fam, pf):
+    if fam == LIN_MID:  # (P2924's row groups: 8-row steps to 64, then 16 / 32)
+        return 1, list(range(8, 65, 8)) + [80, 96, 112, 128, 160, 192, 224, 256]
     if fam == LIN_DEC:
         return 1, list(range(8, (64 if on.get("lin_small64") else 32) + 1, 8))
     if fam == LIN_PF:
@@ -167,7 +218,13 @@ rows, dropped, keys = [], [], {}
 for c in calls:
     for kind in c["kinds"]:
         pf = kind == "pf"
-        if c["lib"] == "lin":
+        if c["lib"] == "lin" and c["fmt"] == "nvfp4":
+            if pf or not on.get("lin_mid"):
+                say(f"{c['name']:16s} {kind}: no {'prefill (P004 keeps its rule)' if pf else 'P2924'} choice — skipped")
+                continue
+            L = NvLin(c)
+            fam, fmt, epi, n, cands = LIN_MID, NV_MU if L.mu else 2, EPI[c["epi"]], c["parts"][0], None
+        elif c["lib"] == "lin":
             L = Lin(c, pf)
             fam = LIN_PF if pf else LIN_DEC
             fmt = L.pf_fmt if pf else (L.dec_fmt if on.get("lin_small") and L.dec_fmt >= 0 else None)
@@ -197,13 +254,15 @@ for c in calls:
         for M in ts:
             ref = L.run(fam, -2, M)
             good = []
-            for v in (e8_cands(M, L.split) if fam == GEMM_E8 else cands):
+            for v in (e8_cands(M, L.split) if fam == GEMM_E8 else L.cands(M)[0] if fam == LIN_MID else cands):
                 if same(L.run(fam, v, M), ref):
                     good.append(v)
                 else:
                     dropped.append(f"{c['name']} fam {fam} M {M} pick {v}")
             t1 = L.ms(fam, -2, M, 3)
             it = 200 if not pf else max(3, min(50, int(30 / max(t1, 1e-3))))
+            if fam == LIN_MID:  # (≈ 20 ms a timing: the large drafter / head-sized weights at 256 rows)
+                it = max(20, min(200, int(20 / max(t1, 1e-3))))
             rp = L.rule(fam, M)
             best = {v: 1e9 for v in [-2] + good if v != rp}
             for _ in range(ROUNDS):
@@ -231,6 +290,8 @@ for c in calls:
                     rows.append(list(key) + [prev, M, p])
             prev = M + 1
 LM.force(LIN_DEC, -1), LM.force(LIN_PF, -1)
+if hasattr(LM, "mid_cands"):
+    LM.force(LIN_MID, -1)
 if GM:
     GM.tune_force(GEMM_DEC, -1), GM.tune_force(GEMM_PF, -1), GM.tune_force(GEMM_E8, -1)
 

@@ -78,6 +78,12 @@ class L2Prefetch {
 // on its next use, as before); clear() then destroys the graphs but keeps the keys (each captured again at its next
 // use). A model runs its serving shapes twice before its KV pool takes the room left, then freezes: no graph memory
 // after start, whatever shapes come.
+// hold(true) (optional — a model turns it on, e.g. below server.memory_hard_floor_gib): no new captures while on — a key
+// without a graph runs eagerly (a new key is not kept, a key seen once is not captured), the graphs held replay; the
+// same kernels either way. Off (default): as above.
+// pin() (optional — a model turns it on, e.g. after its warm-up): the graphs held now are its kept set; drop_unpinned()
+// then destroys every other graph and its key (frozen: the key stays), the kept set replays on — a model's idle
+// mem_reclaim gives back what serving captured beyond the warm-up. The LRU above may still let a pinned one go.
 class GraphCache {
  public:
   ~GraphCache() {
@@ -85,6 +91,9 @@ class GraphCache {
     clear();
   }
   void clear();  // every graph destroyed (frozen: the keys kept)
+  void pin();    // the graphs held now: kept by drop_unpinned
+  size_t drop_unpinned();  // every graph not pinned destroyed (frozen: its key kept) → the graphs destroyed
+  size_t pinned() const;   // pinned graphs held
   size_t run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s, const std::function<void()>& eager,
              const std::function<void(int)>& part);
   long made() const { return made_; }      // graphs captured so far
@@ -92,6 +101,8 @@ class GraphCache {
   double all_ms() const { return all_ms_; }
   void freeze(bool on) { frozen_ = on; }
   bool frozen() const { return frozen_; }
+  void hold(bool on) { hold_ = on; }
+  bool holding() const { return hold_; }
   size_t keys() const { return g_.size(); }  // keys held
   size_t held() const;                       // … of them with graphs
   size_t nodes() const;                      // nodes of the graphs held
@@ -103,6 +114,7 @@ class GraphCache {
     std::vector<cudaGraphExec_t> exec;  // the parts in launch order
     long used = 0;
     bool made = false;  // false: seen once (ran eagerly)
+    bool pin = false;   // pin(): kept by drop_unpinned
     unsigned long long calls = 0;  // P708: transport calls captured in its parts
     size_t nodes = 0;
   };
@@ -110,6 +122,7 @@ class GraphCache {
   long tick_ = 0, made_ = 0, out_ = 0;
   double ms_ = 0, all_ms_ = 0;
   bool frozen_ = false;
+  bool hold_ = false;
 };
 // cut points of a graph in parts: "a,b,…" (increasing, 0 < x < n; others dropped)
 std::vector<int> parse_cuts(const std::string& s, int n);

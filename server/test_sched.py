@@ -19,6 +19,9 @@ Scenes:
            arrival that never comes holds a read the window at most
   inside   server.checkpoint_inside: the planned point inside a fill saved by fill_ckpt (one prompt fill, not two), the
            same tokens, drafts and restore point as cutting the fill; a refused save leaves its buffer free
+  last     server.checkpoint_last: a lone prompt's last step reads its last row too, the prompt-end checkpoint saved
+           after it by ckpt_save_at (no one-row LAST step) — the same tokens, drafts, checkpoints and resend restore as
+           the step of the last row alone, draft rounds and plain decoding; a refused save leaves its buffer free
   b1       a long session in one slot (prefill chunks with checkpoints, P146) whose own checkpoints fill the pool: every
            turn is placed and continues its history; an edited turn restores a checkpoint
   b2       ckpt_restore and ckpt_share answering −1: the request is placed again and read from 0, the same tokens
@@ -29,17 +32,34 @@ Scenes:
   forced   thinking budget, loop guard and tool_choice forcing: </think> at the budget (plain and draft rounds; the
            engine's spec_last), the call's tokens after it; a thinking loop (a 5-token pattern, one token) is closed
            at its 256th token in plain, draft and draft + copy rounds, the same reply
+  forcedopen  tool_choice forcing for a protocol whose reply opens its own thinking blocks (Scheduler.think_open:
+           Inkling, Mistral 5): a reply that answers without a block starts with the call's opening — its first token
+           replaced, the rest injected (two-token opening) or nothing more (one token), plain and draft rounds (the
+           engine's spec_last / step(INJECT)); the same requests without forcing are the model's own replies
+  header   a protocol whose blocks open with a header of several tokens (Scheduler.think_open a token sequence: Muse
+           Glimmer's `<|start|>assistant to=self<|message|>`; a planning model that follows what the server forces):
+           the thinking budget's end inside the body, never inside a header (budget 0: the answer header at once; 1: an
+           empty reasoning message), a reopened reasoning header → the answer's (think_answer), to=self as body text
+           kept, a header written inside an unclosed body ends the thinking, the loop guard; tool_choice forcing —
+           named after the reasoning or where the reply's header leaves the thinking one (its reasoning header too,
+           budget 0), required among two openings (the model's own pick, the first for a token neither takes),
+           thinking off (the opening ended the prompt), one call ending at the call message's end; plain and draft
+           rounds the same replies; the HTTP front: the forced opening in place of the off form (Rendered.off), the
+           openings' common tokens and rests (force_ids with tools=), one call, a stream
   grammar  P808 tool_grammar (a stand-in matcher): tool_choice forcing with the call's grammar — thinking off (the
            forced opening ends the prompt) and on (after </think>), plain and draft rounds: the reply is exactly the
            grammar's call, each constrained token drawn under its mask (spec_mask right before the draw; a round one
            mask a verify row: constrained rounds verify drafts), no copy round while constrained, a request beside it
            keeps the tokens it has alone; no mask left pending;
            tool_choice auto: a call the model opens itself — the round stops at the opening, the call's rest is the
-           grammar's, then free text and draft rounds again
+           grammar's, then free text and draft rounds again; a call_trigger arm (outside_thinking) drawn inside the
+           thinking arms nothing, after </think> it does
   drain    drain(): a running and a waiting request are cut at the deadline, run() returns
   world3   world 3 through link.hello / Mirror / replay over socketpairs: every worker's engine calls = rank 0's
            mirrored ones, the reads rank 0 makes alone are peeks only; mem_free has 3 values
   world4   the same with 4 ranks (a ring's world)
+  world1   one rank (cluster.world 1, server/main.py's rank-0 path with no workers): link.hello / Mirror over no
+           connections, the same scheduler rounds (copy, checkpoint restore); mem_free has 1 value
   media    a model's media hooks (a stand-in server/media.py): place for every placement (its plan, or None — the slot's
            media state cleared), feed before each chunk of a prompt with media (its slot), idle once a loop pass (work
            left keeps the loop from waiting); a second picture behind the same tokens is not reused past its first row;
@@ -65,6 +85,12 @@ Scenes:
            and draft rounds
   reclaim  memory below the floor: the engine's mem_reclaim is called (once when the watch turns low, again while a
            request waits) and the waiting request is placed when it brings the memory back (no 503); a [mem] line
+  idlerecl server.memory_idle_reclaim_s: after an idle spell the engine's mem_reclaim once ([mem] reclaim · idle),
+           not while a reply runs, again after the next one; 0 (default): never above the floor; no call: nothing
+  hard     server.memory_hard_floor_gib: below the floor but above the hard floor a new request waits (as before); below
+           the hard floor the waiting one and new ones end at once with 503 (no memory_wait_seconds; the HTTP front's
+           503 names the hard floor), the running reply goes on; [mem] lines both ways, /health's hard_floor_gib,
+           /metrics mem_hard_low; above it again requests are placed; a hard floor at or above the floor is refused
   mem503   memory below the floor that does not come back: a waiting request ends after server.memory_wait_seconds
            with HTTP 503 + Retry-After (a stream: an error event), naming the node's MemAvailable and the floor; the
            request already running goes on
@@ -92,6 +118,11 @@ Scenes:
            checkpoints P146's thinning drops, each followed by ≥ R rows; checkpoints kept, reuse and tokens = without
            it; decode_chunk pieces raised to R after a mark; a request cancelled after a mark leaves its slot at its
            newest checkpoint (the resent prompt: the same tokens); prefill_pack reads an open slot's next piece alone
+  dsv      DeepSeek-V4.1's prompt settings together (CKPT_ALIGN 2, fill_more, checkpoint_inside + checkpoint_last,
+           decode_chunk): a cold prompt whose last piece holds the planned point read as one fill_ckpt + its 2 last rows,
+           a short even-length prompt as one LAST step + ckpt_save_at at len − 2, a prompt beside a decoding reply whose
+           piece before the planned point ends R before it (marked) and whose next piece is one fill_ckpt — the same
+           tokens, drafts and checkpoints as all off
   engines  the served concurrency settings in the engines' serve.model.toml (the plus tree: GLM-5.3-Flash, ERNIE-5.5-Flash,
            Qwen3.8-Flash-Next, Ergo; an exported engine: its own if it is one of them): decode_chunk 4096 / decode_rounds
            1, prefill_shortest on, the idle floor 40 ms where prompts pack
@@ -140,6 +171,7 @@ from kvguard import KvGuard  # noqa: E402
 from scheduler import MIN_PIECE, Req, Scheduler  # noqa: E402
 
 EOS, THINK_END, MSG = 2, 3, 7  # ids < fake_engine.SPECIAL: never drawn by the model's hash
+THINK = 4                      # a thinking block's opener (Scheduler.think_open — forcedopen scene)
 CALL = [5, 6]                  # a tool call's opening tokens (tool_choice forcing)
 CALL_END = 9                   # a tool call's end token (P808 scene)
 WAIT_S = 20.0
@@ -188,7 +220,7 @@ class Run:
     def __init__(self, slots=2, ctx=8192, chunk=256, block=0, copy=False, pool_gib=1.0, checkpoints=16, every=1024,
                  reserve=512, floor=4.0, decode_chunk=0, eng=None, mirror=None, world=2, poll_s=0.05, wait_s=30.0,
                  align=1, big=0, copy_shared=False, pack=False, inside=False, mtp=False, gather=0, gather_idle=0,
-                 drounds=1, pred=0):
+                 drounds=1, pred=0, hard=0.0, think_open=None, think_other=(), idle=0.0, think_answer=None):
         self.eng = eng or FakeEngine("rank0", mtp=mtp)
         if self.eng.cfg is None:
             logit = max(slots * (block + 1), 64 if copy else 0)
@@ -198,14 +230,14 @@ class Run:
         if block:
             m.draft_init("fake", {})
         m.kv_pool_init(1.0, float(pool_gib), True)
-        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s)
+        self.kv = KvGuard(self.eng, ctx, reserve, floor, world, wait_s=wait_s, hard_gib=hard, idle_s=idle)
         self.kv.poll_s = poll_s
         self.s = Scheduler(m, [EOS], slots, ctx, chunk, think_end=THINK_END, loop_guard=True, block=block, kv=self.kv,
                            checkpoints=checkpoints, checkpoint_every=every, copy=copy, copy_rows=64, copy_match=8,
                            decode_chunk=decode_chunk, msg_start=(MSG,), ckpt_align=align, chunk_big=big,
                            copy_shared=self.eng.cfg["logit_rows"] if copy_shared else 0, pack=pack,
                            ck_inside=inside, gather_ms=gather, gather_idle_ms=gather_idle, decode_rounds=drounds,
-                           prediction=pred)
+                           prediction=pred, think_open=think_open, think_other=think_other, think_answer=think_answer)
         self.t = threading.Thread(target=self.s.run, daemon=True, name="sched")
         self.t.start()
 
@@ -438,6 +470,234 @@ class FakeGM:
         return True
 
 
+def scene_forcedopen():
+    """tool_choice forcing with think_open (a reply opens its own thinking blocks): an answer without a block starts
+    with the forced opening"""
+    for block in (0, 4):
+        R = Run(block=block, think_open=THINK, think_other=(CALL[0],))
+        a = R.ask(chat(300, 21), 30, thinking=True).wait()
+        b = R.ask(chat(300, 21), 30, thinking=True, force=list(CALL)).wait()
+        c = R.ask(chat(300, 22), 30, thinking=True, force=CALL[:1]).wait()
+        d = R.ask(chat(300, 22), 30, thinking=True).wait()
+        check(a.out[0] not in (THINK, *CALL) and d.out[0] not in (THINK, *CALL),
+              f"block {block}: unforced replies {a.out[:4]} / {d.out[:4]}")
+        check(b.out[:2] == CALL and len(b.out) == 30 and not b.r.thinking and b.r.force is None,
+              f"block {block}: two-token opening → {b.out[:6]}")
+        check(c.out[0] == CALL[0] and c.out[1] != CALL[1] and len(c.out) == 30 and c.r.force is None,
+              f"block {block}: one-token opening → {c.out[:6]}")
+        if block:
+            check(R.calls("spec_last"), "draft rounds: no spec_last after the replaced first token")
+            check(any(x[0] == iface.INJECT for x in R.calls("step")), "draft rounds: no step(INJECT)")
+        else:
+            check(any(x[0] == iface.INJECT for x in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
+
+
+# ---- header mode (Scheduler.think_open a token sequence: Muse Glimmer's `<|start|>assistant to=self<|message|>`) ----
+# message start, "assistant", " to", "=self", "=user", the header's end; GEN: before the prompt's last message start
+S, AS, TO, SF, US, HM, GEN = 10, 11, 12, 13, 14, 15, 8
+HDR, ANS = (S, AS, TO, SF, HM), (S, AS, TO, US, HM)  # the thinking header (think_open), the answer's (think_answer)
+RCPT = {"self": [SF], "user": [US], "A": [21000, 21001], "B": [21002]}  # recipients' tokens (tools A, B)
+BODY = {"A": [22000, 22001, 22002, 22003, 22004, 22005], "B": [22000, 22001, 22006, 22007, 22005]}  # call bodies
+OPEN = {k: [S, AS, TO] + RCPT[k] + [HM] + BODY[k][:3] for k in ("A", "B")}  # a call's forced opening (whole message)
+REASON = text(30, 301)[:12] + [TO, SF] + text(30, 302)[:16]  # (to=self as body text)
+ANSWER = text(10, 303)[:4] + [TO, SF] + text(10, 304)[:4]
+PLANS = {  # the plan's key (the prompt's token before GEN) → messages and bodies by recipient
+    30001: {"msgs": ["self", "user"], "self": REASON, "user": ANSWER},
+    30002: {"msgs": ["self", "self", "user"], "self": REASON, "user": ANSWER},
+    30003: {"msgs": ["self", "user"], "self": REASON[:12] + [TO, US, HM], "user": ANSWER},  # an unclosed body's header
+    30004: {"msgs": ["user"], "user": ANSWER},
+    30005: {"msgs": ["self", "B"], "self": REASON},
+    30006: {"msgs": ["self", "A", "B"], "self": REASON},
+    30007: {"msgs": ["self", "user"], "self": text(5, 305) * 80, "user": ANSWER},  # a thinking loop
+    30008: {"msgs": ["user", "B"], "user": ANSWER},
+}
+
+
+def hdr(rc, first=False):
+    """a message's header as the planning model writes it"""
+    return ([TO] if first else [S, AS, TO]) + RCPT[rc] + [HM]
+
+
+class HdrEngine(FakeEngine):
+    """the fake's model for a header protocol: the reply after the prompt's [GEN, S, AS] is the plan's messages — a
+    header (the first one's message start is the prompt's), the body its header's recipient names (a tool: the call's
+    body), then EOM, or EOS after an answer or the last one — and it goes on from whatever the server forced: a
+    replaced header's recipient, a forced call opening (its body's start), a closed body"""
+
+    def _next(self, s, extra, temp, seed):
+        T = s.toks + list(extra)
+        j = next((i for i in range(len(T) - 3, 0, -1) if T[i] == GEN and T[i + 1:i + 3] == [S, AS]), None)
+        plan = PLANS.get(T[j - 1]) if j is not None else None
+        if plan is None:
+            return super()._next(s, extra, temp, seed)
+        R, msgs = T[j + 3:], plan["msgs"]
+        hm = [i for i, x in enumerate(R) if x == HM]
+        eom = max((i for i, x in enumerate(R) if x == THINK_END), default=-1)
+        if not hm or eom > hm[-1]:  # a header: message len(hm)
+            i, cur = len(hm), R[eom + 1:]
+            if i >= len(msgs):
+                return EOS
+            h = hdr(msgs[i], first=i == 0)
+            return h[len(cur)] if cur == h[:len(cur)] and len(cur) < len(h) else HM
+        i, at = len(hm) - 1, hm[-1]
+        to = max(k for k in range(at) if R[k] == TO) if TO in R[:at] else at
+        rc = next((k for k, v in RCPT.items() if v == R[to + 1:at]), None)
+        body = BODY.get(rc) or plan.get(rc, [])
+        b = R[at + 1:]
+        if b == body[:len(b)] and len(b) < len(body):
+            return body[len(b)]
+        return EOS if rc == "user" or i >= len(msgs) - 1 else THINK_END
+
+
+def scene_header():
+    """header mode (Muse Glimmer: chat.think_open = the reasoning message's whole header): the budget's EOM inside the
+    body, not inside the header (budget 0: the answer header at once; 1: an empty reasoning message), a reopened
+    reasoning header → the answer's, to=self as body text untouched, a header written inside an unclosed body ends the
+    thinking, the loop guard; tool_choice forcing — named after the reasoning / where the reply's header leaves the
+    thinking one, required among two openings (the model's own choice, or the first one for a token no opening
+    takes), thinking off (the opening ended the prompt), one call ending at the call message's EOM; plain and draft
+    rounds the same reply; the HTTP front's forced opening in place of the off form, the openings' split, one call,
+    a stream"""
+    base = chat(120, 31)
+
+    def P(plan, off=()):
+        return base + [plan, GEN, S, AS] + list(off)
+    R1 = hdr("self", True) + REASON + [THINK_END] + hdr("user") + ANSWER
+    n0 = len(REASON)
+    cases = [  # (name, plan, request attrs, the reply, n_think, forced, fin)
+        ("plain", 30001, {}, R1, n0, None, "stop"),
+        ("budget n + 1", 30001, {"budget": n0 + 1}, R1, n0, None, "stop"),
+        ("budget 10", 30001, {"budget": 10}, hdr("self", True) + REASON[:9] + [THINK_END] + hdr("user") + ANSWER,
+         10, "budget", "stop"),
+        ("budget 10 reopen", 30002, {"budget": 10},
+         hdr("self", True) + REASON[:9] + [THINK_END] + list(ANS) + ANSWER, 10, "budget", "stop"),
+        ("budget 1", 30002, {"budget": 1}, hdr("self", True) + [THINK_END] + list(ANS) + ANSWER, 1, "budget", "stop"),
+        ("budget 0", 30002, {"budget": 0}, list(ANS[2:]) + ANSWER, 0, "budget", "stop"),
+        ("unclosed", 30003, {"budget": 12 + 2 + 3},
+         hdr("self", True) + REASON[:12] + [TO, US, HM] + ANSWER, 14, None, "stop"),
+        ("named A", 30001, {"force": OPEN["A"]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:], n0, None, "stop"),
+        ("named A at once", 30004, {"force": OPEN["A"]}, [TO] + OPEN["A"][3:] + BODY["A"][3:], 0, None, "stop"),
+        ("named A budget 0", 30001, {"force": OPEN["A"], "budget": 0},  # (its reasoning header → the call's)
+         [TO] + OPEN["A"][3:] + BODY["A"][3:] + [THINK_END] + hdr("user") + ANSWER, 0, None, "stop"),
+        ("required: B", 30005, {"force": [S, AS, TO], "fsel": [OPEN["A"][3:], OPEN["B"][3:]]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["B"] + BODY["B"][3:], n0, None, "stop"),
+        ("required: none → A", 30001, {"force": [S, AS, TO], "fsel": [OPEN["A"][3:], OPEN["B"][3:]]},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:], n0, None, "stop"),
+        ("two calls", 30006, {"force": OPEN["A"]}, hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:]
+         + [THINK_END] + hdr("B") + BODY["B"], n0, None, "stop"),
+        ("one call", 30006, {"force": OPEN["A"], "one_call": True},
+         hdr("self", True) + REASON + [THINK_END] + OPEN["A"] + BODY["A"][3:] + [THINK_END], n0, None, "stop"),
+    ]
+    off = [  # thinking off: the forced opening ended the prompt (prefix_out)
+        ("off required", 30004, [TO], {"fsel": [OPEN["A"][3:], OPEN["B"][3:]]}, [TO] + OPEN["A"][3:] + BODY["A"][3:]),
+        ("off required one call", 30008, [TO], {"fsel": [OPEN["A"][3:], OPEN["B"][3:]], "one_call": True},
+         [TO] + OPEN["A"][3:] + BODY["A"][3:] + [THINK_END]),
+        ("off named one call", 30008, OPEN["A"][2:], {"one_call": True}, OPEN["A"][2:] + BODY["A"][3:] + [THINK_END]),
+    ]
+    got = {}
+    for block in (0, 4):
+        R = Run(block=block, think_open=HDR, think_answer=ANS, eng=HdrEngine("rank0"))
+        for name, plan, kw, want, nt, forced, fin in cases:
+            c = R.ask(P(plan), 200, thinking=True, **kw).wait()
+            check(c.out == want and c.fin == fin, f"block {block} {name}: reply differs at {diff(c.out, want)}: "
+                                                  f"{c.out[max(0, diff(c.out, want) - 3):][:8]} (want "
+                                                  f"{want[max(0, diff(c.out, want) - 3):][:8]}) · fin {c.fin}")
+            check(c.r.n_think == nt and c.r.forced == forced, f"block {block} {name}: n_think {c.r.n_think} (want "
+                                                              f"{nt}) · forced {c.r.forced} (want {forced})")
+            got.setdefault(name, c.out)
+        for name, plan, pre, kw, want in off:
+            c = R.ask(P(plan, pre), 200, prefix_out=list(pre), **kw).wait()
+            check(c.out == want and c.fin == "stop", f"block {block} {name}: reply differs at {diff(c.out, want)}: "
+                                                     f"{c.out[:10]} (want {want[:10]}) · fin {c.fin}")
+        c = R.ask(P(30007), 400, thinking=True).wait()  # the loop guard: EOM in place of the 256th thinking token
+        check(c.r.forced == "loop" and c.out.index(THINK_END) == 3 + 255 and c.r.n_think == 256 and
+              c.out[3 + 256:3 + 256 + 5] == hdr("user"), f"block {block} loop: forced {c.r.forced}, n_think "
+                                                         f"{c.r.n_think}, {c.out[3 + 250:3 + 266]}")
+        if block:
+            check(R.calls("spec_last"), "draft rounds: no spec_last after a replaced token")
+            check(any(x[0] == iface.INJECT for x in R.calls("step")), "draft rounds: no step(INJECT)")
+        else:
+            check(any(x[0] == iface.INJECT for x in R.calls("fill")), "plain: no fill(INJECT)")
+        R.stop()
+
+    # the HTTP front: a forced opening in place of the off form (Rendered.off), openings to choose from (force_ids with
+    # tools=), one call, a stream
+    import asyncio
+    import json
+
+    class Parser:  # every token as content "id "
+        def __init__(self, *a, **kw):
+            pass
+
+        def feed(self, toks, final=False):
+            return [("content", f"{t} ") for t in toks]
+
+    class Chat:
+        defaults, call_end = {"temperature": 0.0, "top_k": -1, "top_p": 1.0}, None
+
+        def template_kwargs(self, b):
+            return {}
+
+        def render(self, msgs, tl, thinking, level, kw):
+            return types.SimpleNamespace(reasoning=thinking, media=(), tail=0, off=0 if thinking else 3,
+                                         plan=msgs[0]["content"])
+
+        def encode_chat(self, rd):
+            return P(rd.plan, () if rd.reasoning else (TO, US, HM))
+
+        def force_ids(self, named=None, tools=None):
+            return OPEN[named] if named else [OPEN[t["function"]["name"]] for t in tools]
+
+    tools = [{"type": "function", "function": {"name": k}} for k in ("A", "B")]
+    with _app(Parser) as A:
+        A.thinking_mode = lambda b: (b["think"], None)
+        A.normalize_tools = lambda t: t
+        R = Run(block=4, think_open=HDR, think_answer=ANS, eng=HdrEngine("rank0"))
+        reqs, submit = [], R.s.submit
+        R.s.submit = lambda r: (reqs.append((r, r.force, r.prefix_out, r.fsel)), submit(r))[1]  # (as submitted)
+        app = A.build(Chat(), R.s, "fake/model", 8192)
+
+        async def ask(plan, think, tc, stream=False, **kw):
+            b = {"messages": [{"role": "user", "content": plan}], "tools": tools, "tool_choice": tc, "think": think,
+                 "max_tokens": 200, "temperature": 0, "seed": 1, "stream": stream, **kw}
+            resp = await app.routes["/v1/chat/completions"](_HttpReq(b))
+            if not isinstance(resp, dict) and not stream:
+                raise AssertionError(f"HTTP {resp.status_code}: {resp.body}")
+            if not stream:
+                return resp["choices"][0]["message"]["content"], resp["choices"][0]["finish_reason"]
+            txt, fin = "", None
+            async for line in resp.body:
+                if line.startswith("data: {"):
+                    for ch in json.loads(line[6:])["choices"]:
+                        txt += ch["delta"].get("content") or ""
+                        fin = ch["finish_reason"] or fin
+            return txt, fin
+
+        async def main():
+            return [await ask(30008, False, {"type": "function", "function": {"name": "A"}}),
+                    await ask(30004, False, "required", stream=True),
+                    await ask(30005, True, "required")]
+        res = asyncio.run(main())
+        R.stop()
+    toks = [[int(x) for x in t.split()] for t, _ in res]
+    alts = [OPEN["A"][3:], OPEN["B"][3:]]
+    want = [  # (the prompt, prefix_out, force, fsel at submit, one call, the reply's tokens)
+        (P(30008) + OPEN["A"][2:], OPEN["A"][2:], None, None, True, OPEN["A"][2:] + BODY["A"][3:] + [THINK_END]),
+        (P(30004) + [TO], [TO], None, alts, False, [TO] + OPEN["A"][3:] + BODY["A"][3:]),
+        (P(30005), None, [S, AS, TO], alts, False,
+         hdr("self", True) + REASON + [THINK_END] + OPEN["B"] + BODY["B"][3:])]
+    names = ("named, thinking off", "required, thinking off, streamed", "required, thinking on")
+    for name, (r, f0, p0, s0), (prompt, pre, force, fsel, one, out), got_t, (_, fin) in zip(names, reqs, want, toks,
+                                                                                            res):
+        check(list(r.prompt) == prompt and p0 == pre and f0 == force and s0 == fsel and r.one_call == one and
+              r.n_prompt == len(P(0)) and r.fplaced and r.stop_tok == (THINK_END if one else None),
+              f"HTTP {name}: prompt …{list(r.prompt)[-8:]} · prefix_out {p0} · force {f0} · fsel {s0} · one_call "
+              f"{r.one_call} · n_prompt {r.n_prompt} (want {len(P(0))}) · placed {r.fplaced} · stop {r.stop_tok}")
+        check(got_t == out and fin == "stop", f"HTTP {name}: tokens {got_t[:12]} (want {out[:12]}) · finish {fin}")
+
+
 def scene_grammar():
     """P808: tool_choice forcing under a call grammar"""
     body = text(10, 40) + [CALL_END]
@@ -476,13 +736,23 @@ def scene_grammar():
         check(d.out[:len(want)] == want and len(d.out) == 60,
               f"block {block}: auto → {d.out[:len(want) + 2]} (want {want})")
         check(len(arm.made) == 1 and arm.made[0].done, f"block {block}: auto: {[m.done for m in arm.made]}")
+        # tool_choice auto, a call_trigger arm (outside_thinking: DeepSeek-V4.1's DSML): the trigger drawn inside the
+        # thinking arms nothing (the reply goes on as the model writes it), after </think> it opens the call's grammar
+        b2, x2, pre2 = chat(300, 49), text(6, 50), text(4, 51)
+        A2 = b2 + pre + [CALL[0]] + x2 + [THINK_END] + pre2 + [CALL[0]] + junk + [CALL_END] + text(20, 52) + b2[-4:]
+        arm2 = FakeArm(CALL[0], core, CALL_END, outside_thinking=True)
+        e = R.ask(A2, 60, thinking=True, gm_arm=arm2).wait()
+        want2 = pre + [CALL[0]] + x2 + [THINK_END] + pre2 + [CALL[0]] + core + [CALL_END]
+        check(e.out[:len(want2)] == want2 and len(arm2.made) == 1 and arm2.made[0].done,
+              f"block {block}: auto outside the thinking → {e.out[:len(want2) + 2]} (want {want2}) · "
+              f"{[m.done for m in arm2.made]}")
         if block:  # after the call: rounds verify drafts again
             log = R.eng.log[n0:]
             k = max(i for i, (n, _) in enumerate(log) if n == "spec_mask")
             check(any(n == "spec_round" and a[2][0] > 1 for n, a in log[k + 1:]),
                   f"block {block}: auto: no draft round after the call")
         # every constrained token drawn under its mask: a's body, c's body and EOS, d's call after the opening
-        n = len(body) + len(body2) + 1 + len(core) + 1
+        n = len(body) + len(body2) + 1 + 2 * (len(core) + 1)
         check(sum(R.eng.gm_drawn.values()) == n, f"block {block}: {R.eng.gm_drawn} masked draws for {n} tokens")
         draws = ("spec_begin", "spec_round", "run") if block else ("run",)
         pend, wide = {}, 0  # slot → the spec_mask call's index; each must be used by the next draw of that slot
@@ -506,8 +776,9 @@ def scene_grammar():
 class FakeArm:
     """a stand-in for grammar.Arm (P808 tool_choice auto): new() → a FakeGM that took the opening, the call core, end"""
 
-    def __init__(self, trig, core, end):
+    def __init__(self, trig, core, end, outside_thinking=False):
         self.trig, self.core, self.end, self.made = trig, list(core), end, []
+        self.outside_thinking = outside_thinking  # (grammar.Arm's: a chat.call_trigger arm)
 
     def new(self):
         self.made.append(FakeGM([self.trig] + self.core, self.end, [self.trig]))
@@ -1216,6 +1487,55 @@ def scene_reclaim():
     R.stop()
 
 
+def scene_hard():
+    """server.memory_hard_floor_gib 2 under the floor 4: wait above it, 503 at once below it, placed again above"""
+    for bad in (4.0, 5.0, -1.0):  # (checked before the engine is read)
+        try:
+            KvGuard(None, 8192, 512, 4.0, 2, hard_gib=bad)
+            ok = False
+        except ValueError:
+            ok = True
+        check(ok, f"hard floor {bad} with the floor 4: not refused")
+    with _app(_TextParser) as A:
+        R = Run(slots=2, wait_s=5.0, hard=2.0)
+        R.eng.delay = 0.002  # (a reply that runs for the whole scene)
+        a = R.ask(chat(300, 51), 100000)
+        t0 = time.time()
+        while not a.out and time.time() - t0 < WAIT_S:
+            time.sleep(0.005)
+        R.eng.mem = 3.0  # below the floor, above the hard floor: as before (waits)
+        time.sleep(0.3)
+        b = R.ask(chat(200, 52), 20)
+        time.sleep(0.3)
+        check(R.kv.low and not R.kv.hard_low and b.r.state == "wait" and b.fin is None,
+              f"between the floors: low {R.kv.low} hard {R.kv.hard_low} · b {b.r.state} {b.fin} (want waiting)")
+        R.eng.mem = 1.5  # below the hard floor: the waiting request ends now, not after memory_wait_seconds
+        t0 = time.time()
+        b.wait(3.0)
+        check(b.fin == "error" and "hard floor of 2 GiB" in (b.r.error or "") and time.time() - t0 < 1.0,
+              f"b: {b.fin} after {time.time() - t0:.2f} s · {b.r.error!r} (want 503 at once, the hard floor named)")
+        app = A.build(_TextChat(chat(200, 53)), R.s, "fake/model", 8192)
+        resp, dt = _http(app)
+        err = (resp.body or {}).get("error", {}) if isinstance(resp.body, dict) else {}
+        check(resp.status_code == 503 and "server.memory_hard_floor_gib" in err.get("message", "") and dt < 1.0 and
+              resp.headers.get("Retry-After") == "1", f"HTTP {resp.status_code} after {dt:.2f} s · {err}")
+        h, mtx = R.kv.health()["memory"], R.kv.metrics()
+        check(h.get("hard_floor_gib") == 2.0 and not h["admitting"] and "mem_hard_low 1" in mtx,
+              f"/health {h} · /metrics mem_hard_low {'mem_hard_low 1' in mtx}")
+        check(a.fin is None and a.r.state == "decode" and a.out, f"the running reply: {a.fin} {a.r.state}")
+        check(any("below the hard floor 2 GiB" in x and "503" in x for x in LINES), "no [mem] line for the hard floor")
+        R.eng.mem = 100.0
+        time.sleep(0.3)  # (the next reading: until then the last one stands, as the Retry-After says)
+        c = R.ask(chat(200, 54), 10)
+        c.wait()
+        check(c.fin == "length" and len(c.out) == 10, f"above again: {c.fin} {len(c.out)}")
+        check(any("above the hard floor again" in x for x in LINES) and R.kv.refused == 2,
+              f"no [mem] line back above the hard floor, or refused {R.kv.refused} (want 2)")
+        a.r.cancelled = True
+        a.wait()
+        R.stop()
+
+
 def scene_mem503():
     """low memory that does not come back: 503 + Retry-After after memory_wait_seconds; the running request goes on"""
     with _app(_TextParser) as A:
@@ -1243,6 +1563,51 @@ def scene_mem503():
         a.wait()
         R.eng.mem = 100.0
         R.stop()
+
+
+def scene_idlerecl():
+    """server.memory_idle_reclaim_s: after an idle spell the engine's mem_reclaim once (a [mem] reclaim · idle line), not
+    while a request runs, again after the next request's idle spell; 0 (the default) never above the floor; an engine
+    without the call: nothing"""
+    R = Run(slots=1, idle=0.4)
+    t0 = time.time()
+    while not R.calls("mem_reclaim") and time.time() - t0 < 3.0:  # (the idle spell from the start)
+        time.sleep(0.02)
+    n0 = len(R.calls("mem_reclaim"))
+    check(n0 == 1, f"idle after the start: mem_reclaim ×{n0} (want 1)")
+    R.eng.reclaim = 0.5
+    R.eng.delay = 0.002  # (a reply that runs longer than the idle spell)
+    c = R.ask(chat(300, 61), 400)
+    t1 = time.time()
+    while not c.out and time.time() - t1 < WAIT_S:
+        time.sleep(0.005)
+    time.sleep(0.6)
+    n1 = len(R.calls("mem_reclaim"))
+    check(c.fin is None and n1 == n0, f"while a reply runs: mem_reclaim ×{n1 - n0} (want 0)")
+    c.wait()
+    R.eng.delay = 0.0
+    time.sleep(0.2)
+    check(len(R.calls("mem_reclaim")) == n0, "a reclaim before the idle spell passed")
+    time.sleep(0.6)
+    n2 = len(R.calls("mem_reclaim"))
+    check(n2 == n0 + 1 and R.kv.idle_reclaims == 2, f"after the reply + idle: mem_reclaim ×{n2 - n0} (want 1), "
+                                                     f"idle reclaims {R.kv.idle_reclaims}")
+    time.sleep(0.6)
+    check(len(R.calls("mem_reclaim")) == n2, "a second reclaim in the same idle spell")
+    check(any("[mem] reclaim · idle 0.4 s · freed rank0 +0.50 · rank1 +0.50 GiB" in x and "above the floor" in x
+              for x in LINES), "no [mem] reclaim · idle line with the GiB freed per rank")
+    R.stop()
+    R = Run(slots=1)  # (the default 0: never above the floor)
+    time.sleep(0.5)
+    c = R.ask(chat(200, 62), 20)
+    c.wait()
+    time.sleep(0.5)
+    check(not R.calls("mem_reclaim") and R.kv.idle_reclaims == 0, f"idle 0: mem_reclaim ×{len(R.calls('mem_reclaim'))}")
+    R.stop()
+    R = Run(slots=1, idle=0.2, eng=_NoReclaim("rank0"))  # (a binding without the call)
+    time.sleep(0.6)
+    check(R.kv.reclaims == 0 and R.kv.idle_reclaims == 0 and not R.kv.low, f"no mem_reclaim: reclaims {R.kv.reclaims}")
+    R.stop()
 
 
 class _NoReclaim(FakeEngine):
@@ -1522,6 +1887,51 @@ def scene_inside():
     R.stop()
     held = sorted(p for p, _ in R.s.slots[0].ck.values())
     check(c.fin == "length" and held == [len(A) - 1] and len(R.s.ck_free) == 3,
+          f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
+
+
+def scene_last():
+    """server.checkpoint_last: a lone prompt's last step reads its last row too and the prompt-end checkpoint (len − 1)
+    is saved after it (ckpt_save_at) instead of a fill ending at len − 1 and a step of the last row alone — the same
+    tokens and drafts (MTP-style drafter), draft rounds (step) and plain decoding (run); the same prompt resent restores
+    at len − 1; a prompt whose last piece starts at len − 1, a planned point inside it and a refused save as before"""
+    A = chat(1800, 81, msgs=4)  # (planned: 776 = L − 1,024 — ends a fill; the last piece then [776, L))
+    S = chat(300, 82, 1)  # (no planned point: one piece)
+    got = {}
+    for block in (4, 0):
+        for last in (False, True):
+            R = Run(slots=2, chunk=4096, checkpoints=16, block=block, mtp=True)
+            R.s.ck_last = last
+            dr = _drafts_by_slot(R.eng)
+            a = R.ask(A, 30).wait()
+            b = R.ask(S, 30).wait()
+            one = sum(1 for x in R.calls("step") + R.calls("run") if x[0] == iface.LAST and len(x[1]) == 1)
+            c = R.ask(S, 30).wait()
+            R.stop()
+            sv = R.calls("ckpt_save_at")
+            held = sorted(p for k in R.s.slots for p, _ in k.ck.values())
+            got[block, last] = (a.out, b.out, c.out, dr, held)
+            check(c.r.reuse == "via checkpoint" and c.r.cached == len(S) - 1,
+                  f"last {last} block {block}: resend {c.r.reuse} {c.r.cached} (the point {len(S) - 1})")
+            check(one == (0 if last else 2) and len(sv) == (2 if last else 0),
+                  f"last {last} block {block}: {one} one-row LAST steps, {len(sv)} ckpt_save_at")
+        x, y = got[block, False], got[block, True]
+        check(x[:3] == y[:3], f"last block {block}: tokens differ ({diff(x[0], y[0])}, {diff(x[1], y[1])})")
+        check(x[3] == y[3] and x[4] == y[4], f"last block {block}: drafts or checkpoints differ ({x[4]} / {y[4]})")
+    # the engine refuses the save (False, its buffer emptied): the buffer free in the books, the reply as before
+    R = Run(slots=1, chunk=4096, checkpoints=4, block=4)
+    R.s.ck_last = True
+    f = R.eng.ckpt_save_at
+
+    def refuse(sl, k, q):
+        f(sl, k, q)
+        R.eng._ck_free(k)
+        return False
+    R.eng.ckpt_save_at = refuse
+    c = R.ask(S, 10).wait()
+    R.stop()
+    held = sorted(p for p, _ in R.s.slots[0].ck.values())
+    check(c.fin == "length" and held == [] and len(R.s.ck_free) == 4,
           f"refused save: {c.fin}, checkpoints {held}, free buffers {len(R.s.ck_free)} of 4")
 
 
@@ -1893,6 +2303,84 @@ def scene_more():
     check(got[0] == got[Rm], "pack: tokens differ from R 0")
 
 
+def _pieces(eng, sl):
+    """a slot's prompt calls in order: (name, first position, rows, fill_ckpt point or 0, marked)"""
+    out, mark = [], 0
+    for name, a in eng.log:
+        if name == "fill_more":
+            mark = a[0]
+        elif name in ("fill_ckpt", "fill", "step", "run") and a[0] in (iface.PROMPT, iface.LAST) and a[3] == [sl]:
+            if name == "fill" and out and out[-1][0] == "fill_ckpt" and out[-1][1] == a[2][0]:
+                continue  # (the fill inside the stand-in's fill_ckpt)
+            out.append((name, a[2][0], len(a[1]), a[6] if name == "fill_ckpt" else 0, bool(mark)))
+            mark = 0
+    return out
+
+
+def scene_dsv():
+    """DeepSeek-V4.1's prompt settings together — server/model.py CKPT_ALIGN 2, *opt* fill_more (R 2,541),
+    server.checkpoint_inside + checkpoint_last, chunk 8,192, decode_chunk 4,096 — against all of them off: (1) a cold
+    8,192-token prompt alone, its planned point (7,168) in its last piece: one fill_ckpt up to the prompt-end point
+    (8,190) and a LAST step of its 2 last rows — not a fill ending at the planned point and a 1,024-row LAST step with
+    ckpt_save_at; an edited resend restores 7,168; (2) a short prompt of even length (no planned point): one LAST step
+    and ckpt_save_at at len − 2 (no 2-row step); its resend restores len − 2; (3) a 15,462-token prompt read beside a
+    decoding reply: the decode_chunk piece before the planned point (14,438) ends R before it (11,896, CKPT_ALIGN down),
+    marked, and the next piece is one fill_ckpt to the prompt-end point (the R-row piece and the 1,022-row one of
+    before in one); tokens, drafts and checkpoint points the same as all off"""
+    CH, Rm = 8192, 2541
+    A = chat(8192, 211, msgs=1)
+    A2 = A[:-300] + chat(400, 212, 1)
+    S = chat(300, 213, msgs=1)
+    D, B = chat(120, 214, msgs=1), chat(15462, 215, msgs=1)
+    got = {}
+    for on in (False, True):
+        R = Run(slots=2, ctx=32768, chunk=CH, every=CH, decode_chunk=4096, checkpoints=32, pool_gib=8.0, align=2,
+                block=4, inside=on, eng=FakeEngine("rank0", more=Rm if on else 0, mtp=True))
+        R.s.ck_last = on
+        dr = _drafts_by_slot(R.eng)
+        a = R.ask(A, 20).wait()
+        pa = _pieces(R.eng, a.r.slot.i)
+        a2 = R.ask(A2, 20).wait()
+        n0 = len(R.eng.log)
+        b = R.ask(S, 20).wait()
+        ps = [x for x in _pieces(R.eng, b.r.slot.i)]
+        sv = [x for n, x in R.eng.log[n0:] if n == "ckpt_save_at"]
+        b2 = R.ask(S, 20).wait()
+        R.eng.delay = 0.002  # (D decodes through B's read)
+        d = R.ask(D, 3000)
+        while len(d.out) < 40:
+            time.sleep(0.002)
+        n1 = len(R.eng.log)
+        c = R.ask(B, 8).wait()
+        still = not d.ev.is_set()
+        d.wait()
+        R.stop()
+        sl = c.r.slot.i
+        pb = [x for x in _pieces(types.SimpleNamespace(log=R.eng.log[n1:]), sl)]
+        held = sorted(p for k in R.s.slots for p, _ in k.ck.values())
+        got[on] = ([x.out for x in (a, a2, b, b2, d, c)], dr, held, [x.r.cached for x in (a2, b2)])
+        _out("dsv", f"on {on}: A {pa} · S {ps} ckpt_save_at {[x[2] for x in sv]} · B beside a reply {pb}")
+        check(still, f"on {on}: reply D ended before B's read did")
+        check(a2.r.reuse == "via checkpoint" and a2.r.cached == 7168, f"on {on}: A2 {a2.r.reuse} {a2.r.cached} (7,168)")
+        check(b2.r.reuse == "via checkpoint" and b2.r.cached == 298, f"on {on}: S resent {b2.r.reuse} {b2.r.cached} (298)")
+        if not on:
+            check([(x[0], x[1], x[2]) for x in pa] == [("fill", 0, 7168), ("fill", 7168, 1022), ("step", 8190, 2)],
+                  f"off: A read as {pa}")
+            continue
+        check([(x[0], x[1], x[2], x[3]) for x in pa] == [("fill_ckpt", 0, 8190, 7168), ("step", 8190, 2, 0)],
+              f"on: A read as {pa} (want fill_ckpt [0, 8,190) at 7,168, then its 2 last rows)")
+        check([(x[0], x[1], x[2]) for x in ps] == [("step", 0, 300)] and [x[2] for x in sv] == [298],
+              f"on: S read as {ps}, ckpt_save_at {sv}")
+        want = [("fill", 0, 4096, 0, True), ("fill", 4096, 4096, 0, False), ("fill", 8192, 3704, 0, True),
+                ("fill_ckpt", 11896, 3564, 14438, False), ("step", 15460, 2, 0, False)]
+        check(pb == want, f"on: B beside a reply read as {pb} (want {want})")
+    x, y = got[False], got[True]
+    for i in range(6):
+        check(x[0][i] == y[0][i], f"request {i}: tokens differ at {diff(x[0][i], y[0][i])}")
+    check(x[1] == y[1], "drafts differ")
+    check(x[2] == y[2] and x[3] == y[3], f"checkpoints {y[2]} / reuse {y[3]} (off: {x[2]} / {x[3]})")
+
+
 def scene_idlefloor():
     """server.prefill_gather_idle_ms (with prefill_pack): a burst whose requests reach the server 40 ms apart with no
     arrival pending (a client on a jittery link) — idle, with the floor one fill and one LAST step of all three, on its
@@ -2003,12 +2491,13 @@ def scene_engines():
         settings.patch_names = keep
 
 
-SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
-          "forced": scene_forced, "grammar": scene_grammar, "drain": scene_drain, "world3": lambda: scene_world(3),
+SCENES = {"align": scene_align, "big": scene_big, "same": scene_same, "pack": scene_pack, "packrows": scene_packrows, "gather": scene_gather, "inside": scene_inside, "last": scene_last, "b1": scene_b1, "b2": scene_b2, "e2": scene_e2, "place": scene_place,
+          "forced": scene_forced, "forcedopen": scene_forcedopen, "header": scene_header, "grammar": scene_grammar, "drain": scene_drain, "world1": lambda: scene_world(1), "world3": lambda: scene_world(3),
           "world4": lambda: scene_world(4), "ckdraft": scene_ckdraft, "media": scene_media, "mfree": scene_mfree,
-          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
+          "pred": scene_pred, "sse": scene_sse, "lp": scene_lp, "reclaim": scene_reclaim, "idlerecl": scene_idlerecl, "hard": scene_hard, "mem503": scene_mem503, "norecl": scene_noreclaim, "ckroom": scene_ckroom,
           "stagger4": scene_stagger4, "sharedprefix": scene_sharedprefix, "pool8": scene_pool8,
-          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more}
+          "drounds": scene_drounds, "idlefloor": scene_idlefloor, "engines": scene_engines, "more": scene_more,
+          "dsv": scene_dsv}
 XFAIL = {}  # scene → the known bug it shows (one line)
 
 

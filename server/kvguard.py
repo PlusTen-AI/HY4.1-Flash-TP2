@@ -29,12 +29,17 @@ collective (engine mem_free, mirrored to every rank). A read below server.memory
 engine to give back what it can rebuild (MODEL: the optional engine call mem_reclaim, mirrored — every rank runs it at
 the same point; e.g. its cached step graphs, captured again on their next use) and reads the memory again at once (one
 [mem] line: GiB freed per rank, the memory after) — when the watch turns low and again while requests wait, at most
-once every RECLAIM_S; an engine without the call skips this. Still below: no new request is placed (one [mem] warn
+once every RECLAIM_S; an engine without the call skips this. server.memory_idle_reclaim_s (0 = never): after that long
+with nothing running or waiting the same call once (until the next request), so an idle server is back at its memory
+after start (an engine that keeps a warm-up set gives back what serving captured beyond it). Still below: no new request is placed (one [mem] warn
 line; /health "low memory"); placing resumes when every node is above it again. A request that waits while memory
 stays below the floor ends after server.memory_wait_seconds with an error (overdue: HTTP 503 + Retry-After, a stream
 an error event; one [mem] line); requests already running are never cut. /metrics: pool chunks total / used /
 promised, MemAvailable per node, reclaims, refused requests (snapshot taken by the scheduler thread: the HTTP thread
 never calls the engine).
+Hard floor (server.memory_hard_floor_gib, 0 = none; below memory_floor_gib): while a node reads below it, the waiting
+requests — a new one at its first loop pass — end at once with the 503 (no memory_wait_seconds); running requests go
+on. (The engine reads the same floor from cfg.extra: no new step graphs below it, and its post-load check at start.)
 MODEL (server/model.py MEM_FIELD, optional): the /proc/meminfo field the engine's mem_free reads, when it is not
 MemAvailable — the [mem] lines, /health's key and the metric name say it."""
 import math
@@ -55,15 +60,22 @@ def _ranks(f):
     return " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(f))
 
 class KvGuard:
-    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable", wait_s=30.0, pool_full="end"):
+    def __init__(self, eng, ctx, output_reserve, floor_gib, world=2, mem="MemAvailable", wait_s=30.0, pool_full="end",
+                 hard_gib=0.0, idle_s=0.0):
         """eng: rank 0's engine module itself (pool queries: not mirrored); the scheduler's mirror makes the calls that
         change state or run collectives (reset, mem_free, mem_reclaim). world: the ranks (mem_free's values). mem: the
         meminfo field mem_free reads (MODEL: server/model.py MEM_FIELD) — its name in the lines, /health and /metrics.
         wait_s: server.memory_wait_seconds (a request waiting while memory stays below the floor, at most). pool_full:
         server.pool_full — "end" (a reply that finds no room to grow ends with "length") or "preempt" (it pauses; when
-        every running reply is paused the newest request is preempted: grow, Scheduler._unblock)."""
+        every running reply is paused the newest request is preempted: grow, Scheduler._unblock). hard_gib:
+        server.memory_hard_floor_gib (0 = none; else below floor_gib) — below it a waiting request ends at once. idle_s:
+        server.memory_idle_reclaim_s (0 = never) — after that long with nothing running or waiting, the engine's
+        mem_reclaim once (until the next request)."""
         if pool_full not in ("end", "preempt"):
             raise ValueError(f'server.pool_full = {pool_full!r}: "end" or "preempt"')
+        if hard_gib < 0 or (hard_gib > 0 and hard_gib >= floor_gib):
+            raise ValueError(f"server.memory_hard_floor_gib = {hard_gib:g}: 0 (none) or below the floor {floor_gib:g}")
+        self.hard, self.hard_low = float(hard_gib), False
         self.preempt = pool_full == "preempt"
         self.eng, self.ctx, self.reserve, self.floor = eng, ctx, output_reserve, floor_gib
         self.wait_s = float(wait_s)
@@ -85,6 +97,8 @@ class KvGuard:
         self.reclaims = 0   # mem_reclaim calls (/metrics)
         self.refused = 0    # requests ended after waiting memory_wait_seconds below the floor (/metrics)
         self.t_reclaim = -math.inf
+        self.idle_s, self.t_busy, self.idle_done = max(0.0, float(idle_s)), time.time(), False
+        self.idle_reclaims = 0  # server.memory_idle_reclaim_s: mem_reclaim calls after an idle spell (/metrics: in reclaims)
         self.snap = {}
         self.poll_s, self.reclaim_s = MEM_POLL_S, RECLAIM_S
 
@@ -262,13 +276,28 @@ class KvGuard:
         """every node's memory (MEM_FIELD) every MEM_POLL_S s (a collective through the mirror); below the floor the
         engine gives back what it can first (reclaim); the floor decides admission"""
         now = time.time()
+        busy = bool(sched.running or sched.waiting or getattr(sched, "_media_busy", False))
+        if busy and self.idle_s > 0:  # (every loop pass: a request that came and went between two reads counts)
+            self.t_busy, self.idle_done = now, False
         if now - self.t_poll >= self.poll_s:
             self.t_poll = now
             f = list(sched.eng.mem_free())
             low = min(f) < self.floor
             if low and now - self.t_reclaim >= self.reclaim_s and (not self.low or sched.waiting):
                 f, low = self.reclaim(sched, f, now)
+            elif self.idle_s > 0 and not busy and not self.idle_done and now - self.t_busy >= self.idle_s:
+                # server.memory_idle_reclaim_s: once an idle spell, what serving took beyond the start
+                self.idle_done = True
+                f, low = self.reclaim(sched, f, now, idle=True)
             self.free_gib = f
+            hard = self.hard > 0 and min(f) < self.hard
+            if hard and not self.hard_low:
+                qlog.warn("mem", f"{self.mem} {_ranks(f)} GiB — below the hard floor {self.hard:g} GiB "
+                                 "(server.memory_hard_floor_gib): new requests end at once with 503",
+                          key=("mem hard", now))
+            elif self.hard_low and not hard:
+                qlog.ok("mem", f"{self.mem} {_ranks(f)} GiB — above the hard floor again")
+            self.hard_low = hard
             if low and not self.low:
                 qlog.warn("mem", f"{self.mem} {_ranks(f)} GiB — below the floor {self.floor:g} GiB "
                                  f"(server.memory_floor_gib): new requests wait, at most {self.wait_s:g} s "
@@ -282,25 +311,31 @@ class KvGuard:
         self.t_snap = now
         self.snap = {"total": self.total, "free": self.eng.kv_free() if self.pool else 0,
                      "promised": self.promised(sched) if self.pool else 0, "mem": list(self.free_gib), "low": self.low,
+                     "hard_low": self.hard_low,
                      "full_ends": self.full_ends, "preempts": self.preempts, "pauses": self.pauses,
                      "throws": self.throws, "reclaims": self.reclaims,
                      "refused": self.refused}
 
-    def reclaim(self, sched, f, now):
-        """memory f below the floor: the engine gives back what it can rebuild (MODEL: the optional call mem_reclaim,
-        through the mirror — every rank, at this point of the call order), then every node's memory is read again at
-        once → (memory, still below the floor). An engine without the call: (f, True)."""
+    def reclaim(self, sched, f, now, idle=False):
+        """memory f below the floor (idle: after server.memory_idle_reclaim_s with nothing to do): the engine gives back
+        what it can rebuild (MODEL: the optional call mem_reclaim, through the mirror — every rank, at this point of the
+        call order), then every node's memory is read again at once → (memory, still below the floor). An engine without
+        the call: (f, min(f) < floor)."""
         fn = getattr(sched.eng, "mem_reclaim", None)  # (link.Mirror / a model's wrap: AttributeError → None)
         if fn is None:
-            return f, True
-        self.t_reclaim = now
+            return f, min(f) < self.floor
+        if idle:
+            self.idle_reclaims += 1
+        else:
+            self.t_reclaim = now
         self.reclaims += 1
         t0 = time.time()
         fn()
         g = list(sched.eng.mem_free())
         low = min(g) < self.floor
         freed = " · ".join(f"rank{i} {b - a:+.2f}" for i, (a, b) in enumerate(zip(f, g)))
-        line = (f"reclaim · freed {freed} GiB in {time.time() - t0:.2f} s → {self.mem} {_ranks(g)} GiB · "
+        line = (f"reclaim{f' · idle {self.idle_s:g} s' if idle else ''} · freed {freed} GiB in {time.time() - t0:.2f} s "
+                f"→ {self.mem} {_ranks(g)} GiB · "
                 + (f"still below the floor {self.floor:g} GiB" if low else "above the floor"))
         if low:
             qlog.warn("mem", line, key=("mem reclaim", now))
@@ -318,28 +353,36 @@ class KvGuard:
                 r.t_low = None
             return
         now = time.time()
+        wait_s = 0.0 if self.hard_low else self.wait_s  # (below the hard floor: no wait)
         for r in list(sched.waiting):
             if r.t_low is None:
                 r.t_low = now
-            elif now - r.t_low >= self.wait_s and r.n_out:  # (preempted, server.pool_full: its stream is open — it
+                if not self.hard_low:  # (its clock starts; below the hard floor it ends now)
+                    continue
+            if now - r.t_low >= wait_s and r.n_out:  # (preempted, server.pool_full: its stream is open — it
                 sched.waiting.remove(r)                       # ends as a full pool ended a reply before)
                 self.full_ends += 1
                 r.state = "done"
                 qlog.warn("req", f"#{r.id}: preempted and not placed again after {now - r.t_low:.1f} s below the "
                                  f"floor — reply ends at {r.n_out:,} tokens", key=("kv full", r.id))
                 sched._push(r, [], "length")
-            elif now - r.t_low >= self.wait_s:
+            elif now - r.t_low >= wait_s:
                 w, below = now - r.t_low, " · ".join(f"rank{i} {g:.1f}" for i, g in enumerate(self.free_gib)
                                                      if g < self.floor)
                 sched.waiting.remove(r)
                 self.refused += 1
-                r.error = (f"The server is low on memory: {self.mem} {below} GiB, below its floor of "
-                           f"{self.floor:g} GiB (server.memory_floor_gib). The request waited {w:.0f} s "
-                           "(server.memory_wait_seconds) without being started; retry later.")
+                if self.hard_low:
+                    r.error = (f"The server is low on memory: {self.mem} {below} GiB, below its hard floor of "
+                               f"{self.hard:g} GiB (server.memory_hard_floor_gib); retry later.")
+                    why = f"below the hard floor ({self.mem} {below} GiB < {self.hard:g} GiB)"
+                else:
+                    r.error = (f"The server is low on memory: {self.mem} {below} GiB, below its floor of "
+                               f"{self.floor:g} GiB (server.memory_floor_gib). The request waited {w:.0f} s "
+                               "(server.memory_wait_seconds) without being started; retry later.")
+                    why = f"not placed after {w:.1f} s below the floor ({self.mem} {below} GiB < {self.floor:g} GiB)"
                 r.retry_after = max(1, math.ceil(self.poll_s))
                 r.state = "done"
-                qlog.warn("mem", f"#{r.id}: not placed after {w:.1f} s below the floor ({self.mem} {below} GiB < "
-                                 f"{self.floor:g} GiB) — ends with 503", key=("mem refused", r.id))
+                qlog.warn("mem", f"#{r.id}: {why} — ends with 503", key=("mem refused", r.id))
                 sched._push(r, [], "error")
 
     # ---- HTTP thread (reads the snapshot only) -----------------------------------------------------------------
@@ -349,6 +392,8 @@ class KvGuard:
                                                    for x in s.get("mem", self.free_gib)],
                           "floor_gib": self.floor,
                           "admitting": not s.get("low", False)}}
+        if self.hard > 0:
+            out["memory"]["hard_floor_gib"] = self.hard
         if self.pool:
             out["kv_pool"] = {"chunks": s.get("total", self.total), "used": s.get("total", 0) - s.get("free", 0),
                               "promised": s.get("promised", 0), "max_tokens": self.max_tokens()}
@@ -370,6 +415,8 @@ class KvGuard:
         for i, g in enumerate(s.get("mem", self.free_gib)):
             txt += f'{names.METRIC}mem_{self.mem_key}_gib{{rank="{i}"}} {g:.3f}\n'
         txt += f"{names.METRIC}mem_low {int(s.get('low', False))}\n"
+        if self.hard > 0:
+            txt += f"{names.METRIC}mem_hard_low {int(s.get('hard_low', False))}\n"
         txt += "".join(f"# TYPE {names.METRIC}mem_{k} counter\n{names.METRIC}mem_{k}_total {s.get(k, 0)}\n"
                        for k in ("reclaims", "refused"))
         return txt

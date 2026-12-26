@@ -75,6 +75,23 @@ void GraphCache::clear() {
   }
   if (!frozen_) g_.clear();
 }
+void GraphCache::pin() {
+  for (auto& g : g_) g.pin = g.made;
+}
+size_t GraphCache::drop_unpinned() {
+  size_t n = 0;
+  for (auto& g : g_) {
+    if (g.pin || !g.made) continue;
+    for (cudaGraphExec_t x : g.exec)
+      if (x) cudaGraphExecDestroy(x);
+    g.exec.clear(), g.made = false, g.calls = 0, g.nodes = 0, n++;
+  }
+  if (!frozen_) g_.erase(std::remove_if(g_.begin(), g_.end(), [](const Ent& g) { return !g.pin; }), g_.end());
+  return n;
+}
+size_t GraphCache::pinned() const {
+  return size_t(std::count_if(g_.begin(), g_.end(), [](const Ent& g) { return g.pin && g.made; }));
+}
 size_t GraphCache::held() const {
   return size_t(std::count_if(g_.begin(), g_.end(), [](const Ent& g) { return g.made; }));
 }
@@ -87,6 +104,10 @@ size_t GraphCache::nodes() const {
 size_t GraphCache::run(const std::vector<long>& key, int nparts, size_t cap, cudaStream_t s,
                        const std::function<void()>& eager, const std::function<void(int)>& part) {
   auto it = std::find_if(g_.begin(), g_.end(), [&](const Ent& g) { return g.key == key; });
+  if (hold_ && (it == g_.end() || !it->made)) {  // held: no new capture — eagerly, nothing kept
+    eager();
+    return 0;
+  }
   if (it == g_.end() && frozen_) {  // outside the frozen set: eagerly, not kept
     out_++;
     eager();

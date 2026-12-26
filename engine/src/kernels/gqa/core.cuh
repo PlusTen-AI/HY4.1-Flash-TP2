@@ -1,8 +1,8 @@
-// core.cuh — the GQA attention core of the block library (kernels/gqa): paged / ring KV rows (bf16, FP8 e4m3 or the
-// Hadamard INT4 of dev.cuh), head dim 128, the online softmax over absolute 64-key units — Ergo's and Inkling-2-Small's
-// attn_core (models/*/kernels/attn/attn.cu) are this kernel with their policies (12-14 C1: the two engines held it as
-// line-identical copies). Both engines' bits, unchanged: the skeleton is the code both had, the shape constants come from
-// the policy and each difference is the policy's (a template flag or a hook).
+// core.cuh — the GQA attention core of the block library (kernels/gqa): paged / ring KV rows (bf16, FP8 e4m3, the
+// Hadamard INT4 or the NVFP4 of dev.cuh), head dim 128, the online softmax over absolute 64-key units — Ergo's and
+// Inkling-2-Small's attn_core (models/*/kernels/attn/attn.cu) are this kernel with their policies (12-14 C1: the two
+// engines held it as line-identical copies). Both engines' bits, unchanged: the skeleton is the code both had, the shape
+// constants come from the policy and each difference is the policy's (a template flag or a hook).
 //
 // Rows of a CTA = (token, head) pairs of one sequence and one KV head, token-major (G a token), NW warps × 16 rows; TN
 // keys a tile (64 prefill-kind, 32 decode-kind), tiles at absolute key positions in ascending order:
@@ -16,6 +16,16 @@
 //   sequence's last position in the step only), one partial (m, l, o) a chunk → the workspace; fold_k folds them in
 //   chunk order: M = max m_c, L = Σ l_c·ex2(m_c − M), o = Σ o_c·ex2(m_c − M) → Pol::fold_out
 // A tile in which a row sees no key is an exact no-op for that row: which rows share a CTA never changes a row's bits.
+// Decode-kind halves (a policy with kDecSplit 2 — Muse Glimmer's P2931; none other has it: their chunks as above): a
+// non-local chunk of tpc ≥ Pol::kDecSplitMin units (from the sequence's last position, as dec_tpc) as two halves at a
+// 64-key unit boundary (units [0, h) and [h, tpc) of the chunk, h = tpc / 2), each half the online softmax above from
+// (−inf, 0, 0) over its tiles in ascending order, the chunk's partial their merge (half_merge / half_o: M = max of the
+// halves that saw a key, each half weighted by ex2(m − M), L = l0·w0 + l1·w1, o = o0·w0 + o1·w1, each product and sum
+// rounded); shorter chunks as above. How the halves run never changes a bit: core_k and the decode turns kernel run
+// them in turn (at the second half's first tile a thread's first-half state goes to its stash in the workspace — L2,
+// A.px: 17 float4 a thread of the launch, element-major — and comes back at the item's end: no registers held across
+// the second half); the turns kernel's cluster form runs them on a cluster's two CTAs and merges through an L2 exchange
+// behind a cluster barrier (dec_turns.cuh).
 //
 // The policy (template argument Pol, the model's; functions static __device__ __forceinline__):
 //   Args                         the kernel's arguments (by value): R (pos, slot, seq [B + 1], M, B), q, ldq, kv (pages:
@@ -26,19 +36,30 @@
 //   kTile, kMaxCh                keys a decode chunk unit (64), decode-kind chunks a sequence at most (≤ 64)
 //   kWindow, kRing               local layers: keys t − (kWindow − 1) … t, ring rows a slot (position p → row p mod kRing)
 //   kLocalBf16                   true: a layer is local iff its rows are bf16 (a template fact); false: Args::local
+//   kNv4KHalves                  NVFP4 rows only (kFmtNvfp4): the K rows' block map (dev.cuh nv4_sword)
 //   kRel, kDRel, kRelExtent      the relative bias (Inkling): r · P[:, d] for distances d < kRelExtent (local: any)
 //   kDecPf                       decode-kind: the tiles kDecPf ahead of the cp.async ring requested into L2 (0: none)
+//   kDecSplit (optional, 0)      decode-kind: 2 = a non-local chunk of ≥ kDecSplitMin units as two halves (above) —
+//                                Args then has px (the stash / exchange rows, dec_x_bytes); absent or 0: none
 //   int stages(int KF, bool PF)  cp.async stages of a tile
-//   int row_bytes<KF>(A)         bytes of a KV row (K [KvH] ‖ V [KvH], or the INT4 record)
+//   int row_bytes<KF>(A)         bytes of a KV row (K [KvH] ‖ V [KvH], or the INT4 / NVFP4 record)
 //   pf_out(A, O, m, l, hr, srow, qh, t4)              prefill-kind: row hr of the warp's (qh, srow) — its final y
 //   FoldIn, fold_prefetch(A, r, qh, lane), fold_load(A, r, qh, lane, in), fold_out(A, r, qh, lane, o[4], M, L, in)
 //                                the fold's epilogue: L2 prefetches before the wait (PRE), its loads, its y
 // A.pv bits (runtime, uniform; each the same bits as without it): 1 PRE (decode-kind with PDL: launch_dependents at
 // entry, the tiles older than the step's first row before griddepcontrol.wait), 4 no L2 prefetches (kDecPf), 8 a tile's
-// row addresses from one page lookup (full layers, page_rows ≥ TN). REL (template, needs kRel): a tile's rel words loaded
-// before the tile's barrier.
+// row addresses from one page lookup (full layers, page_rows ≥ TN), 64 the decode-kind item order row tile before chunk
+// (below). REL (template, needs kRel): a tile's rel words loaded before the tile's barrier.
+// Decode-kind item order (which CTA takes which item; an item's arithmetic is its own: any order, the same bits): the
+// base runs a sequence's items KV head fastest, then the chunk, then the row tile — with more items than CTAs (TP1's two
+// KV heads, a verify of 2+ row tiles) a chunk's second row tile comes a wave later and reads the chunk from DRAM again;
+// pv 64 runs KV head, then row tile, then chunk — a chunk's row tiles on neighbouring CTAs at about the same time (the
+// second reads from L2). The same items.
 #pragma once
 #include <cuda_runtime.h>
+
+#include <climits>
+#include <type_traits>
 
 #include "core/cache.h"
 #include "core/common.h"
@@ -49,7 +70,7 @@
 namespace PLUS_NS {
 namespace gqa {
 
-enum : int { kFmtBf16 = 0, kFmtFp8 = 1, kFmtInt4 = 2 };  // KV row formats (template KF)
+enum : int { kFmtBf16 = 0, kFmtFp8 = 1, kFmtInt4 = 2, kFmtNvfp4 = 3 };  // KV row formats (template KF)
 
 template <class Rows>
 __device__ __forceinline__ int seq_of(const Rows& R, int r) {
@@ -66,6 +87,101 @@ template <class Pol>
 __device__ __forceinline__ int dec_clo(bool local, int p0, int tpc) {
   return local ? (max(0, p0 - (Pol::kWindow - 1)) / Pol::kTile) / tpc : 0;
 }
+// decode-kind halves (above): the policy's kDecSplit (0 when it has none); a chunk's units in its first half (0: none)
+template <class P, class = void>
+struct split_of {
+  static constexpr int v = 0;
+};
+template <class P>
+struct split_of<P, std::void_t<decltype(P::kDecSplit)>> {
+  static constexpr int v = P::kDecSplit;
+};
+template <class Pol>
+__device__ __forceinline__ int dec_half(bool local, int tpc) {
+  static_assert(split_of<Pol>::v == 0 || split_of<Pol>::v == 2, "kDecSplit: 0 or 2 halves");
+  if constexpr (split_of<Pol>::v == 0) return 0;
+  else return !local && tpc >= Pol::kDecSplitMin ? tpc / 2 : 0;
+}
+// a row's two half states (first, second) → the chunk's M, L and each half's o weight (a half without a key: l = 0)
+__device__ __forceinline__ void half_merge(float m0, float l0, float m1, float l1, float& M, float& L, float& w0,
+                                           float& w1) {
+  M = fmaxf(l0 > 0.f ? m0 : -INFINITY, l1 > 0.f ? m1 : -INFINITY);
+  w0 = l0 > 0.f ? ex2a(m0 - M) : 0.f;
+  w1 = l1 > 0.f ? ex2a(m1 - M) : 0.f;
+  L = __fadd_rn(__fmul_rn(l0, w0), __fmul_rn(l1, w1));
+}
+__device__ __forceinline__ float half_o(float o0, float w0, float o1, float w1) {
+  return __fadd_rn(__fmul_rn(o0, w0), __fmul_rn(o1, w1));
+}
+// (the stash's lines kept in L2 — createpolicy evict_last on the stores, evict_first on the loads: read once)
+__device__ __forceinline__ uint64_t l2_policy_last() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ uint64_t l2_policy_first() {
+  uint64_t p;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void st_l2(float4* p, float4 v, uint64_t pol) {
+  asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;" ::"l"(p), "f"(v.x),
+               "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol)
+               : "memory");
+}
+__device__ __forceinline__ float4 ld_l2(const float4* p, uint64_t pol) {
+  float4 v;
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, [%4], %5;"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(p), "l"(pol)
+               : "memory");
+  return v;
+}
+// in-turn halves: a thread's first-half state (O[16][4], then m0, m1, l0, l1) → its stash (17 float4, L2: element x at
+// xs[x·st] — xs = the stash + the thread's index in the launch, st = the launch's threads: a warp's stores and loads
+// 512 contiguous bytes), the state reset for the second half; at the item's end merge(stash, current) → current. A
+// second half without a tile: half_alone (merge(current, (−inf, 0, 0)) — the cluster form's merge with an empty half,
+// the same operations)
+__device__ __forceinline__ void half_put(float4* xs, size_t st, float m[2], float l[2], float O[16][4]) {
+  const uint64_t pol = l2_policy_last();
+#pragma unroll
+  for (int x = 0; x < 16; ++x) {
+    st_l2(xs + x * st, make_float4(O[x][0], O[x][1], O[x][2], O[x][3]), pol);
+    O[x][0] = O[x][1] = O[x][2] = O[x][3] = 0.f;
+  }
+  st_l2(xs + 16 * st, make_float4(m[0], m[1], l[0], l[1]), pol);
+  m[0] = m[1] = -INFINITY, l[0] = l[1] = 0.f;
+}
+__device__ __forceinline__ void half_get(const float4* xs, size_t st, float m[2], float l[2], float O[16][4]) {
+  const uint64_t pol = l2_policy_first();
+  const float4 q = ld_l2(xs + 16 * st, pol);
+  const float m0[2] = {q.x, q.y}, l0[2] = {q.z, q.w};
+  float w0[2], w1[2];
+#pragma unroll
+  for (int hr = 0; hr < 2; ++hr) half_merge(m0[hr], l0[hr], m[hr], l[hr], m[hr], l[hr], w0[hr], w1[hr]);
+#pragma unroll
+  for (int x = 0; x < 16; ++x) {
+    const float4 v = ld_l2(xs + x * st, pol);
+    O[x][0] = half_o(v.x, w0[0], O[x][0], w1[0]), O[x][1] = half_o(v.y, w0[0], O[x][1], w1[0]);
+    O[x][2] = half_o(v.z, w0[1], O[x][2], w1[1]), O[x][3] = half_o(v.w, w0[1], O[x][3], w1[1]);
+  }
+}
+__device__ __forceinline__ void half_alone(float m[2], float l[2], float O[16][4]) {
+  float w0[2], w1[2];
+#pragma unroll
+  for (int hr = 0; hr < 2; ++hr) half_merge(m[hr], l[hr], -INFINITY, 0.f, m[hr], l[hr], w0[hr], w1[hr]);
+#pragma unroll
+  for (int x = 0; x < 16; ++x)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) O[x][e] = half_o(O[x][e], w0[e >> 1], 0.f, w1[e >> 1]);
+}
+// the workspace rows the halves need beyond the partials (A.px): the in-turn stash (17 float4 a thread of the launch)
+// or the cluster form's exchange (two parities × clusters × 2 CTAs × 256 threads × 9 float4) — the larger of the two
+// for launches of ≤ threads threads / ≤ clusters clusters
+constexpr size_t dec_x_bytes(int threads, int clusters) {
+  return size_t(threads) * 17 * 16 > size_t(clusters) * 2 * 2 * 256 * 9 * 16 ? size_t(threads) * 17 * 16
+                                                                              : size_t(clusters) * 2 * 2 * 256 * 9 * 16;
+}
 
 inline int num_sms() {
   static int n = 0;
@@ -78,12 +194,14 @@ inline int num_sms() {
 }
 
 // shared memory: the raw stages of a tile — bf16: K ‖ V rows (16 swizzled 16-B chunks a key, read in place); FP8:
-// K [TN][128] ‖ V [TN][128] e4m3; INT4: K codes [TN][64] ‖ V codes [TN][64] ‖ the scales [TN][16] — FP8 / INT4 converted
-// to the bf16 rows (kConv) after the tile's barrier; kRel: a warp's bias rows (its 16 rows × the TN + 8 distances)
+// K [TN][128] ‖ V [TN][128] e4m3; INT4 / NVFP4: K codes [TN][64] ‖ V codes [TN][64] ‖ the scales [TN][16] — FP8 / INT4 /
+// NVFP4 converted to the bf16 rows (kConv) after the tile's barrier; kRel: a warp's bias rows (its 16 rows × the TN + 8
+// distances)
 template <class Pol, int KF, bool PF, int TN>
 struct CoreSmem {
   static constexpr int kStages = Pol::stages(KF, PF);
-  static constexpr int kStage = KF == kFmtInt4 ? TN * 144 : KF == kFmtFp8 ? 2 * TN * 128 : 2 * TN * 256;
+  static constexpr int kStage =
+      KF == kFmtInt4 || KF == kFmtNvfp4 ? TN * 144 : KF == kFmtFp8 ? 2 * TN * 128 : 2 * TN * 256;
   static constexpr int kConv = KF != kFmtBf16 ? 2 * TN * 256 : 0;  // bf16 K ‖ V (swizzled)
   static constexpr int GW = TN + 8;                                 // bias row: the warp's distances
   static constexpr int kWarp = Pol::kRel ? 16 * GW * 2 : 0;
@@ -97,7 +215,8 @@ template <class Pol, int NW, int TN, int KF, bool PF, bool PDL, bool REL>
 __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename Pol::Args A) {
   static_assert(!REL || Pol::kRel, "REL loads the relative bias' words");
   static_assert(!Pol::kRel || Pol::kDRel == 16, "the bias MMA is one k16 step");
-  constexpr bool FP8 = KF == kFmtFp8, I4 = KF == kFmtInt4;
+  constexpr bool FP8 = KF == kFmtFp8, I4 = KF == kFmtInt4, NV4 = KF == kFmtNvfp4;
+  constexpr bool REC = I4 || NV4;  // the 144·KvH-byte record (codes ‖ scales)
   constexpr int kG = Pol::kG, kKvH = Pol::kKvH, kHd = 128, kQH = kG * kKvH;
   using SM = CoreSmem<Pol, KF, PF, TN>;
   constexpr int GW = SM::GW, NT = TN / 8, KT = TN / 16, TPU = Pol::kTile / TN;
@@ -144,6 +263,9 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     int c = 0, g, rt;
     if (PF) {  // the longest row tiles (most keys) first
       g = rem % kKvH, rt = (kG * n + RT - 1) / RT - 1 - rem / kKvH;
+    } else if (pv & 64) {  // a chunk's row tiles (and KV heads) on neighbouring CTAs (the chunk's rows read once)
+      const int nrt = (kG * n + RT - 1) / RT;
+      g = rem % kKvH, rt = (rem / kKvH) % nrt, c = rem / kKvH / nrt;
     } else {  // the KV heads of a chunk on neighbouring CTAs (the same rows at about the same time)
       g = rem % kKvH, c = (rem / kKvH) % nch, rt = rem / kKvH / nch;
     }
@@ -156,6 +278,12 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       ta = max(ta, ca * tpc * TPU), tb = min(tb, (ca + 1) * tpc * TPU - 1);
     }
     const int ntl = tb - ta + 1;
+    // decode-kind halves (kDecSplit): the second half's first tile (INT_MAX: no halves)
+    int t1 = INT_MAX;
+    if constexpr (!PF && split_of<Pol>::v != 0) {
+      const int h = dec_half<Pol>(local, tpc);
+      if (h) t1 = ((clo + c) * tpc + h) * TPU;
+    }
 
     // ---- this warp's rows ----
     const int wr0 = RT0 + 16 * warp;
@@ -168,10 +296,11 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, O[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) O[i][0] = O[i][1] = O[i][2] = O[i][3] = 0.f;
+    bool hset = false;  // decode-kind halves: the first half's state in the stash (the second half started)
 
     // ---- tile loads (cp.async; keys outside [lo, hi] zero-filled) ----
     auto load = [&](int tile, int st) {
-      constexpr int PPK = I4 ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4: 4 K, 4 V, the scales)
+      constexpr int PPK = REC ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4 / NVFP4: 4 K, 4 V, the scales)
       const int j0 = tile * TN;
       uint8_t* base = stg + st * SM::kStage;
       // P2902: the tile's keys lie on page j0 / page_rows and maybe the next one (when TN ≤ page_rows; ratio 1)
@@ -187,7 +316,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
         if (off0 + TN > prw && g0 + 1 < P.pages) pg1 = P.table[slot * P.pages + g0 + 1];
       }
       for (int p = tid; p < TN * PPK; p += NW * 32) {
-        const int key = p / PPK, q = p % PPK, isv = I4 ? q >= 4 : q >= PPK / 2, c16 = I4 ? q & 3 : q % (PPK / 2);
+        const int key = p / PPK, q = p % PPK, isv = REC ? q >= 4 : q >= PPK / 2, c16 = REC ? q & 3 : q % (PPK / 2);
         const int j = j0 + key;
         const bool ok = j >= lo && j <= hi;
         const uint8_t* src = reinterpret_cast<const uint8_t*>(A.q);
@@ -199,13 +328,13 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
             rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
           } else if (!local) rp = A.kv.pages.at(slot, j);
           else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % Pol::kRing) * RB;
-          if constexpr (I4)
+          if constexpr (REC)
             src = q == 8 ? rp + 2 * kKvH * kI4Codes + g * 16 : rp + ((isv ? kKvH : 0) + g) * kI4Codes + c16 * 16;
           else
             src = rp + ((isv ? kKvH : 0) + g) * kHd * esz + c16 * 16;
         }
         uint8_t* dst;
-        if constexpr (I4)
+        if constexpr (REC)
           dst = q == 8 ? base + 2 * TN * 64 + key * 16 : base + isv * (TN * 64) + key * 64 + c16 * 16;
         else
           dst = FP8 ? base + isv * (TN * 128) + key * 128 + c16 * 16
@@ -222,7 +351,7 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       const uint8_t* rp;
       if (!local) rp = A.kv.pages.at(slot, j);
       else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % Pol::kRing) * RB;
-      if constexpr (I4)  // the head's codes (64 B); its scales ride on the same row's last line
+      if constexpr (REC)  // the head's codes (64 B); its scales ride on the same row's last line
         gk::l2_prefetch(rp + ((isv ? kKvH : 0) + g) * kI4Codes, kI4Codes);
       else
         gk::l2_prefetch(rp + ((isv ? kKvH : 0) + g) * kHd * esz, kHd * esz);
@@ -275,6 +404,16 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
       gk::cp_commit();
     }
     for (int i = 0; i < ntl; ++i) {
+      if constexpr (!PF && split_of<Pol>::v != 0) {
+        // (at the loop's head: no branch inside the tile's body) the second half from (−inf, 0, 0) — tile i − 1's P·V
+        // ended the first, tile i's softmax comes below
+        // (a warp without rows: nothing to keep — its state stays empty, no row of it is written)
+        if (ta + i == t1 && wact) {
+          half_put(reinterpret_cast<float4*>(A.px) + size_t(blockIdx.x) * blockDim.x + tid,
+                   size_t(gridDim.x) * blockDim.x, m, l, O);
+          hset = true;
+        }
+      }
       // REL (P2904): this tile's rel words (the bias MMA's b operands) requested before the barrier
       uint32_t rw[GW / 8][2];
       if constexpr (REL) {
@@ -311,6 +450,15 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
           const uint4 cw = *reinterpret_cast<const uint4*>(src + isv * (TN * 64) + key * 64 + grp * 16);
           const float sc = __half2float(*reinterpret_cast<const __half*>(src + 2 * TN * 64 + key * 16 + isv * 8 + grp * 2));
           kv4_group(cw, sc, kvb + isv * (TN * 256) + key * 256, grp, key);
+        }
+      } else if constexpr (NV4) {  // e2m1 codes × e4m3 scales → bf16 (exact), the same swizzled rows
+        const uint8_t* src = stg + st * SM::kStage;
+        for (int q = tid; q < 2 * TN * 4; q += NW * 32) {
+          const int isv = q / (TN * 4), key = (q % (TN * 4)) >> 2, grp = q & 3;
+          const uint4 cw = *reinterpret_cast<const uint4*>(src + isv * (TN * 64) + key * 64 + grp * 16);
+          const uint32_t sw = *reinterpret_cast<const uint32_t*>(src + 2 * TN * 64 + key * 16 +
+                                                                 nv4_sword<Pol::kNv4KHalves>(isv, grp));
+          nv4_group<Pol::kNv4KHalves>(cw, sw, kvb + isv * (TN * 256) + key * 256, isv, grp, key);
         }
       }
       {
@@ -461,6 +609,15 @@ __global__ void __launch_bounds__(NW * 32, core_per_sm(NW, PF)) core_k(typename 
     gk::cp_wait<0>();
     __syncthreads();  // the next item's loads reuse the stages
     if constexpr (I4 && PF) had_frag(O, t4);  // o = H · Σ bf16(p)·(Hv) (decode-kind: the policy's fold_out)
+    if constexpr (!PF && split_of<Pol>::v != 0) {
+      // the chunk's partial: merge(first half, second half) — a second half without a tile: (−inf, 0, 0)
+      if (t1 != INT_MAX) {
+        if (hset)
+          half_get(reinterpret_cast<const float4*>(A.px) + size_t(blockIdx.x) * blockDim.x + tid,
+                   size_t(gridDim.x) * blockDim.x, m, l, O);
+        else half_alone(m, l, O);
+      }
+    }
 
     // ---- out: final y (prefill-kind) or this chunk's partials (decode-kind) ----
 #pragma unroll

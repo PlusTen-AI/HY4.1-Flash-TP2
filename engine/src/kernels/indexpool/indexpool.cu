@@ -1,4 +1,4 @@
-// indexpool.cu — Hy4 flash IndexPool kernels (contract: indexpool.h).
+// indexpool.cu — Hy4.1 flash (HY4's kernels, the same target) IndexPool kernels (contract: indexpool.h).
 // Where vLLM's Triton code runs with enable_fp_fusion=False, products and sums are separate roundings here too
 // (__fmul_rn / __fadd_rn); its `/` is div.full.f32 and its libdevice exp runs with FTZ, both reproduced below.
 #include "kernels/indexpool/indexpool.h"
@@ -11,7 +11,7 @@
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
-namespace hy4 {
+namespace hy41 {
 namespace {
 
 constexpr int kK = kHidden;              // 3072
@@ -48,6 +48,9 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(a), "l"(gmem));
 }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
 
 // D += A · B, m16n8k32 e4m3 × e4m3 → fp32
 __device__ __forceinline__ void mma_e4m3(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
@@ -57,6 +60,10 @@ __device__ __forceinline__ void mma_e4m3(float d[4], uint32_t a0, uint32_t a1, u
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+
+// the engine's M-RoPE table (consts.h RopeTab; idx_rope_tab): a group's key rotates at its first member's position, a
+// query at its row's (null: the row index — every text row, the base)
+__device__ const RopeTab* g_rope = nullptr;
 
 // ---- RFQ on one warp: lane l holds v[l], v[32+l], the pair (v[64+2l], v[65+2l]) and its angle ----------------------
 // natural-order FWHT over 32 lanes, strides 1 … 16 (vLLM _fwht32: lower = a + b, upper = a − b)
@@ -97,14 +104,8 @@ __global__ void k_rope_inv(float* inv, float theta) {
   const int j = threadIdx.x;
   if (j < 32) inv[j] = powf(theta, __fdiv_rn(-float(2 * j), 64.f));
 }
-__global__ void k_pack(const half* tk, const half* hwp, const float* wv, const float* wg, half* proj, half* proj_nk,
-                       float* pool) {
+__global__ void k_pack_pool(const float* wv, const float* wg, float* pool) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < kK * kN) {
-    const int k = i / kN, n = i % kN;
-    proj[i] = n < kIdxDim ? tk[(size_t)n * kK + k] : hwp[(size_t)(n - kIdxDim) * kK + k];
-    proj_nk[i] = i < kIdxDim * kK ? tk[i] : hwp[i - kIdxDim * kK];
-  }
   if (i < 128 * 32 * 8) {
     const int k = i >> 8, l = (i >> 3) & 31, j = i & 7, b = j & 3;
     const int ch = b == 0 ? l : b == 1 ? 32 + l : b == 2 ? 64 + 2 * l : 65 + 2 * l;
@@ -112,100 +113,9 @@ __global__ void k_pack(const half* tk, const half* hwp, const float* wv, const f
   }
 }
 
-// ---- projection --------------------------------------------------------------------------------------------------
-// decode (M ≤ 16): block = 16 outputs × 32 segments (thread = (segment, output)), the thread's 96 weights loaded
-// up front from the n-major copy; the 32 segment sums in order
-template <bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(512) k_proj_dec(const bf16* __restrict__ x, int M, const half* __restrict__ wnk,
-                                                  float* __restrict__ y) {
-  if constexpr (PDL) p380::enter();
-  __shared__ float part[kNSeg][16][16];
-  const int s = threadIdx.x >> 4, nl = threadIdx.x & 15, n = blockIdx.x * 16 + nl;
-  uint4 wr[12];
-  const uint4* wp = reinterpret_cast<const uint4*>(wnk + (size_t)n * kK + s * kSeg);
-#pragma unroll
-  for (int q = 0; q < 12; q++) wr[q] = __ldg(wp + q);
-  for (int r = 0; r < M; r++) {
-    const uint4* xp = reinterpret_cast<const uint4*>(x + (size_t)r * kK + s * kSeg);
-    uint4 xr[12];
-#pragma unroll
-    for (int q = 0; q < 12; q++) xr[q] = xp[q];
-    float p = 0.f;
-#pragma unroll
-    for (int q = 0; q < 12; q++) {
-      const bf16* xe = reinterpret_cast<const bf16*>(&xr[q]);
-      const half* we = reinterpret_cast<const half*>(&wr[q]);
-#pragma unroll
-      for (int j = 0; j < 8; j++) p = fmaf(bf(xe[j]), __half2float(we[j]), p);
-    }
-    part[s][r][nl] = p;
-  }
-  __syncthreads();
-  if (threadIdx.x < M * 16) {
-    const int r = threadIdx.x >> 4;
-    float t = 0.f;
-    for (int j = 0; j < kNSeg; j++) t = __fadd_rn(t, part[j][r][nl]);
-    y[(size_t)r * kN + n] = t;
-  }
-}
-
-// prefill (M > 16): block = 32 rows × 144 outputs, thread = 4 rows × 9 outputs, one segment of k per smem round
-constexpr int kPR = 32;
-__global__ void __launch_bounds__(128) k_proj_pf(const bf16* __restrict__ x, int M, const half* __restrict__ wt,
-                                                 float* __restrict__ y) {
-  __shared__ __align__(16) float xs[kSeg][kPR];
-  __shared__ __align__(16) half wsm[kSeg * kN];
-  const int tid = threadIdx.x, tr = tid >> 4, tn = tid & 15, r0 = blockIdx.x * kPR;
-  float tot[4][9], p[4][9];
-#pragma unroll
-  for (int i = 0; i < 4; i++)
-#pragma unroll
-    for (int j = 0; j < 9; j++) tot[i][j] = 0.f;
-  for (int s = 0; s < kNSeg; s++) {
-    for (int i = tid; i < kPR * 12; i += 128) {
-      const int r = i / 12, q = i % 12;
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (r0 + r < M) v = *reinterpret_cast<const uint4*>(x + (size_t)(r0 + r) * kK + s * kSeg + q * 8);
-      const bf16* e = reinterpret_cast<const bf16*>(&v);
-#pragma unroll
-      for (int j = 0; j < 8; j++) xs[q * 8 + j][r] = bf(e[j]);
-    }
-    const uint4* src = reinterpret_cast<const uint4*>(wt + (size_t)s * kSeg * kN);
-    for (int i = tid; i < kSeg * kN / 8; i += 128) reinterpret_cast<uint4*>(wsm)[i] = src[i];
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-#pragma unroll
-      for (int j = 0; j < 9; j++) p[i][j] = 0.f;
-#pragma unroll 4
-    for (int k = 0; k < kSeg; k++) {
-      const float4 xv = *reinterpret_cast<const float4*>(&xs[k][4 * tr]);
-      float wv[9];
-#pragma unroll
-      for (int j = 0; j < 9; j++) wv[j] = __half2float(wsm[k * kN + 9 * tn + j]);
-#pragma unroll
-      for (int j = 0; j < 9; j++) {
-        p[0][j] = fmaf(xv.x, wv[j], p[0][j]);
-        p[1][j] = fmaf(xv.y, wv[j], p[1][j]);
-        p[2][j] = fmaf(xv.z, wv[j], p[2][j]);
-        p[3][j] = fmaf(xv.w, wv[j], p[3][j]);
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-#pragma unroll
-      for (int j = 0; j < 9; j++) tot[i][j] = __fadd_rn(tot[i][j], p[i][j]);
-    __syncthreads();
-  }
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const int r = r0 + 4 * tr + i;
-    if (r < M)
-#pragma unroll
-      for (int j = 0; j < 9; j++) y[(size_t)r * kN + 9 * tn + j] = tot[i][j];
-  }
-}
-
+// ---- projection epilogue ----------------------------------------------------------------------------------------
+// (Hy4.1: token_key_projection ‖ head_weight_projection are BF16 and run on the common linear — the caller's fp32 y
+// [M][144]; HY4's fp16 projection kernels and P2115 are not ported.)
 // warp per row: k̃ = bf16(RMSNorm(bf16(y[0:128]))) — Σ of squares: lane l sums 4l … 4l+3 in order, then xor 16 … 1;
 // (v · rsqrt(mean + eps)) · w, one rounding. hw = bf16(y[128:144]).
 template <bool PDL = false>  // (P380)
@@ -245,8 +155,11 @@ __device__ __forceinline__ float block_sum(float x, int l) {
   return __fadd_rn(t, __shfl_xor_sync(kFull, t, 4));
 }
 
-template <bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const IdxSeq* __restrict__ seqs, int B,
+// DB (P2125 idx_pool_db): a CTA with no slot of this rank exits (nothing to write), and the weights stream in 16-k
+// chunks double-buffered (chunk i + 1 requested before chunk i's FMAs) instead of 32-k chunks one after the other —
+// the same FMA chains (k ascending), the same bits
+template <bool PDL = false, bool DB = false>  // (P380)
+__global__ void __launch_bounds__(128) k_pool(const bf16* kt, const IdxSeq* __restrict__ seqs, int B,
                                               int nslot, IdxW w, IdxCache c) {
   if constexpr (PDL) p380::enter();
   __shared__ float raw[4][4][kIdxDim];
@@ -263,6 +176,8 @@ __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const
     cum += cnt;
   }
   const bool act = si >= 0 && idx_owner(g, c.nrank) == c.rank;  // warp-uniform; idle warps still load W
+  if constexpr (DB)
+    if (!__syncthreads_or(act)) return;  // (no slot of this rank in the CTA: nothing to write)
   const IdxSeq q = seqs[act ? si : 0];
 #pragma unroll
   for (int rr = 0; rr < 4 && act; rr++) {
@@ -278,6 +193,40 @@ __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const
   for (int rr = 0; rr < 4; rr++)
 #pragma unroll
     for (int j = 0; j < 8; j++) acc[rr][j] = 0.f;
+  if constexpr (DB) {
+    constexpr int KC = 16, NC = kIdxDim / KC, NP = KC * 256 / 4;  // k a chunk, chunks, 16-byte pieces a chunk
+    auto issue = [&](int ci) {
+      float* dst = wsh + (ci & 1) * (KC * 256);
+      for (int i = threadIdx.x; i < NP; i += 128) cp_async16(dst + 4 * i, w.pool + ci * KC * 256 + 4 * i);
+      cp_async_commit();
+    };
+    issue(0);
+    for (int ci = 0; ci < NC; ci++) {
+      if (ci + 1 < NC) {
+        issue(ci + 1);
+        cp_async_wait<1>();
+      } else {
+        cp_async_wait<0>();
+      }
+      __syncthreads();
+      if (act) {
+        const float4* wp = reinterpret_cast<const float4*>(wsh + (ci & 1) * (KC * 256)) + 2 * l;
+        const int kc = ci * KC;
+#pragma unroll 4
+        for (int k = 0; k < KC; k++) {
+          const float4 w0 = wp[64 * k], w1 = wp[64 * k + 1];
+          const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+          for (int rr = 0; rr < 4; rr++) {
+            const float xr = raw[wid][rr][kc + k];
+#pragma unroll
+            for (int j = 0; j < 8; j++) acc[rr][j] = fmaf(xr, wv[j], acc[rr][j]);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
   for (int kc = 0; kc < kIdxDim; kc += 32) {
     for (int i = threadIdx.x; i < 32 * 32 * 2; i += 128) cp_async16(wsh + 4 * i, w.pool + kc * 256 + 4 * i);
     cp_async_wait_all();
@@ -297,6 +246,7 @@ __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const
       }
     }
     __syncthreads();
+  }
   }
   if (!act) return;
   const int ch[4] = {l, 32 + l, 64 + 2 * l, 65 + 2 * l};
@@ -324,7 +274,8 @@ __global__ void __launch_bounds__(128) k_pool(const bf16* __restrict__ kt, const
   for (int b = 0; b < 4; b++) a[b] = bfr(__fmul_rn(__fmul_rn(pooled[b], rstd), w.key_norm[ch[b]]));
   const int lg = idx_local(g, c.nrank);
   uint8_t* page = c.pool + ((size_t)q.slot * c.slot_pages + (lg >> 6)) * kIdxPage;
-  const float scale = rfq(a[0], a[1], a[2], a[3], __fmul_rn(float(4 * g), w.inv[l]), page + (lg & 63) * 128, l);
+  const float scale = rfq(a[0], a[1], a[2], a[3], __fmul_rn(float(rope_pos(g_rope, q.slot, 4 * g, l)), w.inv[l]),
+                          page + (lg & 63) * 128, l);
   if (l == 0) reinterpret_cast<float*>(page + 64 * 128)[lg & 63] = scale;
 }
 
@@ -354,7 +305,7 @@ __global__ void __launch_bounds__(128) k_query(const bf16* __restrict__ qi, cons
   if (si < 0) return;
   const int p = seqs[si].pos0 + r - seqs[si].row0;
   const bf16* v = qi + ((size_t)r * kIdxHeads + h) * kIdxDim;
-  const float scale = rfq(bf(v[l]), bf(v[32 + l]), bf(v[64 + 2 * l]), bf(v[65 + 2 * l]), __fmul_rn(float(p), inv[l]),
+  const float scale = rfq(bf(v[l]), bf(v[32 + l]), bf(v[64 + 2 * l]), bf(v[65 + 2 * l]), __fmul_rn(float(rope_pos(g_rope, seqs[si].slot, p, l)), inv[l]),
                           q8 + ((size_t)r * kIdxHeads + h) * kIdxDim, l);
   if (l == 0) wq[r * kIdxHeads + h] = __fmul_rn(__fmul_rn(bf(hw[r * kIdxHeads + h]), kWScale), scale);
 }
@@ -463,26 +414,21 @@ __global__ void __launch_bounds__(256) k_score(const uint8_t* __restrict__ q8, c
 int round_up(int a, int b) { return (a + b - 1) / b * b; }
 
 #include "kernels/indexpool/p330_idx_sel.cuh"
-#include "kernels/indexpool/p331_idx_proj.cuh"
 
 }  // namespace
 
 // ---- host --------------------------------------------------------------------------------------------------------
 void idx_rope_inv(float* inv, float theta, cudaStream_t s) { k_rope_inv<<<1, 32, 0, s>>>(inv, theta); }
 
-void idx_pack(const half* tk, const half* hwp, const float* wv, const float* wg, half* proj, half* proj_nk,
-              float* pool, cudaStream_t s) {
-  k_pack<<<cdiv(kK * kN, 256), 256, 0, s>>>(tk, hwp, wv, wg, proj, proj_nk, pool);
+void idx_rope_tab(const RopeTab* rt) { CUDA_CHECK(cudaMemcpyToSymbol(g_rope, &rt, sizeof rt)); }
+
+void idx_pack_pool(const float* wv, const float* wg, float* pool, cudaStream_t s) {
+  k_pack_pool<<<cdiv(128 * 32 * 8, 256), 256, 0, s>>>(wv, wg, pool);
 }
 
-void idx_proj(const bf16* x, int M, const IdxW& w, float* y, bf16* kt, bf16* hw, cudaStream_t s) {
+void idx_proj_epi(const float* y, int M, const IdxW& w, bf16* kt, bf16* hw, cudaStream_t s) {
   if (M <= 0) return;
-  const bool pdl = p380::on(M);  // P380
-  if (M <= 16 && pdl) p380::launch(k_proj_dec<true>, dim3(kN / 16), dim3(512), 0, s, x, M, w.proj_nk, y);
-  else if (M <= 16) k_proj_dec<<<kN / 16, 512, 0, s>>>(x, M, w.proj_nk, y);
-  else if (patch::on(patch::idx_proj_pf)) p331::k_proj_pf2<<<cdiv(M, p331::kR), p331::kT, 0, s>>>(x, M, w.proj, y);
-  else k_proj_pf<<<cdiv(M, kPR), 128, 0, s>>>(x, M, w.proj, y);
-  if (pdl) p380::launch(k_proj_epi<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, y, M, w.tk_norm, kt, hw);
+  if (p380::on(M)) p380::launch(k_proj_epi<true>, dim3(cdiv(M, 4)), dim3(128), 0, s, y, M, w.tk_norm, kt, hw);  // P380
   else k_proj_epi<<<cdiv(M, 4), 128, 0, s>>>(y, M, w.tk_norm, kt, hw);
 }
 
@@ -490,7 +436,9 @@ void idx_pool(const bf16* kt, const IdxSeq* seqs, int B, int M, const IdxW& w, I
   if (B <= 0) return;
   const int nslot = (M + 3 * B) / 4;
   if (p380::on(M)) {  // P380
-    if (nslot > 0) p380::launch(k_pool<true>, dim3(cdiv(nslot, 4)), dim3(128), 0, s, kt, seqs, B, nslot, w, c);
+    if (nslot > 0)
+      p380::launch(patch::on(patch::idx_pool_db) ? k_pool<true, true> : k_pool<true>, dim3(cdiv(nslot, 4)), dim3(128),
+                   0, s, kt, seqs, B, nslot, w, c);  // (P2125)
     p380::launch(k_tail<true>, dim3(B), dim3(256), 0, s, kt, seqs, c);
     return;
   }
@@ -537,9 +485,17 @@ Plan plan(int max_pos, int rank, int nrank) {
 }  // namespace
 
 size_t idx_ws_bytes(int rows, int max_pos, int nrank) {
-  size_t m = 0;
-  for (int r = 0; r < nrank; r++) m = std::max(m, plan(max_pos, r, nrank).per_row);
-  return m * size_t(std::max(rows, 1));
+  size_t m = 0, t = 0;
+  for (int r = 0; r < nrank; r++) {
+    m = std::max(m, plan(max_pos, r, nrank).per_row);
+    // P2126's per-row need (the sample's keys, its fixed room, T0 / count / list) for 4 · rows rows a pass: ≥ 1024 at
+    // the engine's 256 whatever the position cap (its room does not grow with the context)
+    const int nmax = std::max(1, idx_local_groups(max_pos / 4, r, nrank)), st = idxsel::sample_stride(nmax);
+    t = std::max(t, size_t(round_up(idxsel::sample_count(nmax, st), 4)) * 4 +
+                        size_t(p2126::kTightC) * sizeof(IdxCand) + 20);
+  }
+  const size_t rr = size_t(std::max(rows, 1));
+  return std::max(m * rr, rows > 1 ? t * 4 * rr + 32 : 0);
 }
 
 void idx_select(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
@@ -570,6 +526,7 @@ void idx_score_p330(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int 
 }
 
 void idx_p330_st(int st, int rows, int min_n) { p330::g_st = st, p330::g_rows = rows, p330::g_minn = min_n; }
+void idx_p2126_force(int r, int room) { p2126::g_r = r, p2126::g_c = room; }
 void idx_p330_prof(const uint8_t* q8, const float* wq, const IdxSeq* seqs, int B, int M, int max_pos, IdxCache c,
                    IdxCand* cand, void* ws, size_t ws_bytes, cudaStream_t s, float* ms) {
   p330::profile(q8, wq, seqs, B, M, max_pos, c, cand, ws, ws_bytes, s, ms);
@@ -578,4 +535,4 @@ void idx_merge(const IdxCand* cand, int nrank, const IdxSeq* seqs, int B, int M,
   if (M > 0) idxsel::merge_final<IdxRule>(cand, nrank, seqs, B, M, idx, nullptr, p380::on(M), s);  // (P380)
 }
 
-}  // namespace hy4
+}  // namespace hy41

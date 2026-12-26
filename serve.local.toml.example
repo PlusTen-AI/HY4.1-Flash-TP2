@@ -1,6 +1,7 @@
 # serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
 # Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
-# hold every setting with its default and explanation; a value here wins over them (and HY4_<SECTION>_<KEY> or --set wins over both).
+# hold every setting with its default and explanation; a value here wins over them (and HY41_<SECTION>_<KEY> or
+# --set wins over all).
 
 [cluster]
 # Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
@@ -8,29 +9,38 @@ worker = "user@192.0.2.12"
 # The worker's address on the direct CX7 cable. The interface, this node's address, the RDMA device, the GID index
 # and the second rail are read from the route to this address at every start.
 worker_addr = ["10.0.0.2"]
-# TCP ports on the CX7 addresses, if these are taken (the RDMA all-reduce also uses nccl_port + 1).
+# Where the checkpoint's weight files are: "both" (the default) = a copy on each node, at the same path; "head" = on the
+# head only — the worker reads its half from it over the cable while loading and keeps only the small files
+# (config.json, the tokenizer, the index) at the same path.
+# weights_on = "head"
+# TCP ports on the CX7 addresses, if these are taken (the RDMA all-reduce also uses nccl_port + 1; weights_port only
+# while weights_on is "head" / "worker").
 # nccl_port = 29611
 # link_port = 29650
+# weights_port = 29651
 
 [paths]
-# Required. The checkpoint folder, the same path on both nodes (./start.sh download [4.0|3.5|3.0] fills it).
-weights = "/home/user/models/Hy4-flash/Hy4-flash-EXL3-4bpw"
-# draft_head = ""                  # the DFly draft head file (empty: <weights>/../Hy4-flash-draft-head-EXL3/…k4.safetensors)
+# Required. The checkpoint's folder (tencent/Hy4.1-flash-INT4), the same path on both nodes (./start.sh download
+# fills it).
+weights = "/home/user/models/Hy4.1-flash-INT4"
 
 # ---- Often changed: uncomment what you need (the values shown are the defaults) ----
 
 # [server]
 # port = 8888                       # HTTP port
 # api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
-# served_name = "tencent/Hy4-flash"   # the model name in the API
+# served_name = "tencent/Hy4.1-flash"   # the model name in the API
 # slots = 4                         # requests served at the same time
-# context = 1048576                 # tokens a request at most (prompt + output)
+# context = 1048576                 # tokens a request at most (prompt + output; the model's limit)
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
+# kv_pool_gib = 0                   # cap on the shared KV pool, GiB a node (0 = all the room: ≈ 24 GiB ≈ 3.6M tokens)
 # memory_free_gib = 12              # memory left free on each machine after the KV pool
-# kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+
+# [engram]
+# form = "fp8"                      # the Engram tables in memory: fp8 (30 GiB a node) or bf16 (as stored, 59 GiB: a short context only)
 
 # [decode]
-# draft = true                      # DFly2 speculative decoding, 5 drafts a round (false = plain decoding, the drafter not loaded)
+# draft = true                      # speculative decoding with DFly2.1 (false = plain decoding, the drafter not loaded)
 # copy = true                       # copy drafts when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]

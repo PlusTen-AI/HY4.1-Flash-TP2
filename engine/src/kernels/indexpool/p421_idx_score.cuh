@@ -23,8 +23,13 @@ using p330::kCG;
 using p330::kCR;
 using p330::sample_count;
 using p330::sample_lg;
+using idxsel::ns_count;  // P2110: the pools outside the sample (mode 3)
+using idxsel::ns_lg;
 
-template <int kMode>
+// kMode as k_score2's (0 fp32 scores, 1 sample okeys, 2 candidates ≥ T0) and 3 (P2110 idx_sample_once): the
+// candidates ≥ T0 of the pools outside the sample (index j → local pool idxsel::ns_lg(j, st)), mode 2's appends
+// kCap (P2126 idx_tight): an append is stored only at a slot below cand_ld (the row's room); the count goes on
+template <int kMode, bool kCap = false>
 __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                    const IdxSeq* __restrict__ seqs, int B, int r0, int nrows, IdxCache c,
                                                    int st, float* __restrict__ L, uint32_t* __restrict__ Lk, int ldl,
@@ -44,11 +49,11 @@ __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q
   if (si < 0) return;
   const IdxSeq q = seqs[si];
   const int ulmax = idx_local_groups((q.pos0 + tr0 + tn - 1 - q.row0) / 4, c.rank, c.nrank);
-  const int imax = kMode == 1 ? sample_count(ulmax, st) : ulmax;
+  const int imax = kMode == 1 ? sample_count(ulmax, st) : kMode == 3 ? ns_count(ulmax, st) : ulmax;
   if (blockIdx.x * kCG >= imax) return;
   if (threadIdx.x < tn) {
     const int ul = idx_local_groups((q.pos0 + tr0 + int(threadIdx.x) - q.row0) / 4, c.rank, c.nrank);
-    sul[threadIdx.x] = kMode == 1 ? sample_count(ul, st) : ul;
+    sul[threadIdx.x] = kMode == 1 ? sample_count(ul, st) : kMode == 3 ? ns_count(ul, st) : ul;
   }
   __syncthreads();
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
@@ -63,7 +68,8 @@ __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q
 #pragma unroll
   for (int u = 0; u < 2; u++) {
     const int ia = i0 + 16 * u + g, ib = ia + 8;
-    const int la = kMode == 1 ? sample_lg(ia, st) : ia, lb = kMode == 1 ? sample_lg(ib, st) : ib;
+    const int la = kMode == 1 ? sample_lg(ia, st) : kMode == 3 ? ns_lg(ia, st) : ia;
+    const int lb = kMode == 1 ? sample_lg(ib, st) : kMode == 3 ? ns_lg(ib, st) : ib;
     uint4 v0 = make_uint4(0, 0, 0, 0), v1 = v0, v2 = v0, v3 = v0;
     float sa = 0.f, sb = 0.f;
     if (ia < imax) {
@@ -103,7 +109,7 @@ __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q
     const int r = tr0 + min(rr, tn - 1);
     wv[0] = __ldg(reinterpret_cast<const float2*>(wq + r * kIdxHeads + 2 * t4));
     wv[1] = __ldg(reinterpret_cast<const float2*>(wq + r * kIdxHeads + 8 + 2 * t4));
-    if (kMode == 2) tq = __ldg(T0 + (r - r0));
+    if (kMode >= 2) tq = __ldg(T0 + (r - r0));
   };
   auto mma = [&](const uint4 (&x)[4], float (&d)[2][2][4]) {
     const uint32_t b0[8] = {x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w};
@@ -158,8 +164,9 @@ __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q
       const bool keep = ok && key64(kv, gown) >= tq;
       {  // the previous row's appends
         const int at = __shfl_sync(kFull, pat, 0);
-        const size_t o = prow + at + __popc(pm & lt);
-        const uint32_t sel = pm >> lane & 1;
+        const int oi = at + __popc(pm & lt);
+        const size_t o = prow + oi;
+        const uint32_t sel = (pm >> lane & 1) & (!kCap || oi < cand_ld ? 1u : 0u);
         asm volatile("{\n.reg .pred p;\nsetp.ne.u32 p, %0, 0;\n@p st.global.u32 [%1], %2;\n@p st.global.u32 [%3], %4;\n}\n"
                      ::"r"(sel), "l"(ck + o), "r"(pk), "l"(cg + o), "r"(gown) : "memory");
       }
@@ -191,10 +198,11 @@ __global__ void __launch_bounds__(256, 2) k_score3(const uint8_t* __restrict__ q
     ldw(rr + 3, w1, t01);
   }
   if (rr < tn) epi(rr, d0, w0, t00);
-  if (kMode == 2) {
+  if (kMode >= 2) {
     const int at = __shfl_sync(kFull, pat, 0);
-    if (pm >> lane & 1) {
-      const size_t o = prow + at + __popc(pm & lt);
+    const int oi = at + __popc(pm & lt);
+    if ((pm >> lane & 1) && (!kCap || oi < cand_ld)) {
+      const size_t o = prow + oi;
       ck[o] = pk, cg[o] = gown;
     }
   }

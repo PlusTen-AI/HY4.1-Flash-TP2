@@ -1,0 +1,556 @@
+{
+ "format": "Hy4.1 hy_v4 (<tool_calls> / <tool_call>NAME<arg_key>k</arg_key><arg_value>v</arg_value>…)",
+ "end": "<｜hy_end:opensource｜>",
+ "about": "The reply parser's cases (server/usecases.py runs them; a new case is one more object).",
+ "std_skip": {
+  "std-undeclared-name": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:364 — the official parser passes an undeclared name (warning only); case undeclared-name",
+  "std-undeclared-name-beside-declared": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:364 — passed, as above",
+  "std-eos-inside-call": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:652-660, 750-757 — official: a call left open at the end token returns the block as content text (no broken call runs); case wrapper-unclosed-at-end",
+  "std-schema-broken": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:740-757 — the argument typing raises on a non-string \"type\" (_normalize_type), the official extractor's except Exception returns the reply as content text; the request still runs"
+ },
+ "cases": [
+  {
+   "id": "basic",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py _extract_tool_calls_strict (652-713)",
+   "what": "thinking, then one call with a string and an integer",
+   "tools": [
+    {
+     "name": "terminal",
+     "params": {
+      "command": "string",
+      "timeout": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "Let me look.",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>terminal<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls -la</arg_value:opensource><arg_key:opensource>timeout</arg_key:opensource><arg_value:opensource>30</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "terminal",
+      "arguments": {
+       "command": "ls -la",
+       "timeout": 30
+      }
+     }
+    ],
+    "reasoning": "Let me look.",
+    "content": ""
+   },
+   "why": "the official strict extractor; values typed by the schema (_parse_value)"
+  },
+  {
+   "id": "parallel",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py",
+   "what": "two calls in one block, text before it",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "Checking both.",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource></tool_call:opensource>",
+    "\n",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Oslo</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "days": 3
+      }
+     },
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Oslo",
+       "days": 1
+      }
+     }
+    ],
+    "content": "Checking both."
+   },
+   "why": "text between calls is not checked; the content before the block stays"
+  },
+  {
+   "id": "bare-call",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py extract_tool_calls (715-757): a bare <tool_call> gets the envelope",
+   "what": "the model writes <tool_call> without <tool_calls> and ends",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "days": 2
+      }
+     }
+    ],
+    "content": ""
+   },
+   "why": "vLLM recovers the outer envelope of a bare call"
+  },
+  {
+   "id": "wrapper-unclosed-at-end",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:658-660 (Malformed tool block wrapper) → :750-757 raw content",
+   "what": "<tool_calls> and a closed call, then the end token without </tool_calls>",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": [
+     "get_weather",
+     "Rome"
+    ]
+   },
+   "why": "official: the whole block returned as content text (no broken call runs)"
+  },
+  {
+   "id": "text-between-args",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:697-699 (Unparsed argument payload remains)",
+   "what": "stray text between two arguments of a call",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource>oops<arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": [
+     "oops",
+     "Rome"
+    ]
+   },
+   "why": "official strict: malformed → raw content"
+  },
+  {
+   "id": "empty-name",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:688-689 (Empty function name)",
+   "what": "a call without a name",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource><tool_call:opensource>  <arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "Rome"
+   },
+   "why": "official strict: malformed → raw content"
+  },
+  {
+   "id": "no-args",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:680-682 (no <arg_key>: the body is the name)",
+   "what": "a call with no arguments",
+   "tools": [
+    {
+     "name": "now",
+     "params": {}
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource><tool_call:opensource>now</tool_call:opensource></tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "now",
+      "arguments": {}
+     }
+    ]
+   },
+   "why": "the official extractor"
+  },
+  {
+   "id": "text-after-block-dropped",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:743 (content = model_output[:start])",
+   "what": "the model writes text after </tool_calls>",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>",
+    "Done!"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "days": 2
+      }
+     }
+    ],
+    "content": "",
+    "content_not_has": "Done"
+   },
+   "why": "vLLM keeps only the content before the block"
+  },
+  {
+   "id": "tags-without-tools",
+   "src": "tokenizer.json: the tool tags are not special (vLLM's decoding keeps them as text)",
+   "what": "no tools offered, the model writes a call",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "x",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource></tool_call:opensource>"
+   ],
+   "expect": {
+    "calls": [],
+    "content_has": "<tool_call:opensource>get_weather"
+   },
+   "why": "no tool parser without tools: text"
+  },
+  {
+   "id": "tool-choice-none",
+   "src": "common frame (BlockParser suppress)",
+   "what": "tool_choice none, the model calls anyway",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "tool_choice": "none",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "Hi. ",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Hi. "
+   },
+   "why": "the common rule: the block dropped"
+  },
+  {
+   "id": "call-inside-thinking",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py runs on the content only (the reasoning parser splits first)",
+   "what": "a call written before </think>",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "plan ",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>",
+    " more",
+    "</think:opensource>",
+    "answer"
+   ],
+   "expect": {
+    "calls": [],
+    "reasoning_has": "get_weather",
+    "content": "answer"
+   },
+   "why": "vLLM: reasoning text"
+  },
+  {
+   "id": "bpe-tag-in-value",
+   "src": "toolstd rule 6",
+   "what": "a value holds </arg_value:opensource> spelled as text",
+   "tools": [
+    {
+     "name": "write_file",
+     "params": {
+      "path": "string",
+      "content": "string"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>",
+    {
+     "bpe": "x </arg_value:opensource> y"
+    },
+    "</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "write_file",
+      "arguments": {
+       "path": "a.md",
+       "content": "x </arg_value:opensource> y"
+      }
+     }
+    ]
+   },
+   "why": "a tag counts only as its token id"
+  },
+  {
+   "id": "length-in-first-call",
+   "src": "the engines' truncated-call rule",
+   "what": "max_tokens inside the only call",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "Let me check. ",
+    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Ro"
+   ],
+   "expect": {
+    "calls": [],
+    "content": "Let me check. ",
+    "warn_has": "cut by max_tokens"
+   },
+   "why": "ours: no call, no tag text, the text before kept"
+  },
+  {
+   "id": "length-in-second-call",
+   "src": "the engines' truncated-call rule",
+   "what": "max_tokens inside the second call",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>ci"
+   ],
+   "expect": {
+    "calls": [],
+    "content": ""
+   },
+   "why": "ours: every call of the reply dropped (the closed first one too)"
+  },
+  {
+   "id": "length-after-calls-closed",
+   "src": "toolstd rule 2",
+   "what": "max_tokens after the last </tool_call>, before </tool_calls>",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "finish": "length",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "days": 2
+      }
+     }
+    ]
+   },
+   "why": "nothing cut inside a call: the calls stand"
+  },
+  {
+   "id": "one-call-stop",
+   "src": "app.py stop_tok (parallel_tool_calls false: the reply ends at the first </tool_call>)",
+   "what": "parallel_tool_calls false: the scheduler stops at </tool_call>",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "parallel": false,
+   "end": "",
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "days": 2
+      }
+     }
+    ]
+   },
+   "why": "the stop closes the block"
+  },
+  {
+   "id": "undeclared-name",
+   "src": "vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py:364 (No tool named: warned, the call kept)",
+   "what": "a call to a tool the request does not offer",
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "ok",
+    "</think:opensource>",
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>send_mail<arg_key:opensource>to</arg_key:opensource><arg_value:opensource>a@b.c</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "send_mail",
+      "arguments": {
+       "to": "a@b.c"
+      }
+     }
+    ],
+    "warn_has": "does not declare"
+   },
+   "why": "official: vLLM's hy_v4 does not check names"
+  },
+  {
+   "id": "no-think-call",
+   "src": "template no_think + vLLM c5b74da vllm/tool_parsers/hy_v4_tool_parser.py",
+   "what": "thinking off, the model calls",
+   "thinking": false,
+   "tools": [
+    {
+     "name": "get_weather",
+     "params": {
+      "city": "string",
+      "days": "integer"
+     }
+    }
+   ],
+   "reply": [
+    "<tool_calls:opensource>",
+    "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Rome</arg_value:opensource><arg_key:opensource>days</arg_key:opensource><arg_value:opensource>2</arg_value:opensource></tool_call:opensource>",
+    "</tool_calls:opensource>"
+   ],
+   "expect": {
+    "calls": [
+     {
+      "name": "get_weather",
+      "arguments": {
+       "city": "Rome",
+       "days": 2
+      }
+     }
+    ]
+   },
+   "why": "the off form, parsed"
+  }
+ ]
+}

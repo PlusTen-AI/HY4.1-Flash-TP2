@@ -1,37 +1,36 @@
-HY4-Flash-TP2 (the Plus engine for Hy4 flash)
+HY4.1-Flash-TP2 (the Plus engine for Hy4.1 flash)
 Copyright 2026 PlusTen-AI
 
 Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "Tencent Hy License" below.
 
 Tencent Hy License 1.0 (server/proto/LICENSE.Tencent-Hy, a copy of the checkpoint's LICENSE):
-  server/proto/chat_template.jinja — from the checkpoint tencent/Hy4-flash @ 1e3e400, unchanged except one
+  server/proto/chat_template.jinja — from the checkpoint tencent/Hy4.1-flash-INT4 @ 511b3709, unchanged except one
   leading comment line naming its license. Copyright Tencent. The license's terms apply to it.
 
 This product includes code ported from or written after:
-  ExLlamaV3 (https://github.com/turboderp-org/exllamav3, dev @ 2d79ab5), MIT License, Copyright (c) 2025 Turboderp —
-    the EXL3 format and its decode: tools/ref/exl3_ref.py, engine/src/kernels/expert/fmt_exl3.cuh, and the tiling of
-    engine/src/kernels/exl3/exl3_tiled.cuh, p320_pf.cuh, p510_pf2.cuh (each file says so).
-  TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — EXL3 kernels on GB10: the structure of
-    engine/src/kernels/exl3/exl3.cu, exl3_tiled.cuh, p320_pf.cuh, p510_pf2.cuh, engine/src/kernels/expert/fmt_exl3.cuh
-    (lane form, rotation) and engine/src/kernels/moe/moe.cu (each file says so).
   DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
     zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
     (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
     written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
-    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10 (the
-    finding, no code).
-  vLLM (https://github.com/vllm-project/vllm @ c58be70), Apache-2.0, Copyright contributors to the vLLM project —
-    server/proto/tool_args.py (the argument typing of vllm/tool_parsers/hy_v4_tool_parser.py), the IndexPool
-    Triton kernels copied verbatim into engine/tests/test_indexpool.py (hy_v4_flash/nvidia/indexpool_ops.py), and
-    files that say so.
+    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10, the MMA
+    fragment layout of engine/src/kernels/gemm/gemm_prim.cuh and the prefill tile of gemm_e8_pf.cuh Pico's
+    measurements and design on GB10 (the findings, no code).
+  vLLM (https://github.com/vllm-project/vllm @ c5b74da), Apache-2.0, Copyright contributors to the vLLM project —
+    server/proto/tool_args.py (the argument typing of vllm/tool_parsers/hy_v4_tool_parser.py), the reasoning / tool-call
+    parser ported to server/chat_model.py (hy_v4), the image processing of server/media.py (smart_resize,
+    placeholder expansion, M-RoPE positions of vllm/transformers_utils/processors/hy_v4.py and
+    vllm/models/hy_v4/common/vl_model.py; Copyright 2025 The HunYuan team), and files that say so.
+  Humming (https://github.com/vllm-project/humming @ 4d4bbbf, 0.1.21.post1), Apache-2.0 — the INT4 W4A8 expert arithmetic
+    that vLLM calls (stage order, fp32 group sums, FP8 activation scales), written anew after it, no code copied:
+    engine/src/kernels/expert/fmt_int4_a8.cuh.
+  DeepGEMM (https://github.com/deepseek-ai/DeepGEMM), MIT License, Copyright (c) 2025 DeepSeek — the block-FP8 scale
+    rule vLLM's path applies (power-of-two block and activation scales, re-rounded at load), written anew after vLLM's
+    use of it, no code copied: engine/src/kernels/gemm (gemm_upload kGemmFp8e8Rq).
 
-The model's math (docs/model.md) and the reference forwards (tools/ref/hy4_ref.py, tools/ref/dfly_ref.py) are written
-from vLLM @ c58be70 (vllm/models/hy_v4_flash, vllm/models/hy_v4), cross-checked with transformers PR #50903 @ eb1d5db
-and SGLang @ 69de3ef (all Apache-2.0).
+The model's math (docs/model.md) and the reference forwards (tools/ref/hy41_ref.py, dfly21_ref.py, vision_ref.py) are
+written from vLLM @ c5b74da (vllm/models/hy_v4_flash, vllm/models/hy_v4; Hy4.1 = PR #77374, Apache-2.0) and
+Humming @ 4d4bbbf, cross-checked with SGLang @ ec48e9e and transformers PR #50903 @ aac86b4 (Apache-2.0).
 
 Not part of this repository (fetched by ./start.sh download, each under its own license):
-  the model weights — tencent/Hy4-flash (Tencent Hy License 1.0), quantized to EXL3 as turboderp/Hy4-flash-exl3
-    (branches sc_4.00bpw @ f4b66a8, sc_3.50bpw @ 9e0b1ad, sc_3.00bpw @ 62e2c72);
-  the DFly draft head (patches.draft_head) — draft-head-lm_head-k4.safetensors of
-    0xBakeer/TandemLLM-Hy4-flash-DFly2-B6-EXL3-3.0 @ 67e4c39, an EXL3 4-bit copy of tencent/Hy4-flash's lm_head
-    (Tencent Hy License 1.0; that repository's LICENSE and NOTICE are fetched beside it).
+  the model weights — tencent/Hy4.1-flash-INT4 @ 511b3709 (Tencent Hy License 1.0), the DFly2.1 drafter and the
+    vision tower inside it.

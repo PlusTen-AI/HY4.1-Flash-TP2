@@ -1,9 +1,9 @@
-# hy4-plus image — builds and runs the C++/CUDA engine and its server on GB10 (sm_121a).
+# hy41-plus image — builds and runs the C++/CUDA engine and its server on GB10 (sm_121a).
 # Base (local, nothing pulled): NGC PyTorch 26.07 = CUDA 13.3 · cmake 3.31 · ninja · gcc 13 · NCCL · ibverbs/mlx5 ·
 # nsys/ncu · torch/numpy/safetensors (the reference forward of the correctness gate) · CuTe DSL.
-# Tag = hy4-plus:<first 8 of this file's sha256>; a changed file is a new tag, old tags are never overwritten.
+# Tag = hy41-plus:<first 8 of this file's sha256>; a changed file is a new tag, old tags are never overwritten.
 FROM nvcr.io/nvidia/pytorch:26.07-py3
-LABEL project=hy4-flash
+LABEL project=hy41-plus
 ENV CUDAARCHS=121a \
     TORCH_CUDA_ARCH_LIST=12.1a \
     PIP_NO_CACHE_DIR=1 \

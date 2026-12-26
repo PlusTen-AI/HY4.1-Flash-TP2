@@ -11,6 +11,12 @@
 // scratch copies / the all-reduce — the same bytes and sums. Bootstrap: a rendezvous with rank 0 (rank 0 listens on
 // every address at <port>, a worker connects to its <head_ip> — the head's address it reaches), then the ring's own
 // with the neighbours on their cables (port + 1). Sums: fp32 in rank order, one rounding (core/transport.h).
+// World 1 (one GPU, cluster.world 1): no NCCL, no transport, no bootstrap (head_ip and port unused) — every collective
+// is this rank's own part: the all-reduces, reduce-scatter and barrier leave the buffer as it is (the sum of one
+// partial; no rounding added), the gathers / row exchange / all_to_all copy this rank's part to its place (nothing when
+// it is there already: src = dst + off, the same leading dimension), all_reduce_add_norm is add_rmsnorm on the partial
+// rows, the flat all-gathers a copy when send ≠ recv. No ticket is ever outstanding (*_async runs on s and returns −1),
+// post_dst / zc_ready / zc_ok are false, rdma() false. The patches of the transport (P001 …) change nothing at world 1.
 //
 // P075 ar_lanes — asynchronous collectives: *_async issues the collective on the comm stream (highest priority, so its
 // short kernels get SMs as soon as compute CTAs retire) after the work queued on s so far and returns a ticket;
@@ -23,6 +29,9 @@
 // [r·n, (r+1)·n) ends as the all-reduce would leave it (world 2: the same bf16(float(a) + float(b)) of the same two
 // values — RDMA: rdma_ar's add with the peer's half as the source; NCCL: an all-reduce of every part). World 2: the
 // peer's half is left as sent (this rank's partial); world > 2: the other parts are unspecified.
+// P905 sp_rs32 — reduce_scatter_f32: the same on the fp32 path (buf [world·n] fp32; rank r's part as all_reduce_f32
+// leaves it — the same fp32 adds: world 2 RDMA rdma_ar's fp32 add with the peer's half as the source, NCCL / the ring
+// the all-reduce of every part). No patch is read here: a caller picks the call (core/program PColl::rs32).
 //
 // P707 zc_a2a — zero-copy puts (rdma_ar.h): zc_alloc gives NIC-registered activation memory (nullptr without the RDMA
 // transport or if either rank cannot register it: then the caller keeps cudaMalloc memory); put / put_async move byte
@@ -33,9 +42,11 @@
 // P710 sp_xchg — exchange_rows: all_gather_rows' pieces over rows [M] cut in world parts of ⌈M / world⌉ rows (the
 // rows a rank owns under sequence parallel: Lanes::part) — a rank receives the other ranks' pieces of its own part's
 // rows only: those rows end as the all-gather leaves them, its other rows are not written. World > 2: the ring's
-// reduce-scatter post, placed (kernels/comm/ring.h: a third of the gather's bytes on a link); world 2, or pieces the
-// ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is read here:
-// a caller picks the call (core/program PColl::xchg).
+// reduce-scatter post, placed (kernels/comm/ring.h: a third of the gather's bytes on a link); world 2 over RDMA (P076 or
+// P716): the pair's exchange (kernels/comm/rdma_ar.h RdmaAR::exchange_rows — half the gather's bytes on the link; this
+// rank's own slot written in every row, the peer's in its own part's rows, +1 row on rank 1 when M is odd); NCCL, or
+// pieces the ring's gather would not take as they are: the all-gather itself (every row — a superset). No patch is
+// read here: a caller picks the call (core/program PColl::xchg; an engine that names no patch there calls none).
 //
 // P714 comm2 — two channels (Comm(…, channels 2), world > 2; the model's patch picks it): a second ring (its own
 // region, QPs, sequence numbers, proxy core and comm stream; staging min(8 MiB, the first's), XX_RING2_STAGING_MB) carries
@@ -57,7 +68,7 @@
 // to XX_COMM_TRACE_FILE.rank<r> (TSV; events pre-created at start when that is set).
 //
 // XX_COMM_CALLS=<path> (diagnostics, read at start): every collective call as one line of <path>.rank<r>, written as
-// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R G E X H Z, T all_to_all, N
+// it is issued (line-buffered: complete up to a hang) — call number, kind (A F R S G E X H Z, T all_to_all, N
 // all_reduce_add_norm; lowercase asynchronous),
 // bytes, "c" while the stream is being captured (a graph's replays are not lines), the caller (symbol + offset, else
 // module + offset). Every rank must write the same lines but for the callers' addresses: diff the ranks' files to find
@@ -97,13 +108,14 @@ class Comm {
   // XX_RDMA_STAGING_MB overrides either
   // channels (P714, world > 2; the caller's patch — core reads no patch for it): 2 = a second ring for the gathers
   // (comm.h above); 1: one ring, as before
-  explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);
+  explicit Comm(const Topo& t, size_t staging = 0, int channels = 1);  // t.world 1: one GPU (above), 2: the pair, > 2: the ring
   Comm(int rank, const std::string& head_ip, int port, size_t staging = 0);  // world 2 (Topo{2, rank, head_ip, port})
   ~Comm();
   int rank() const { return rank_; }
   int world() const { return world_; }
   void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);                     // in place, sum
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s);                 // P261 (above): n per part
+  void reduce_scatter_f32(float* buf, size_t n, cudaStream_t s);                 // P905 (above): n per part
   void all_gather_bf16(const bf16* send, bf16* recv, size_t n_per_rank, cudaStream_t s);
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s);
   void all_gather_f32(const float* send, float* recv, size_t n_per_rank, cudaStream_t s);  // recv = [rank0 | … ]
@@ -127,6 +139,7 @@ class Comm {
   int all_reduce_bf16_async(bf16* buf, size_t n, cudaStream_t s);
   int all_reduce_f32_async(float* buf, size_t n, cudaStream_t s);
   int reduce_scatter_bf16_async(bf16* buf, size_t n, cudaStream_t s);
+  int reduce_scatter_f32_async(float* buf, size_t n, cudaStream_t s);
   int all_gather_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);  // (RDMA: rdma_ar's bg path)
   int exchange_rows_async(const AgPiece* p, int np, int M, cudaStream_t s);    // P710
   int all_to_all_async(const A2aPiece* p, int np, int M, cudaStream_t s);     // (bg: few CTAs beside compute)
@@ -139,6 +152,8 @@ class Comm {
   void join(int ticket, cudaStream_t s);
   void mark(const char* what, int i, cudaStream_t s);  // XX_COMM_TRACE (above); `what` a string literal
   bool rdma() const { return bool(rd_); }
+  // the stall watch (another thread): the transport's call counts (Transport::stall_state; empty: NCCL only)
+  std::string stall_state() const { return rd_ ? rd_->stall_state() : std::string(); }
   Transport* transport() const { return rd_.get(); }
   int channels() const { return rd2_ ? 2 : 1; }  // P714
   void route(int n);  // P714 tests (every rank alike, nothing outstanding): 1 = every call on channel 0 (as one ring), 2 = gathers on 1
@@ -156,12 +171,14 @@ class Comm {
   void ar_bf16(bf16* buf, size_t n, cudaStream_t s);
   void ar_f32(float* buf, size_t n, cudaStream_t s);
   void rs_bf16(bf16* buf, size_t n, cudaStream_t s);
+  void rs_f32(float* buf, size_t n, cudaStream_t s);
   void ag_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false);
   void xg_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // P710: the ring's exchange, else ag_rows
   void a2a(const A2aPiece* p, int np, int M, cudaStream_t s, bool bg);
   void ar_norm(const ArNorm& a, cudaStream_t s);
   void ag_flat(const void* send, void* recv, size_t bytes, ncclDataType_t t, size_t n, cudaStream_t s);
   void ring_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg);  // world > 2 (comm.cc)
+  void own_rows(const AgPiece* p, int np, int M, cudaStream_t s);              // world 1: this rank's part placed
   void rendezvous(const std::string& head_ip, int port);                        // world > 2 bootstrap
   bool use_rdma() const;
   int rank_, world_ = 2;
@@ -180,7 +197,8 @@ class Comm {
   size_t scratch_bytes_ = 0;
   std::vector<void*> scratch_old_;  // outgrown scratch buffers, freed at close: a captured graph keeps its address
   void* scratch(size_t need);       // scratch_ of at least need bytes (grown, never freed while open)
-  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, G gather, E row exchange
+  // XX_COMM_TRACE (above): records {kind (A all-reduce, F fp32 all-reduce, R reduce-scatter, S fp32 reduce-scatter,
+  // G gather, E row exchange
   // (bytes: the gather's it stands for), Z put; J join; M mark),
   // label, bytes / ticket / mark number, events}
   struct Trace {

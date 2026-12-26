@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Ported from vLLM @ c58be70, vllm/tool_parsers/hy_v4_tool_parser.py:141-520 (Copyright contributors to the vLLM
 # project, Apache-2.0): the argument-value typing of the hy_v4 tool parser, unchanged except that its warnings
-# (unresolvable / cyclic $ref, unknown tool) are not logged. ToolSchema = {"name", "parameters"} of a request tool.
+# (unresolvable / cyclic $ref, unknown tool) are not logged. Still the same code at vLLM @ c5b74da (Hy4.1: 141-526). ToolSchema = {"name", "parameters"} of a request tool.
 """Tool-call argument values (the model writes every value as text) → typed values by the tool's JSON schema, as
 vLLM's hy_v4 parser types them: null if the schema allows it → bool → int → number → json.loads for other types →
 the raw string → json.loads / ast.literal_eval."""

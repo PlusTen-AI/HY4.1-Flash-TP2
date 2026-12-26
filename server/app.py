@@ -157,9 +157,12 @@ def stop_list(b):
 MEDIA_THREADS = 2
 # MODEL (server/model.py, optional): metrics(sched) → more /metrics lines (the scheduler's counters under the model's
 # own names); a model's own chat_model.Parser may take stream= (whether the reply streams: e.g. a parser that emits
-# tool-call deltas only for a streamed reply, as its reference server does)
+# tool-call deltas only for a streamed reply, as its reference server does), and stops= (the request's stop strings: a
+# parser that holds text back — e.g. a reply's content until its end — lets it out once a stop string is in it, so the
+# stop ends the reply as the tokens come, as streamed)
 METRICS = getattr(model, "metrics", None)
 PARSER_STREAM = "stream" in __import__("inspect").signature(Parser).parameters
+PARSER_STOPS = "stops" in __import__("inspect").signature(Parser).parameters
 BIG_BODY = 8 << 20  # a request body this large (media as data: URLs) is parsed in a thread, off the event loop
 ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundError", 499: "BadRequestError",
             500: "InternalServerError", 503: "ServiceUnavailableError"}
@@ -221,6 +224,14 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
     pred_max = getattr(sched, "pred_max", 0)
     pred_enc = getattr(getattr(chat, "seg", None), "encode_text", None) or getattr(chat, "encode_text", None) or \
         getattr(chat, "encode", None)
+    # MODEL: a force_ids that takes tools= (the request's tools: required's openings, when a call's opening names
+    # its tool)
+    fi = getattr(chat, "force_ids", None)
+    force_tools = fi is not None and "tools" in __import__("inspect").signature(fi).parameters
+    # MODEL (Chat.none_drops_tools, optional, default False): tool_choice "none" renders the prompt without the tools
+    # and parses the reply as one without tools offered (e.g. Muse Glimmer: its official server, and SGLang); False:
+    # vLLM's — the tools rendered, a call the reply writes dropped
+    none_drops = bool(getattr(chat, "none_drops_tools", False))
 
     async def off(fn, *a, **kw):
         """fn(*a, **kw) in the prep thread; the event loop serves the other requests meanwhile (the tokenizer lets go
@@ -555,7 +566,10 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             b = await parse(await req.body())
             if "messages" in b:
                 thinking, level = thinking_mode(b)
-                rd = await off(chat.render, normalize_messages(b["messages"]), normalize_tools(b.get("tools")), thinking,
+                tl = normalize_tools(b.get("tools"))
+                if none_drops and b.get("tool_choice") == "none":
+                    tl = None
+                rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking,
                                level, b.get("chat_template_kwargs"),
                                add_generation_prompt=b.get("add_generation_prompt", True))
                 ids = await encode(rd)
@@ -592,6 +606,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             thinking, level = thinking_mode(b)
             tl = normalize_tools(b.get("tools"))
             tc, named = tool_choice(b, tl)
+            if none_drops and tc == "none":
+                tl = None  # (the tools neither rendered nor parsed)
             kw = chat.template_kwargs(b)  # chat_template_kwargs + the model's options from other fields (chat_model)
             one_call = bool(tl) and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False)
             rd = await off(chat.render, normalize_messages(b["messages"]), tl, thinking, level, kw)
@@ -604,9 +620,37 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             # after the thinking) — here the call's opening tokens are forced there: required: <tool_calls><tool_call>;
             # named: and the name, as the template writes it (MODEL: a template without a parallel_tool_calls switch: one
             # call is enforced by the stop at </tool_call>)
-            force = chat.force_ids(named) if tc == "named" else chat.force_ids() if tc == "required" else None
+            force = chat.force_ids(named) if tc == "named" else (
+                chat.force_ids(tools=tl) if force_tools else chat.force_ids()) if tc == "required" else None
+            fsel = None
+            if force and isinstance(force[0], (list, tuple)):
+                # MODEL: openings to choose from (e.g. required where a call's opening names its tool: one a tool) —
+                # their common tokens (at least one) are forced, the reply draws the rest among them (Req.fsel)
+                alts = [list(a) for a in force]
+                n = 0
+                while all(len(a) > n for a in alts) and all(a[n] == alts[0][n] for a in alts):
+                    n += 1
+                force, fsel = alts[0][:n], [a[n:] for a in alts]
             if force and not thinking:
-                prompt = prompt + force
+                cut = getattr(rd, "off", 0)
+                if cut:
+                    # MODEL (Rendered.off): the off form's last prompt tokens, whose place the forced opening takes
+                    # — but not the opening's first tokens the prompt then ends with (its message start)
+                    base = prompt[:len(prompt) - cut]
+                    k = next(k for k in range(min(len(base), len(force)), -1, -1)
+                             if list(base[len(base) - k:]) == list(force[:k]))
+                    force = force[k:]
+                    p2 = list(base) + force
+                    if hasattr(prompt, "media"):  # (chat.Prompt: its media plan stays — the cut is after its rows)
+                        p2 = type(prompt)(p2)
+                        p2.media = prompt.media
+                    prompt, n_prompt = p2, len(base)
+                else:
+                    prompt = prompt + force
+            # P146: the prompt's last tokens a next turn renders otherwise (MODEL: Rendered.tail, e.g. m5n's thinking-off
+            # [THINK][/THINK]; the forced call opening after it) — the prompt-end checkpoint goes before them
+            back = getattr(rd, "tail", 0)
+            back += len(force) if back and force and not thinking else 0
             # thinking budget: vLLM's thinking_token_budget (also thinking_budget); 0 = answer at once; else the setting
             budget = next((b[k] for k in ("thinking_token_budget", "thinking_budget") if b.get(k) is not None), None)
             if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0):
@@ -614,20 +658,28 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
                                  "thinking_token_budget", budget)
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
-            extra = {"th": th, "n_prompt": n_prompt, "arr": arr}
+            extra = {"th": th, "n_prompt": n_prompt, "arr": arr, **({"ck_back": back} if back else {})}
+            if getattr(rd, "no_think", False):
+                # MODEL (Rendered.no_think): thinking off as a reply that writes its own header (e.g. a call's, whose
+                # recipient is the tool) — no thinking in it: budget 0, and a thinking header later in the reply too
+                # becomes the answer's (think_answer), as once the server closed the thinking
+                budget, extra["forced"] = 0, "off"
             pt = pred_texts(b.get("prediction")) if pred_max else []
             if pt:  # decode.prediction: a copy source beside the history (never prompt text: no cache key changes)
                 pr = await off(pred_of, pred_enc, pt, pred_max)
                 if pr is not None:
                     extra["pred"] = pr
-            if force:
-                extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
-                if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
+            if force or fsel:
+                extra["force"], extra["prefix_out"] = (None, force or None) if not thinking else (force, None)
+                if fsel:
+                    extra["fsel"] = fsel
+                elif guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
                     extra["gm"] = await off(guide.matcher, tl, named, one_call, force)
             elif guide is not None and tc == "auto" and tl:  # P808: each call the model opens, under the call grammar
                 extra["gm_arm"] = await off(guide.arm, tl)
             if tl and tc != "none" and (tc == "named" or b.get("parallel_tool_calls") is False):
                 extra["stop_tok"] = chat.call_end  # one tool block, then the reply ends
+                extra["one_call"] = True  # (header mode — chat.think_open a sequence: the forced call's message end)
             r, q = submit(prompt, b, "chat", thinking, budget, **extra)
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
@@ -644,7 +696,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None, v
             returned); the last len−1 characters of reasoning / content wait — a stop may span pieces."""
             n, started = 0, False
             par = Parser(chat, thinking, tl, tc == "none", max_calls=1 if one_call else None,
-                         **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}))
+                         **({"stream": bool(b.get("stream"))} if PARSER_STREAM else {}),
+                         **({"stops": tuple(stops)} if PARSER_STOPS else {}))
             hold = max(len(s) for s in stops) - 1 if stops else 0
             held = {"reasoning": "", "content": ""}
             async for t, f in tokens(r, q, req):

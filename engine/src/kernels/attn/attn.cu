@@ -9,10 +9,13 @@
 #include "core/log.h"
 #include "kernels/latent/dec.cuh"  // the chunk-fold skeleton (P2026)
 #include "kernels/latent/pf.cuh"   // the one-pass skeleton (P2025)
+#include "kernels/latent/pfp.cuh"  // its persistent grid (P2037)
+#include "kernels/gemm/gemm_act.cuh"  // the e8b act quant rule (attn_out_q: gk::act_scale_e8, gk::quant_e4m3)
+#include "kernels/expert/fmt_int4_a8.cuh"  // the INT4 W4A8 per-token act rule (attn_prep_q8: act_tok's ops)
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
 
-namespace hy4 {
+namespace hy41 {
 namespace {
 
 // ---- device helpers (kernels/latent: the primitives, the fold / final formulas with natural exp) ------------------
@@ -35,6 +38,9 @@ using latent::warp_sum;
 
 // vLLM's RoPE table entry (RotaryEmbedding._compute_cos_sin_cache, built on the GPU in fp32, stored bf16):
 // inv_j = 1 / θ^(2j/64) (powf, IEEE division), angle = fl(pos · inv_j), cosf / sinf → bf16
+// the engine's M-RoPE table (consts.h RopeTab; attn_rope_tab): a row's rotary position by frequency (null: its row
+// index — every text row, the base)
+__device__ const RopeTab* g_rope = nullptr;
 __device__ __forceinline__ void rope_cs(int pos, int j, float theta, float& c, float& s) {
   const float inv = __fdiv_rn(1.f, powf(theta, __fmul_rn(float(2 * j), 0.015625f)));
   const float a = __fmul_rn(float(pos), inv);
@@ -87,12 +93,24 @@ __global__ void k_wkvb_prep(const half* __restrict__ kvb, int H, bf16* uk_hi, bf
   }
 }
 
+// P380 dec_pdl and __restrict__: a PDL instance's inputs that an earlier kernel of the step writes (k_prep's cq / kv,
+// k_bmm's x / gate, k_merge2's partials, k_ring_store's krow) are plain pointers. A `const __restrict__` pointer's loads
+// are invariant to the compiler (ld.global.nc), and invariant loads may be scheduled above p380::enter()'s
+// griddepcontrol.wait, i.e. before the predecessor's stores: k_bmm<64, 1, true> (attn_out above 16 rows) did — its
+// first 4 x loads (merge2's o) ahead of the wait in SASS, the drafter's TP2 B 4 race (P3215, 12-26). Weights and
+// the step's row table stay __restrict__ (no kernel of the step writes them).
 // ---- prep: q_a / kv_a norms, k_pe RoPE, cache rows. One CTA (128 threads) per row ------------------------------------
-template <bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int ldcq, const bf16* __restrict__ wq,
-                                              bf16* cqo, int ldo, const bf16* __restrict__ kv, int ldkv,
+// QA (attn_prep_q8): the normed c_q row also quantized by the INT4 W4A8 per-token rule (fmt_int4_a8 act_tok: amax over
+// the row's stored bf16 values, fmax exact in any order; s = tok_scale, codes tok_q2 of value pairs) into q / qs.
+// QE (attn_prep_e8, P4781): the normed c_q row quantized by the e8b act quant (ge8 k_act_quant: per 128 columns — 16
+// threads of 8 — amax by fmaxf, order-free; gk::act_scale_e8(amax, 1e-10); gk::quant_e4m3) into qa / qes (UE8M0 bytes
+// [M][ldqa / 128]): gemm_act_quant(kGemmFp8e8, cq_out)'s bytes
+template <bool PDL = false, bool QA = false, bool QE = false>  // (P380)
+__global__ void __launch_bounds__(128) k_prep(const bf16* cq, int ldcq, const bf16* __restrict__ wq,
+                                              bf16* cqo, int ldo, const bf16* kv, int ldkv,
                                               const bf16* __restrict__ wkv, const AttnRow* __restrict__ rows,
-                                              float theta, AttnCache c, bf16* krow) {
+                                              float theta, AttnCache c, bf16* krow, uint8_t* qa = nullptr,
+                                              int ldqa = 0, float* qas = nullptr, uint8_t* qes = nullptr) {
   if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
   __shared__ float red[2][4];
@@ -133,7 +151,7 @@ __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int l
   if (t < 32) {
     const uint32_t u = *reinterpret_cast<const uint32_t*>(kv + (size_t)r * ldkv + kKvLora + 2 * t);
     float e = bf_lo(u), o = bf_hi(u), cs, sn;
-    rope_cs(rw.pos, t, theta, cs, sn);
+    rope_cs(rope_pos(g_rope, rw.slot, rw.pos, t), t, theta, cs, sn);
     rope_pair(e, o, cs, sn);
     pe = pack2(e, o);
   }
@@ -150,6 +168,11 @@ __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int l
       if (t < 32) *reinterpret_cast<uint32_t*>(d + kKvLora + 2 * t) = pe;
     }
   }
+  if (c.kv && c.ring > 0 && c.prep_ring && rw.pos > rw.pend - c.ring) {  // P2039: k_ring_store's row, now
+    bf16* d = c.kv + ((size_t)rw.slot * c.rows + rw.pos % c.ring) * kKvRow;
+    *reinterpret_cast<uint2*>(d + 4 * t) = lat;
+    if (t < 32) *reinterpret_cast<uint32_t*>(d + kKvLora + 2 * t) = pe;
+  }
   if (cq && cqo) {
     const float tq = __fadd_rn(__fadd_rn(__fadd_rn(red[1][0], red[1][1]), red[1][2]), red[1][3]);
     const float rq = rsqrtf(__fadd_rn(__fdiv_rn(tq, float(kQLora)), kEps));
@@ -160,6 +183,39 @@ __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int l
     for (int i = 0; i < 4; i++)
       o[i] = pack2(__fmul_rn(__fmul_rn(y[2 * i], rq), bf_lo(w[i])), __fmul_rn(__fmul_rn(y[2 * i + 1], rq), bf_hi(w[i])));
     *reinterpret_cast<uint4*>(cqo + (size_t)r * ldo + 8 * t) = make_uint4(o[0], o[1], o[2], o[3]);
+    if constexpr (QE) {  // 16 threads a 128-column group (half a warp)
+      float v[8], am = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; i++) v[2 * i] = bf_lo(o[i]), v[2 * i + 1] = bf_hi(o[i]);
+#pragma unroll
+      for (int i = 0; i < 8; i++) am = fmaxf(am, fabsf(v[i]));
+#pragma unroll
+      for (int x = 1; x < 16; x <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, x));
+      const uint32_t e = gk::act_scale_e8(am, 1e-10f);
+      uint32_t c0 = 0, c1 = 0;
+#pragma unroll
+      for (int i = 0; i < 4; i++) c0 |= gk::quant_e4m3(v[i], e) << (8 * i), c1 |= gk::quant_e4m3(v[4 + i], e) << (8 * i);
+      *reinterpret_cast<uint2*>(qa + (size_t)r * ldqa + 8 * t) = make_uint2(c0, c1);
+      if ((t & 15) == 0) qes[(size_t)r * (ldqa / 128) + (t >> 4)] = uint8_t(e);
+    }
+    if constexpr (QA) {  // (cq, cqo: the same for every thread of the CTA — the barrier below is uniform)
+      namespace x4 = expert::int4a8;
+      float v[8], am = 0.f;
+#pragma unroll
+      for (int i = 0; i < 4; i++) v[2 * i] = bf_lo(o[i]), v[2 * i + 1] = bf_hi(o[i]);
+#pragma unroll
+      for (int i = 0; i < 8; i++) am = fmaxf(am, fabsf(v[i]));
+      am = gk::warp_max(am);
+      __shared__ float rm[4];
+      if (lane == 0) rm[warp] = am;
+      __syncthreads();
+      const float m = fmaxf(fmaxf(fmaxf(fmaxf(0.f, rm[0]), rm[1]), rm[2]), rm[3]);
+      const float sc = x4::tok_scale(m), mu = x4::tok_mult(sc);
+      const uint32_t c0 = x4::tok_q2(v[0], v[1], mu) | x4::tok_q2(v[2], v[3], mu) << 16;
+      const uint32_t c1 = x4::tok_q2(v[4], v[5], mu) | x4::tok_q2(v[6], v[7], mu) << 16;
+      *reinterpret_cast<uint2*>(qa + (size_t)r * ldqa + 8 * t) = make_uint2(c0, c1);
+      if (t == 0) qas[r] = sc;
+    }
   }
 }
 
@@ -169,9 +225,9 @@ __global__ void __launch_bounds__(128) k_prep(const bf16* __restrict__ cq, int l
 // EPI 0 (W_UK): bf16 out; block y = N/64 is the q_pe RoPE of the CTA's rows (x + 192 → y + 512).
 // EPI 1 (W_UV): bf16(bf16(acc) · sigmoid(gate)), gate laid out like y.
 template <int MT, int EPI, bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm, long xh, const bf16* __restrict__ whi,
+__global__ void __launch_bounds__(128) k_bmm(const bf16* x, long xm, long xh, const bf16* __restrict__ whi,
                                              const bf16* __restrict__ wlo, int N, int K, int M, bf16* y, long ym,
-                                             long yh, const bf16* __restrict__ gate, long gm,
+                                             long yh, const bf16* gate, long gm,
                                              const AttnRow* __restrict__ rows, float theta) {
   if constexpr (PDL) p380::enter();
   const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -181,7 +237,7 @@ __global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm
       if (m >= M) break;
       const uint32_t u = *reinterpret_cast<const uint32_t*>(x + m * xm + h * xh + kNope + 2 * j);
       float e = bf_lo(u), o = bf_hi(u), cs, sn;
-      rope_cs(rows[m].pos, j, theta, cs, sn);
+      rope_cs(rope_pos(g_rope, rows[m].slot, rows[m].pos, j), j, theta, cs, sn);
       rope_pair(e, o, cs, sn);
       *reinterpret_cast<uint32_t*>(y + m * ym + h * yh + kKvLora + 2 * j) = pack2(e, o);
     }
@@ -270,6 +326,467 @@ __global__ void __launch_bounds__(128) k_bmm(const bf16* __restrict__ x, long xm
         *reinterpret_cast<uint32_t*>(y + m * ym + h * yh + n) = pack2(v0, v1);
       }
     }
+}
+
+// ---- attn_out_merge (P2041 attn_out_mg): k_merge2 folded into k_bmm<MT, 1>'s A loads -------------------------------
+// k_bmm<MT, 1>'s grid, tiles, MMAs and epilogue (no W_UV lo); the A element (row m, head h, dim k) is k_merge2's
+// output: final_o(fold_o(fold_o(0, pa, f0), pb, f1), a, den) rounded to bf16 (pack2), with f0 / f1 / a / den of
+// (m, h) as k_merge2 computes them (empty → fold A → fold B, final with sink[h]) — the same o bits in the tile.
+template <int MT, bool PDL = false>  // (P380)
+__global__ void __launch_bounds__(128) k_out_mg(const float* pa, const float* pb, const float* __restrict__ sink,
+                                                const bf16* __restrict__ whi, int M, bf16* y, long ym,
+                                                const bf16* gate, long gm) {
+  constexpr int N = kVDim, K = kKvLora, NH = 16;  // (one 16-head set: its partials [16 heads o | m | l])
+  if constexpr (PDL) p380::enter();
+  const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  __shared__ __align__(16) bf16 sa[MT][72];
+  __shared__ __align__(16) bf16 sb[64][72];
+  __shared__ Fold fd[2][MT];
+  __shared__ float fin[2][MT];
+  for (int i = tid; i < MT; i += 128) {
+    const int m = m0 + i;
+    if (m < M) {
+      const float* A = pa + (size_t)m * kAttnSlab;
+      const float* B = pb + (size_t)m * kAttnSlab;
+      float mm = -INFINITY, ll = 0.f;
+      fd[0][i] = fold_ml(mm, ll, A[NH * kKvLora + h], A[NH * kKvLora + NH + h]);
+      fd[1][i] = fold_ml(mm, ll, B[NH * kKvLora + h], B[NH * kKvLora + NH + h]);
+      final_ml(mm, ll, sink[h], fin[0][i], fin[1][i]);
+    }
+  }
+  __syncthreads();
+  const int n0 = blockIdx.y * 64;
+  constexpr int NA = MT * 8 / 128;  // 8-value pieces of the A tile per thread per k64 step
+  float acc[MT / 16][2][4];
+#pragma unroll
+  for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+    for (int b = 0; b < 2; b++) acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
+  const bf16* wh = whi + (size_t)h * N * K;
+  uint4 ra[NA], rb[4];
+  auto load = [&](int k0) {
+#pragma unroll
+    for (int j = 0; j < NA; j++) {
+      const int i = tid + 128 * j, rr = i >> 3, c8 = i & 7, m = m0 + rr;
+      ra[j] = make_uint4(0, 0, 0, 0);
+      if (m < M) {
+        const size_t e = (size_t)m * kAttnSlab + (size_t)h * kKvLora + k0 + c8 * 8;
+        const float4 x0 = *reinterpret_cast<const float4*>(pa + e), x1 = *reinterpret_cast<const float4*>(pa + e + 4);
+        const float4 y0 = *reinterpret_cast<const float4*>(pb + e), y1 = *reinterpret_cast<const float4*>(pb + e + 4);
+        const Fold f0 = fd[0][rr], f1 = fd[1][rr];
+        const float a = fin[0][rr], den = fin[1][rr];
+        const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        const float yv[8] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+        float v[8];
+#pragma unroll
+        for (int q = 0; q < 8; q++) v[q] = final_o(fold_o(fold_o(0.f, xv[q], f0), yv[q], f1), a, den);
+        ra[j] = make_uint4(pack2(v[0], v[1]), pack2(v[2], v[3]), pack2(v[4], v[5]), pack2(v[6], v[7]));
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int i = tid + 128 * j, rr = i >> 3, c8 = i & 7;
+      rb[j] = __ldg(reinterpret_cast<const uint4*>(wh + (size_t)(n0 + rr) * K + k0 + c8 * 8));
+    }
+  };
+  load(0);
+  for (int k0 = 0; k0 < K; k0 += 64) {
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < NA; j++) {
+      const int i = tid + 128 * j;
+      *reinterpret_cast<uint4*>(&sa[i >> 3][(i & 7) * 8]) = ra[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int i = tid + 128 * j;
+      *reinterpret_cast<uint4*>(&sb[i >> 3][(i & 7) * 8]) = rb[j];
+    }
+    __syncthreads();
+    if (k0 + 64 < K) load(k0 + 64);
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+      uint32_t b[2][2];
+#pragma unroll
+      for (int nb = 0; nb < 2; nb++)
+        ldsm_x2(b[nb][0], b[nb][1], &sb[16 * warp + 8 * nb + (lane & 7)][16 * kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+      for (int a = 0; a < MT / 16; a++) {
+        uint32_t a0, a1, a2, a3;
+        ldsm_x4(a0, a1, a2, a3, &sa[16 * a + (lane & 15)][16 * kk + (lane >> 4) * 8]);
+#pragma unroll
+        for (int nb = 0; nb < 2; nb++) mma_bf16(acc[a][nb], a0, a1, a2, a3, b[nb][0], b[nb][1]);
+      }
+    }
+  }
+  const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+    for (int nb = 0; nb < 2; nb++) {
+      const int n = n0 + 16 * warp + 8 * nb + 2 * t;
+#pragma unroll
+      for (int half = 0; half < 2; half++) {
+        const int m = m0 + 16 * a + g + 8 * half;
+        if (m >= M) continue;
+        float v0 = acc[a][nb][2 * half], v1 = acc[a][nb][2 * half + 1];
+        const uint32_t gu = *reinterpret_cast<const uint32_t*>(gate + m * gm + h * N + n);
+        const float s0 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_lo(gu))));
+        const float s1 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_hi(gu))));
+        v0 = __fmul_rn(rbf(v0), s0), v1 = __fmul_rn(rbf(v1), s1);
+        *reinterpret_cast<uint32_t*>(y + m * ym + h * N + n) = pack2(v0, v1);
+      }
+    }
+}
+
+// ---- attn_out_q (P4780 out_q8): k_bmm<64, 1>'s W_UV · gate with o_proj's FP8 activation in its store ---------------
+// A CTA of 8 warps covers one 128-column quantization group of a head (k_bmm's 4 warps cover 64): warp w computes
+// columns 16w … 16w + 15 with k_bmm's per-warp code (the same smem operands, ldmatrix fragments, k16 steps in the same
+// order into one fp32 accumulator from 0) and EPI 1's v = bf16(bf16(acc) · σ(gate)); the bf16 v of the group are then
+// quantized as the e8b act quant does (ge8 k_act_quant: amax = fmaxf of |v| over the 128 columns — order-free —,
+// gk::act_scale_e8(amax, 1e-10), gk::quant_e4m3) into q [M, ldq] (head h at columns 256h …) and the UE8M0 byte into
+// qs [M, ldq / 128]: the bytes gemm_act_quant(kGemmFp8e8) writes from attn_out's y, without the bf16 y round trip.
+// W_UV must be bf16-exact (no lo half: Hy4.1's BF16 kv_b).
+template <int MT>
+__global__ void __launch_bounds__(256) k_out_q(const bf16* __restrict__ x, long xm, const bf16* __restrict__ whi,
+                                               int M, const bf16* __restrict__ gate, long gm, uint8_t* __restrict__ q,
+                                               int ldq, uint8_t* __restrict__ qs) {
+  constexpr int N = kVDim, K = kKvLora, XH = kKvLora, YH = kVDim, NB = 128;
+  const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  __shared__ __align__(16) bf16 sa[MT][72];
+  __shared__ __align__(16) bf16 sb[NB][72];
+  __shared__ float red[8][MT];
+  __shared__ uint32_t es[MT];
+  const int n0 = blockIdx.y * NB;
+  constexpr int NA = MT * 8 / 256, NW = NB * 8 / 256;  // uint4 of X / W per thread per k64 step
+  float acc[MT / 16][2][4];
+#pragma unroll
+  for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+    for (int b = 0; b < 2; b++) acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
+  const bf16* wh = whi + (size_t)h * N * K;
+  uint4 ra[NA], rb[NW];
+  auto load = [&](int k0) {
+#pragma unroll
+    for (int j = 0; j < NA; j++) {
+      const int i = tid + 256 * j, rr = i >> 3, c8 = i & 7, m = m0 + rr;
+      ra[j] = m < M ? *reinterpret_cast<const uint4*>(x + m * xm + h * XH + k0 + c8 * 8) : make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int j = 0; j < NW; j++) {
+      const int i = tid + 256 * j, rr = i >> 3, c8 = i & 7;
+      rb[j] = __ldg(reinterpret_cast<const uint4*>(wh + (size_t)(n0 + rr) * K + k0 + c8 * 8));
+    }
+  };
+  load(0);
+  for (int k0 = 0; k0 < K; k0 += 64) {
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < NA; j++) {
+      const int i = tid + 256 * j;
+      *reinterpret_cast<uint4*>(&sa[i >> 3][(i & 7) * 8]) = ra[j];
+    }
+#pragma unroll
+    for (int j = 0; j < NW; j++) {
+      const int i = tid + 256 * j;
+      *reinterpret_cast<uint4*>(&sb[i >> 3][(i & 7) * 8]) = rb[j];
+    }
+    __syncthreads();
+    if (k0 + 64 < K) load(k0 + 64);
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+      uint32_t b[2][2];
+#pragma unroll
+      for (int nb = 0; nb < 2; nb++)
+        ldsm_x2(b[nb][0], b[nb][1], &sb[16 * warp + 8 * nb + (lane & 7)][16 * kk + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+      for (int a = 0; a < MT / 16; a++) {
+        uint32_t a0, a1, a2, a3;
+        ldsm_x4(a0, a1, a2, a3, &sa[16 * a + (lane & 15)][16 * kk + (lane >> 4) * 8]);
+#pragma unroll
+        for (int nb = 0; nb < 2; nb++) mma_bf16(acc[a][nb], a0, a1, a2, a3, b[nb][0], b[nb][1]);
+      }
+    }
+  }
+  // v = bf16(bf16(acc) · σ(gate)) (EPI 1's expression; kept as the bf16 value in fp32), the warp's 16-column amax
+  const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      const int m = m0 + 16 * a + g + 8 * half;
+      float mx = 0.f;
+#pragma unroll
+      for (int nb = 0; nb < 2; nb++) {
+        float& v0 = acc[a][nb][2 * half];
+        float& v1 = acc[a][nb][2 * half + 1];
+        if (m < M) {
+          const int n = n0 + 16 * warp + 8 * nb + 2 * t;
+          const uint32_t gu = *reinterpret_cast<const uint32_t*>(gate + m * gm + h * YH + n);
+          const float s0 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_lo(gu))));
+          const float s1 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_hi(gu))));
+          v0 = rbf(__fmul_rn(rbf(v0), s0)), v1 = rbf(__fmul_rn(rbf(v1), s1));
+        } else {
+          v0 = v1 = 0.f;
+        }
+        mx = fmaxf(mx, fmaxf(fabsf(v0), fabsf(v1)));
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      if (t == 0) red[warp][16 * a + g + 8 * half] = mx;
+    }
+  __syncthreads();  // (also: every warp is past its last sb read — sb is the byte staging below)
+  if (tid < MT) {
+    float mx = red[0][tid];
+#pragma unroll
+    for (int w = 1; w < 8; w++) mx = fmaxf(mx, red[w][tid]);
+    const uint32_t e = gk::act_scale_e8(mx, 1e-10f);
+    es[tid] = e;
+    if (m0 + tid < M) qs[(size_t)(m0 + tid) * (ldq / 128) + h * (YH / 128) + blockIdx.y] = uint8_t(e);
+  }
+  __syncthreads();
+  uint8_t* sq = reinterpret_cast<uint8_t*>(&sb[0][0]);  // [MT][NB + 16] bytes
+  constexpr int SQ = NB + 16;
+#pragma unroll
+  for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      const int r = 16 * a + g + 8 * half;
+      const uint32_t e = es[r];
+#pragma unroll
+      for (int nb = 0; nb < 2; nb++) {
+        const uint32_t b0 = gk::quant_e4m3(acc[a][nb][2 * half], e), b1 = gk::quant_e4m3(acc[a][nb][2 * half + 1], e);
+        *reinterpret_cast<uint16_t*>(sq + r * SQ + 16 * warp + 8 * nb + 2 * t) = uint16_t(b0 | (b1 << 8));
+      }
+    }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < MT * (NB / 16) / 256; j++) {  // 16-byte rows pieces
+    const int i = tid + 256 * j, r = i / (NB / 16), c = i % (NB / 16), m = m0 + r;
+    if (m < M)
+      *reinterpret_cast<uint4*>(q + (size_t)m * ldq + h * YH + n0 + 16 * c) =
+          *reinterpret_cast<const uint4*>(sq + r * SQ + 16 * c);
+  }
+}
+
+// ---- attn_q_fused (P4781 q_fuse): q_b (FP8 block, e8b) + the absorb of W_UK + RoPE(q_pe) in one kernel, q never in DRAM
+// Persistent CTAs (one an SM) over tiles of one head (q_b rows 256h … 256h + 255) × 64 tokens (tile = token block · H +
+// head), two warp groups running one tile apart, handing the bf16 q tile over in shared memory (named barriers FULL /
+// EMPTY), so the q_b MMAs of tile i + 1 run under tile i's absorb and its q576 stores (the stores bound this op):
+//   GEMM warps 0–3: q = bf16(e8b GEMM) on the 256 × 64 tile — the format GEMM's arithmetic (gemm.h kGemmFp8e8, split 1:
+//     the k32 blocks ascending into one fp32 accumulator from 0, swap-AB m16n8k32 kind::mxf8f6f4.block_scale with the
+//     weight tile's and the token's UE8M0 group scales, bf16(v) at the store): warp w = rows 64w … 64w + 63 × all 64
+//     tokens (P1007's 64 × 64 warp tile, its packed A words, ldmatrix B), a 4-stage cp.async ring of one k32 block;
+//     then (EMPTY) the q tile [64 tokens][256] into shared memory, FULL;
+//   absorb warps 4–11: (FULL) warp 4 + a's q_nope A fragments of tokens 16(a & 3) … (k_bmm<., 0>'s ldmatrix of the same
+//     [token][k] rows) into registers for all 12 k16 steps and RoPE(q_pe) of the tile (k_bmm's rope block), EMPTY; then
+//     W_UK_h in 32 chunks of 16 rows through a 4-buffer cp.async ring, warp a taking n8 tile a >> 2 of each chunk (the
+//     c_q activation: attn_prep_e8's bytes, written beside c_q): per n8 tile the 12 k16 MMAs in ascending k into one fp32
+//     accumulator from 0 with k_bmm's B fragments (ldmatrix of [n][k] rows), bf16 store (evict-first) — the same operands,
+//     order and roundings as attn_q_absorb on the q_b output: the same bytes of q576. W_UK must be bf16-exact (no lo half).
+namespace qf {
+constexpr int BM = 64, BN = kQkDim, KS = 32, ST = 4;  // tokens, q_b rows (one head), k bytes a stage, stages
+constexpr int K = kQLora, KB = K / 32, KG = K / 128, NST = K / KS;
+constexpr int AST = BN * KS, BST = BM * KS, STAGE = AST + BST;  // 8 KB + 2 KB
+constexpr int QP = BN + 8;                                       // q tile row (bf16)
+constexpr int WR = 16, WP = kNope + 8, WB = WR * WP * 2, NWB = 4, NCH = kKvLora / WR;  // W_UK chunks
+constexpr int OSA = ST * STAGE, OSB = OSA + (BN / 16) * KG, OQ = OSB + BM * KG, OW = OQ + BM * QP * 2;
+constexpr int SMEM = OW + NWB * WB;
+static_assert(SMEM <= 101376 && OQ % 16 == 0 && OW % 16 == 0, "one CTA an SM");
+}  // namespace qf
+
+// named barriers by immediate (an id in a register makes ptxas reserve all 16): 1 GEMM group (GT threads), 2 absorb
+// group (AT), 3 FULL (GEMM arrives, absorb waits), 4 EMPTY (absorb arrives, GEMM waits) — NT = GT + AT
+template <int GT, int AT>
+struct QfBar {
+  static constexpr int NT = GT + AT;
+  __device__ __forceinline__ static void gemm() { asm volatile("bar.sync 1, %0;\n" ::"n"(GT) : "memory"); }
+  __device__ __forceinline__ static void absorb() { asm volatile("bar.sync 2, %0;\n" ::"n"(AT) : "memory"); }
+  __device__ __forceinline__ static void wait_full() { asm volatile("bar.sync 3, %0;\n" ::"n"(NT) : "memory"); }
+  __device__ __forceinline__ static void wait_empty() { asm volatile("bar.sync 4, %0;\n" ::"n"(NT) : "memory"); }
+  __device__ __forceinline__ static void full() {  // (the shared-memory accesses before it ordered first)
+    __threadfence_block();
+    asm volatile("bar.arrive 3, %0;\n" ::"n"(NT) : "memory");
+  }
+  __device__ __forceinline__ static void empty() {
+    __threadfence_block();
+    asm volatile("bar.arrive 4, %0;\n" ::"n"(NT) : "memory");
+  }
+};
+
+// GW GEMM warps (4: warp tile 64 rows × 64 tokens; 8: 64 × 32) and AW absorb warps (4: warp a = tokens 16a … of the tile
+// and both n8 tiles of a W_UK chunk; 8: tokens 16(a & 3) …, n8 tile a >> 2). Built: GW 4 · AW 8 (measured: test_fp8lin
+// forms — 4 · 4, 8 · 8, 8 · 4, the swizzled 32-row-chunk form and staged 16-byte stores were slower or equal).
+template <int GW, int AW>
+__global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __restrict__ w,
+                                                               const uint8_t* __restrict__ ws, const uint8_t* xq,
+                                                               const uint8_t* xs, int ld, int M,
+                                                               const bf16* __restrict__ uk,
+                                                               const AttnRow* __restrict__ rows, float theta, bf16* q576,
+                                                               int H) {
+  using namespace qf;
+  using Bar = QfBar<32 * GW, 32 * AW>;
+  constexpr int GT = 32 * GW, AT = 32 * AW;
+  constexpr int TW = BM / (GW / 4), NJ = TW / 8;  // GEMM warp: tokens, n8 tiles
+  extern __shared__ __align__(128) uint8_t smq[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int G = gridDim.x, ntiles = H * cdiv(M, BM), mine = (ntiles - int(blockIdx.x) + G - 1) / G;
+  bf16* sq = reinterpret_cast<bf16*>(smq + OQ);  // [BM tokens][QP]
+  const long ym = (long)H * kKvRow, yh = kKvRow;
+  // q576 stored evict-first (st.global.cs): its 302 MB a layer at 8192 rows would push the q_b / W_UK weights out of L2
+  auto st32 = [](bf16* p, uint32_t v) { __stcs(reinterpret_cast<unsigned int*>(p), v); };
+
+  if (warp < GW) {  // ================= GEMM group: q of tile k into the hand-over buffer =================
+    uint8_t* ssa = smq + OSA;  // [16 tiles][KG] weight group scales
+    uint8_t* ssb = smq + OSB;  // [BM tokens][KG]
+    const int sld = ld >> 7;
+    const int wr = warp & 3, wt = warp >> 2;          // rows 64wr …, tokens TW·wt …
+    const int aoff = (wr * 4) * 512 + lane * 16;      // + i·512
+    const int lrow = TW * wt + ((lane >> 4) << 3) + (lane & 7), lhi = (lane >> 3) & 1;
+    for (int kt = 0; kt < mine; kt++) {
+      const int tile = int(blockIdx.x) + kt * G, h = tile % H, t0 = (tile / H) * BM, T0 = h * (BN / 16);
+      auto load = [&](int st, int buf) {
+        uint8_t* sa = smq + buf * STAGE;
+        uint8_t* sb = sa + AST;
+#pragma unroll
+        for (int i = 0; i < AST / 16 / GT; i++) {  // weight chunk p: tile p >> 5, 16 B (p & 31) of its k32 block st
+          const int p = tid + GT * i;
+          gk::cp16(sa + p * 16, w + ((size_t)(T0 + (p >> 5)) * KB + st) * 512 + (p & 31) * 16, true);
+        }
+        if (tid < BST / 16) {  // token chunk: token tid >> 1, 16-B half tid & 1 (rows 4 … 7 of each 8 swap halves)
+          const int r = tid >> 1, c = tid & 1, tok = t0 + r;
+          const bool ok = tok < M;
+          gk::cp16(sb + r * KS + ((c ^ ((r >> 2) & 1)) << 4), ok ? xq + (size_t)tok * ld + st * KS + c * 16 : xq, ok);
+        }
+      };
+#pragma unroll
+      for (int b = 0; b < ST - 1; b++) {
+        load(b, b);
+        gk::cp_commit();
+      }
+      for (int c = tid; c < (BN / 16) * KG; c += GT) ssa[c] = ws[(size_t)T0 * KG + c];
+      for (int c = tid; c < BM * KG; c += GT) {
+        const int r = c / KG, j = c - r * KG, tok = t0 + r;
+        ssb[c] = tok < M ? xs[(size_t)tok * sld + j] : 0;
+      }
+      float acc[4][NJ][4];
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+      for (int st = 0; st < NST; st++) {  // k32 block st
+        gk::cp_wait<ST - 2>();
+        Bar::gemm();  // stage st (and the tile's scales) landed for the group; buffer (st − 1) % ST is free
+        if (st + ST - 1 < NST) load(st + ST - 1, (st + ST - 1) % ST);
+        gk::cp_commit();
+        const uint8_t* sa = smq + (st % ST) * STAGE;
+        const uint8_t* sb = sa + AST;
+        const int kg = st >> 2;
+        uint4 A[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) A[i] = *reinterpret_cast<const uint4*>(sa + aoff + i * 512);
+        uint32_t B[NJ][2];
+#pragma unroll
+        for (int jj = 0; jj < NJ; jj += 2) {
+          const int r = lrow + jj * 8, c = lhi;
+          gk::ldsm_x4(B[jj][0], B[jj][1], B[jj + 1][0], B[jj + 1][1], sb + r * KS + ((c ^ ((r >> 2) & 1)) << 4));
+        }
+        uint32_t sfa[4], sfb[NJ];
+#pragma unroll
+        for (int i = 0; i < 4; i++) sfa[i] = ssa[(4 * wr + i) * KG + kg];
+#pragma unroll
+        for (int j = 0; j < NJ; j++) sfb[j] = ssb[(TW * wt + 8 * j + g) * KG + kg];
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+#pragma unroll
+          for (int i = 0; i < 4; i++)
+            gk::mma_mx(acc[i][j], A[i].x, A[i].y, A[i].z, A[i].w, B[j][0], B[j][1], sfa[i], sfb[j]);
+      }
+      Bar::wait_empty();  // EMPTY: the absorb group has the previous tile's fragments and rope
+      // q = bf16(v): D[row g / g + 8][token 2t / 2t + 1] → [token][row]
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+          const int rr = 64 * wr + 16 * i + g, tt = TW * wt + 8 * j + 2 * t;
+          sq[tt * QP + rr] = __float2bfloat16_rn(acc[i][j][0]);
+          sq[(tt + 1) * QP + rr] = __float2bfloat16_rn(acc[i][j][1]);
+          sq[tt * QP + rr + 8] = __float2bfloat16_rn(acc[i][j][2]);
+          sq[(tt + 1) * QP + rr + 8] = __float2bfloat16_rn(acc[i][j][3]);
+        }
+      Bar::full();   // FULL
+      Bar::gemm();   // every GEMM warp past its MMAs: the ring and the scales may be rewritten
+    }
+    gk::cp_wait<0>();
+    return;
+  }
+
+  // ================= absorb group: tile k's q576 from the hand-over buffer =================
+  constexpr int NQ = AW == 4 ? WR / 8 : 1;  // n8 tiles of a chunk a warp
+  const int aw = warp - GW, atid = tid - GT;
+  const int at = AW == 4 ? aw : (aw & 3), aq0 = AW == 4 ? 0 : (aw >> 2);  // token tile, first n8 tile of a chunk
+  Bar::empty();  // the buffer starts empty
+  for (int kt = 0; kt < mine; kt++) {
+    const int tile = int(blockIdx.x) + kt * G, h = tile % H, t0 = (tile / H) * BM;
+    const bf16* wh = uk + (size_t)h * kKvLora * kNope;
+    auto wload = [&](int ch, int buf) {  // rows 16ch … 16ch + 15, k 0 … 191: 384 pieces of 16 B
+      bf16* d = reinterpret_cast<bf16*>(smq + OW + buf * WB);
+      for (int p = atid; p < WR * (kNope / 8); p += AT) {
+        const int r = p / (kNope / 8), c8 = p % (kNope / 8);
+        gk::cp16(d + r * WP + c8 * 8, wh + (size_t)(WR * ch + r) * kNope + c8 * 8, true);
+      }
+    };
+#pragma unroll
+    for (int b = 0; b < NWB - 1; b++) {
+      wload(b, b);
+      gk::cp_commit();
+    }
+    Bar::wait_full();  // FULL
+    uint32_t af[kNope / 16][4];
+#pragma unroll
+    for (int kk = 0; kk < kNope / 16; kk++)
+      ldsm_x4(af[kk][0], af[kk][1], af[kk][2], af[kk][3], sq + (16 * at + (lane & 15)) * QP + 16 * kk + (lane >> 4) * 8);
+    for (int i = atid; i < BM * 32; i += AT) {
+      const int r = i >> 5, j = i & 31, m = t0 + r;
+      if (m >= M) continue;
+      const uint32_t u = *reinterpret_cast<const uint32_t*>(sq + r * QP + kNope + 2 * j);
+      float e = bf_lo(u), o = bf_hi(u), cs, sn;
+      rope_cs(rope_pos(g_rope, rows[m].slot, rows[m].pos, j), j, theta, cs, sn);
+      rope_pair(e, o, cs, sn);
+      st32(q576 + m * ym + h * yh + kKvLora + 2 * j, pack2(e, o));
+    }
+    if (kt + 1 < mine) Bar::empty();  // EMPTY (none after the last tile: every arrival has its wait)
+    const int m0 = t0 + 16 * at + g;
+    for (int ch = 0; ch < NCH; ch++) {
+      gk::cp_wait<NWB - 2>();
+      Bar::absorb();  // chunk ch landed for the group; buffer (ch − 1) % NWB is free
+      if (ch + NWB - 1 < NCH) wload(ch + NWB - 1, (ch + NWB - 1) % NWB);
+      gk::cp_commit();
+      const bf16* sw = reinterpret_cast<const bf16*>(smq + OW + (ch % NWB) * WB);
+      float a2[NQ][4];
+#pragma unroll
+      for (int q4 = 0; q4 < NQ; q4++) a2[q4][0] = a2[q4][1] = a2[q4][2] = a2[q4][3] = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < kNope / 16; kk++)
+#pragma unroll
+        for (int q4 = 0; q4 < NQ; q4++) {
+          uint32_t b0, b1;
+          ldsm_x2(b0, b1, sw + (8 * (aq0 + q4) + (lane & 7)) * WP + 16 * kk + ((lane >> 3) & 1) * 8);
+          mma_bf16(a2[q4], af[kk][0], af[kk][1], af[kk][2], af[kk][3], b0, b1);
+        }
+#pragma unroll
+      for (int q4 = 0; q4 < NQ; q4++) {
+        const int n = WR * ch + 8 * (aq0 + q4) + 2 * t;
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+          const int m = m0 + 8 * half;
+          if (m < M) st32(q576 + m * ym + h * yh + n, pack2(a2[q4][2 * half], a2[q4][2 * half + 1]));
+        }
+      }
+    }
+    Bar::absorb();  // every absorb warp done with the W buffers before the next tile's first chunks
+  }
+  gk::cp_wait<0>();
 }
 
 // ---- attention core -----------------------------------------------------------------------------------------------
@@ -597,7 +1114,7 @@ __global__ void __launch_bounds__(kT, 1) k_core(CoreP P) {
 
 // fold(pa, pb) + sink of one 16-head set: grid (M, 8) — heads 2y, 2y + 1 — 256 threads × 4 dims
 template <bool PDL = false>  // (P380)
-__global__ void __launch_bounds__(256) k_merge2(const float* __restrict__ pa, const float* __restrict__ pb,
+__global__ void __launch_bounds__(256) k_merge2(const float* pa, const float* pb,
                                                 const float* __restrict__ sink, bf16* o, float* o32) {
   if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, tid = threadIdx.x;
@@ -627,7 +1144,7 @@ __global__ void __launch_bounds__(256) k_merge2(const float* __restrict__ pa, co
 }
 
 template <bool PDL = false>  // (P380)
-__global__ void k_ring_store(const bf16* __restrict__ krow, const AttnRow* __restrict__ rows, AttnCache c) {
+__global__ void k_ring_store(const bf16* krow, const AttnRow* __restrict__ rows, AttnCache c) {
   if constexpr (PDL) p380::enter();
   const int r = blockIdx.x, i = threadIdx.x;  // 72 threads × 16 B
   const AttnRow rw = rows[r];
@@ -720,6 +1237,8 @@ struct LatPol {
   __device__ __forceinline__ static void window(const CoreP&, const AttnRow& rw, int& st, int& nk) {
     st = max(0, rw.pos - (kWindow - 1)), nk = rw.pos - st + 1;
   }
+  __device__ __forceinline__ static const int* pf_list(const CoreP& P, int r) { return P.list + (size_t)r * P.ld; }
+  __device__ __forceinline__ static int pf_conv(const CoreP& P, int tp) { return tp < 0 ? -1 : dsa_local(P.c, tp); }
   __device__ __forceinline__ static int pf_code(const CoreP& P, const AttnRow&, int r, int i) {
     const int tp = __ldcs(P.list + (size_t)r * P.ld + i);
     return tp < 0 ? -1 : dsa_local(P.c, tp);
@@ -750,6 +1269,7 @@ static_assert(latent::dec::kSlab == kAttnSlab, "the library's 16-head partial is
 #include "kernels/attn/p184_core_pf.cuh"  // P2020 attn_core_pf
 #include "kernels/attn/p280_core_pf.cuh"  // P2021 attn_pf2
 #include "kernels/attn/p290_core_dec.cuh"  // P2022 attn_dec
+#include "kernels/attn/p2043_core_pfr.cuh"  // P2043 attn_pf_rows
 #include "kernels/attn/p520_core_pf.cuh"  // P2025 attn_pf3
 #include "kernels/attn/p291_kvb12.cuh"  // P2023 attn_kvb12
 #include "kernels/attn/p561_core_mrow.cuh"  // P2026 attn_mrow
@@ -810,13 +1330,43 @@ bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(vo
   return true;
 }
 
+void attn_rope_tab(const RopeTab* rt) { CUDA_CHECK(cudaMemcpyToSymbol(g_rope, &rt, sizeof rt)); }
+
 void attn_prep(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
                const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, cudaStream_t s) {
   if (M <= 0) return;
   if (ldkv % 4 || (cq && ldcq % 8) || (cq_out && ldo % 8)) qlog::fail("attn", "prep: leading dims");
   if (p380::on(M))  // P380
-    p380::launch(k_prep<true>, dim3(M), dim3(128), 0, s, cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow);
-  else k_prep<false><<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow);
+    p380::launch(k_prep<true>, dim3(M), dim3(128), 0, s, cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow,
+                 static_cast<uint8_t*>(nullptr), 0, static_cast<float*>(nullptr), static_cast<uint8_t*>(nullptr));
+  else k_prep<false><<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow, nullptr, 0, nullptr);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_prep_q8(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
+                  const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, uint8_t* q,
+                  int ldq, float* qs, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!cq || !cq_out || ldkv % 4 || ldcq % 8 || ldo % 8 || ldq % 8) qlog::fail("attn", "prep_q8: c_q / leading dims");
+  if (p380::on(M))  // P380
+    p380::launch(k_prep<true, true>, dim3(M), dim3(128), 0, s, cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c,
+                 krow, q, ldq, qs, static_cast<uint8_t*>(nullptr));
+  else
+    k_prep<false, true><<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow, q, ldq, qs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_prep_e8(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
+                  const bf16* wkv, const AttnRow* rows, int M, float theta, AttnCache c, bf16* krow, uint8_t* q,
+                  int ldq, uint8_t* qs, cudaStream_t s) {
+  if (M <= 0) return;
+  if (!cq || !cq_out || ldkv % 4 || ldcq % 8 || ldo % 8 || ldq % 128) qlog::fail("attn", "prep_e8: c_q / leading dims");
+  if (p380::on(M))  // P380
+    p380::launch(k_prep<true, false, true>, dim3(M), dim3(128), 0, s, cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows,
+                 theta, c, krow, q, ldq, static_cast<float*>(nullptr), qs);
+  else
+    k_prep<false, false, true><<<M, 128, 0, s>>>(cq, ldcq, wq, cq_out, ldo, kv, ldkv, wkv, rows, theta, c, krow, q, ldq,
+                                                 nullptr, qs);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -852,7 +1402,7 @@ size_t attn_core_ws_bytes(int M, int nh, int ld) {
   const int nch = cdiv(ld > 0 ? ld : kWindow, kAttnChunk);
   const size_t b = kCtrBytes + (size_t)kDecCtas * nch * kAttnSlab * 4;
   // P2026's area at the longest list's offset — whatever the patch's state now: it may be switched on after the
-  // workspace was allocated (HY4_PATCHES-like toggles at run time), and its kernels write there unchecked
+  // workspace was allocated (HY41_PATCHES-like toggles at run time), and its kernels write there unchecked
   if (ld < kAttnMaxList) return b;
   return kMrowOff + p561::ws_bytes(nh, ld);
 }
@@ -921,6 +1471,58 @@ void attn_out(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M
   CUDA_CHECK(cudaGetLastError());
 }
 
+int q_fused_sms() {
+  static int n = 0;
+  if (!n) {
+    int d = 0;
+    CUDA_CHECK(cudaGetDevice(&d));
+    CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
+  }
+  return n;
+}
+void attn_q_fused(const uint8_t* qbw, const uint8_t* qbs, const uint8_t* xq, const uint8_t* xs, int ld, int M,
+                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s) {
+  if (M <= 0) return;
+  if (w.uk_lo || !w.uk_hi || ld % 128 || ld < kQLora) qlog::fail("attn", "q_fused: W_UK lo half / activation stride %d", ld);
+  constexpr int GW = 4, AW = 8;
+  static bool attr = false;
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(k_q_fused<GW, AW>, cudaFuncAttributeMaxDynamicSharedMemorySize, qf::SMEM));
+    attr = true;
+  }
+  const int ntiles = w.heads * cdiv(M, qf::BM);
+  k_q_fused<GW, AW><<<std::min(ntiles, q_fused_sms()), 32 * (GW + AW), qf::SMEM, s>>>(qbw, qbs, xq, xs, ld, M, w.uk_hi, rows,
+                                                                                      theta, q576, w.heads);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_out_q(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M, uint8_t* q, int ldq, uint8_t* qs,
+                cudaStream_t s) {
+  if (M <= 0) return;
+  const int H = w.heads;
+  if (w.uv_lo || ldq % 128 || ldq < H * kVDim || ldg % 2) qlog::fail("attn", "out_q: W_UV lo half / ldq %d for %d heads", ldq, H);
+  const long xm = (long)H * kKvLora;
+  k_out_q<64><<<dim3(H, kVDim / 128, cdiv(M, 64)), 256, 0, s>>>(o, xm, w.uv_hi, M, gate, ldg, q, ldq, qs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void attn_out_merge(const float* pa, const float* pb, const float* sink, const AttnWkvb& w, const bf16* gate, int ldg,
+                    int M, bf16* y, int ldy, cudaStream_t s) {
+  if (M <= 0) return;
+  if (w.heads != kNH || w.uv_lo) qlog::fail("attn", "out_merge: one 16-head set, no W_UV lo copy");
+  const int H = w.heads;
+  if (p380::on(M)) {  // P380
+    auto k = M <= 16 ? k_out_mg<16, true> : k_out_mg<64, true>;
+    p380::launch(k, dim3(H, kVDim / 64, cdiv(M, M <= 16 ? 16 : 64)), dim3(128), 0, s, pa, pb, sink, w.uv_hi, M, y,
+                 long(ldy), gate, long(ldg));
+  } else if (M <= 16) {
+    k_out_mg<16><<<dim3(H, kVDim / 64, 1), 128, 0, s>>>(pa, pb, sink, w.uv_hi, M, y, ldy, gate, ldg);
+  } else {
+    k_out_mg<64><<<dim3(H, kVDim / 64, cdiv(M, 64)), 128, 0, s>>>(pa, pb, sink, w.uv_hi, M, y, ldy, gate, ldg);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void attn_ring_store(const bf16* krow, const AttnRow* rows, int M, AttnCache c, cudaStream_t s) {
   if (M <= 0) return;
   if (p380::on(M)) p380::launch(k_ring_store<true>, dim3(M), dim3(kKvRow * 2 / 16), 0, s, krow, rows, c);
@@ -928,4 +1530,4 @@ void attn_ring_store(const bf16* krow, const AttnRow* rows, int M, AttnCache c, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace hy4
+}  // namespace hy41

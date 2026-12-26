@@ -1,5 +1,6 @@
 // p272_moe_route_pf.cuh — P2604 moe_route_pf (included by moe.cu inside its anonymous namespace): prefill router logits
-// (T > 32) with 4× the (token, expert) pairs a CTA and a cheaper lane reduction. The logit order is moe.h's (it is not
+// (T > 32) with 4× the (token, expert) pairs a CTA and a cheaper lane reduction (HY4's, the router weight type WT a
+// template parameter: half = HY4's code path, bf16 = Hy4.1's weights). The logit order is moe.h's (it is not
 // an MMA: lane c's fmaf chain from 0 over k = 256i + 8c + j, i = 0..11, j = 0..7, then the xor tree 16 … 1), so the
 // floor is the fp32 FMA rate: 6.4 G fmaf at T = 4096 ≈ 0.5 ms.
 //   CTA  = 32 tokens × 32 experts (base 16 × 32): L2 bytes a pair 375 B (base 574 B); 3-stage cp.async ring
@@ -33,8 +34,8 @@ __device__ __forceinline__ void cvt4(const uint2& u, float (&f)[4], bool bf) {  
 }
 
 // TR tokens × 16 experts a warp, NW warps (NW / 2 token groups × 2 expert groups), ST-stage cp.async ring
-template <int TR, int NW, int ST>
-__global__ void __launch_bounds__(NW * 32, 1) k_logits(const bf16* __restrict__ x, const half* __restrict__ wr, int T,
+template <int TR, int NW, int ST, class WT>
+__global__ void __launch_bounds__(NW * 32, 1) k_logits(const bf16* __restrict__ x, const WT* __restrict__ wr, int T,
                                                         float* __restrict__ logits) {
   using C = Cfg<TR, NW, ST>;
   constexpr int kTT = C::TT, kStage = C::STAGE, NV = TR * 16, NT = NW * 32;
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(NW * 32, 1) k_logits(const bf16* __restrict__ 
 #pragma unroll
       for (int q = 0; q < 16; ++q) {
         float wf[4];
-        cvt4(*reinterpret_cast<const uint2*>(st + (kTT + we + q) * kRS + 8 * lane + 4 * jh), wf, false);
+        cvt4(*reinterpret_cast<const uint2*>(st + (kTT + we + q) * kRS + 8 * lane + 4 * jh), wf, kWBf<WT>);
 #pragma unroll
         for (int r = 0; r < TR; ++r)
 #pragma unroll
@@ -109,6 +110,7 @@ __global__ void __launch_bounds__(NW * 32, 1) k_logits(const bf16* __restrict__ 
 // the variant moe.cu launches (measured: 4 × 16 with 16 warps slower — more conversions a FMA; 12 warps spill)
 constexpr int kTR = 8, kNW = 8, kST = 3;
 using kC = Cfg<kTR, kNW, kST>;
-inline auto kern() { return k_logits<kTR, kNW, kST>; }
+template <class WT>
+inline auto kern() { return k_logits<kTR, kNW, kST, WT>; }
 
 }  // namespace p272

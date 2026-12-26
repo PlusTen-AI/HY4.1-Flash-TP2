@@ -65,7 +65,7 @@ __global__ void __launch_bounds__(128) k_bmm12(const bf16* __restrict__ x, long 
       if (m >= M) break;
       const uint32_t u = *reinterpret_cast<const uint32_t*>(x + m * xm + h * xh + kNope + 2 * j);
       float e = bf_lo(u), o = bf_hi(u), cs, sn;
-      rope_cs(rows[m].pos, j, theta, cs, sn);
+      rope_cs(rope_pos(g_rope, rows[m].slot, rows[m].pos, j), j, theta, cs, sn);
       rope_pair(e, o, cs, sn);
       *reinterpret_cast<uint32_t*>(y + m * ym + h * yh + kKvLora + 2 * j) = pack2(e, o);
     }

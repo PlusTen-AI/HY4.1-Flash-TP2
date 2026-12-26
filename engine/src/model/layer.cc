@@ -1,10 +1,11 @@
-// layer.cc — the Hy4 flash op table on core/program: per layer kind the kernel calls in forward order (docs/model.md;
+// layer.cc — the Hy4.1 flash op table on core/program (HY4's, the linears on the checkpoint's formats): per layer kind the kernel calls in forward order (docs/model.md;
 // the eager plan is the forward), each with what it reads and writes, its row rule, the collective after it and the
 // weights it reads. The derived plans move these calls only (core/program.h) — decode / verify: side streams (each
 // side op gated by its patch: P754 attn_side, P755 shared_side, P756 engram_early, P757 route_side, P759 dec_side; the
 // streams as hinted: 1 attention pieces and the shared expert, 2 the router, 3 P759, 4 the Engram lookups), P350
 // prefetch windows (0 FFN all-reduce, 1 attention o all-reduce, 2 DSA candidates, 3 DSA partials), P383 graph parts;
-// one prefill sequence: P260 lanes + P261 sequence parallel (q_a ‖ kv_a, router, latent down) — so each is bitwise the
+// one prefill sequence: P260 lanes + P261 sequence parallel (q_a ‖ kv_a, router, latent down; P4782: the iHC boundaries,
+// output norms and Engram update too — the o_proj / latent up all-reduces then reduce-scatters) — so each is bitwise the
 // eager plan.
 //
 // Kinds: dsa / swa attention × dense / moe FFN, with or without the Engram update at the layer's start (1, 11, 21, 31;
@@ -12,25 +13,34 @@
 // pre: embed + Engram hashes. post: hc_head → model.norm → lm_head (the logit rows) and the vocabulary halves' gather.
 // A lane (PCtx::lane ≥ 0) is a sub-step of one prefill sequence: rows r0 … r0 + n − 1 with lane-relative AttnRows
 // (step()) and its own IdxSeq (d_lseq_); row-wise calls only offset their rows.
+#include <algorithm>
 #include <cstring>
 
 #include "core/log.h"
 #include "kernels/glue/glue.h"
+#include "kernels/linear/linear.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/patches.h"
 
-namespace hy4 {
+namespace hy41 {
 
 namespace {
 POp op(std::string n, std::vector<int> rd, std::vector<int> wr, Rows rows) {
   POp o;
   o.name = std::move(n), o.reads = std::move(rd), o.writes = std::move(wr), o.rows = rows;
-  o.sp = false;  // (sequence parallel only where named: P261's projections)
+  o.sp = false;  // (sequence parallel only where named: P261's projections, P4782's residual path)
   return o;
 }
-void mat(const Exl3Mat& m, std::vector<L2Range>& v) {
-  if (m.trellis) v.push_back(L2Range{m.trellis, size_t(m.in) * m.out * m.K / 8});
+constexpr int kQkvN = kQLora + kKvRow;  // the fused q_a ‖ kv_a output row (c_q 1024 ‖ kv 576)
+constexpr int kEngRows = 1024;          // the Engram projection's fp32 scratch rows (model.cc ep32_)
+// a weight's bytes for the L2 prefetch windows (P350): the copy its decode kernel reads
+void mat(const Lin& l, std::vector<L2Range>& v) {
+  if (l.pk) v.push_back(L2Range{l.pk, size_t(l.npad / 16) * (l.k / 32) * 768});
+  else if (l.w) v.push_back(L2Range{l.w, size_t(l.npad) * l.k * 2});
+}
+void mat(const GemmLin& g, std::vector<L2Range>& v) {
+  if (g.w) v.push_back(L2Range{g.w, size_t(g.npad) * g.k});
 }
 void fn(const IhcW& w, std::vector<L2Range>& v) { v.push_back(L2Range{w.fn, size_t(w.nm) * kHcDim * 4}); }
 // a launch the side streams' joins treat as a programmatic dependent (cut before it: P1300 EXL3, P380 attention /
@@ -38,6 +48,12 @@ void fn(const IhcW& w, std::vector<L2Range>& v) { v.push_back(L2Range{w.fn, size
 std::function<bool(int)> pdl() { return [](int) { return true; }; }
 POp side(POp o, int stream, patch::Id gate) {
   o.side = true, o.stream = stream, o.gate = gate;
+  return o;
+}
+// P4782 ihc_sp: a row-wise replicated op of the residual path (iHC boundary, output norm, Engram update) sequence
+// parallel under P261 — then the all-reduces whose sums only these ops read are reduce-scatters (core/program)
+POp sp_ihc(POp o) {
+  o.sp = true, o.sp_gate = patch::ihc_sp;
   return o;
 }
 // all-gather of a flat block of `bytes` a rank (as rows of ≤ 1 MiB), asynchronous: its ticket — the DSA candidates' and
@@ -59,7 +75,7 @@ void Engine::build_program() {
   // ---- buffers ([max_rows] rows; the head's logit rows, the hashes and the caches whole)
   b.R = p.buf("R", R_, long(kHcDim) * 2), b.INP = p.buf("INP", inp_, H2), b.AOUT = p.buf("AOUT", aout_, H2);
   b.FOUT = p.buf("FOUT", fout_, H2), b.ZB = p.buf("ZB", zb_, H2), b.PA = p.buf("PA", post_a_, 16);
-  b.PF = p.buf("PF", post_f_, 16), b.CQR = p.buf("CQR", cqr_, kQLora * 2), b.KVR = p.buf("KVR", kvr_, 640 * 2);
+  b.PF = p.buf("PF", post_f_, 16), b.QKV = p.buf("QKV", qkv_, kQkvN * 2), b.ZS = p.buf("ZS", zs_, H2);
   b.CQ = p.buf("CQ", cq_, kQLora * 2), b.KROW = p.buf("KROW", krow_, kKvRow * 2);
   b.Q = p.buf("Q", q_, 32 * kQkDim * 2), b.Q576 = p.buf("Q576", q576_, 32 * kKvRow * 2);
   b.O = p.buf("O", o_, 32 * kKvLora * 2), b.G = p.buf("G", g_, 32 * kVDim * 2), b.Y = p.buf("Y", y_, 32 * kVDim * 2);
@@ -76,6 +92,8 @@ void Engine::build_program() {
   // the SWA ring: a decode-path step writes its rows (SWAN) where the core does not read (SWAO: the older rows) —
   // 511 + M ≤ ring_ (M ≤ logit_rows); larger steps run the store after the core (the eager order)
   b.SWAN = p.buf("swa.new", nullptr, 0, true, true), b.SWAO = p.buf("swa.old", nullptr, 0, true, true);
+  // P4784: the SWA gate input's e8b rows (attn.g8 → attn.gate; 16-byte multiples a row, so the SP row gathers take them)
+  b.GQ = p.buf("GQ", gq8_, kGqLd), b.GQS = p.buf("GQS", gqs8_, kGqLd / 128);
 
   // ---- step-time views
   auto W = [this](const PCtx& c) -> Layer& { return *L_[c.layer]; };
@@ -88,10 +106,44 @@ void Engine::build_program() {
   };
   auto ho = [](const PCtx& c) { return is_dsa(c.layer) ? 16 : 32; };  // heads this rank keeps for W_UV · gate · o
   auto dbg = [this](const PCtx& c, const char* n, const void* src, int w) { dbg_keep(c.layer, n, src, w, c.s); };
+  // P4780 out_q8: a prompt chunk's FP8 layer takes o_proj's e8b activation from attn.out's store (not the debug layer
+  // of a tapped step: its y dump); q [M][h·256] and qs [M][h·2] in y_'s memory (q from row 0, qs after max_rows rows)
+  auto oq8 = [this](const PCtx& c) {
+    return L_[c.layer]->a.fp8 && gkind_ == kGemmPrefill && patch::on(patch::out_q8) &&
+           !(!taps_.empty() && c.layer == dbg_layer);
+  };
+  // P4781 q_fuse: a prompt chunk's FP8 layer (not the debug layer of a tapped step: its q dump) — attn.prep writes q_b's
+  // e8b activation beside c_q (cq8_ / cqs_), the q op runs q_b + absorb + RoPE in one kernel on it
+  auto qf8 = [this](const PCtx& c) {
+    const AttnW& a = L_[c.layer]->a;
+    return a.fp8 && gkind_ == kGemmPrefill && patch::on(patch::q_fuse) && a.gqb.split == 1 && a.gqb.n == 32 * kQkDim &&
+           !(!taps_.empty() && c.layer == dbg_layer);
+  };
+  // P4784 gate_q8: a prompt chunk's lanes, SWA (FP8) layer — attn.g8 quantizes the layer input (this rank's SP part,
+  // then gathered: half the bytes of the bf16 rows) and the gate runs the format GEMM on it (aproj_q); elsewhere (decode,
+  // verify, eager) the gate reads the bf16 input as before and attn.g8 launches nothing
+  auto gq8 = [this](const PCtx& c) {
+    return c.lane >= 0 && !is_dsa(c.layer) && L_[c.layer]->a.fp8 && gkind_ == kGemmPrefill && patch::on(patch::gate_q8);
+  };
+  // P2039 attn_prep_ring (SWA, a call of ≤ ring − 512 rows): the prep stores the ring rows, the swa.ring op launches
+  // nothing; P2041 attn_out_mg (DSA, ≤ 16 rows — above, 4 redundant partial reads a head cost more than the merge's
+  // launch —, not P4780's path, not the debug layer of a tapped step: its o dump):
+  // attn.out folds the partials itself, the dsa.merge op launches nothing
+  auto pring = [this](const PCtx& c) { return !is_dsa(c.layer) && patch::on(patch::attn_prep_ring) && c.n <= ring_ - kWindow; };
+  auto outmg = [this, oq8](const PCtx& c) {
+    return is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) &&
+           !(!taps_.empty() && c.layer == dbg_layer);
+  };
+  auto yq = [this](const PCtx& c, int h) { return reinterpret_cast<uint8_t*>(y_) + size_t(c.r0) * h * kVDim; };
+  auto yqs = [this](const PCtx& c, int h) {
+    return reinterpret_cast<uint8_t*>(y_) + size_t(c_.max_rows) * 32 * kVDim + size_t(c.r0) * (h * kVDim / 128);
+  };
 
   // ---- the attention side's iHC pre (the previous FFN's post; P2412: its output norm folded in)
   auto ihc_attn = [&] {
-    POp o = op("ihc.attn", {b.R, b.FOUT, b.PF, b.ZB}, {b.R, b.PA, b.INP, b.FOUT}, Rows::kRep);
+    // (GQ: P4784 — the SWA gate names GQ for the layer input it reads, the bf16 rows where it has no e8b copy: the
+    // input's writers name GQ too, so the decode plans' side gate keeps its place after them / before the next)
+    POp o = op("ihc.attn", {b.R, b.FOUT, b.PF, b.ZB}, {b.R, b.PA, b.INP, b.FOUT, b.GQ}, Rows::kRep);
     o.run = [=](const PCtx& c) {
       Layer& l = W(c);
       const int L = c.layer;
@@ -110,7 +162,7 @@ void Engine::build_program() {
     };
     o.weights = [this](int L, std::vector<L2Range>& v) { fn(L_[L]->ha, v); };
     o.pdl = pdl();
-    return o;
+    return sp_ihc(o);
   };
   // ---- Engram (layers 1, 11, 21, 31): the previous FFN's post, the lookups + projection (the hashes only: P756 early
   // on side stream 4 from the step start) and their all-reduce (prefill lanes: hoisted under the previous FFN front),
@@ -119,21 +171,44 @@ void Engine::build_program() {
     {
       POp o = op("ihc.post", {b.R, b.FOUT, b.PF}, {b.R}, Rows::kRep);
       o.run = [=](const PCtx& c) {
+        if (epost_) return;  // P2802: in engram.update's loads
         ihc_post(R_ + size_t(c.r0) * kHcDim, fout_ + size_t(c.r0) * kHidden, post_f_ + size_t(c.r0) * 4, c.n, c.s);
         if (taps(c)) tap(tap_r_ + size_t(c.layer - 1) * taps_.size() * kHcDim, R_, kHcDim * 2, kHcDim * 2, c.s);
       };
       o.pdl = pdl();
-      v.push_back(o);
+      v.push_back(sp_ihc(o));
     }
     {
       POp o = op("engram.lookup", {b.HASH}, {b.EP}, Rows::kCols);
-      o.run = [=](const PCtx& c) {
+      o.run = [=](const PCtx& c) {  // rows → X [n, 768] → P = bf16(X · Wᵀ (+ bias on rank 0)) [n, 15360]
         const int e = W(c).engram;
         EngramL& E = *eng_[e];
         bf16* x = ex_ + size_t(c.r0) * kEngramRankK;
-        engram_lookup(E.tab, E.head_norm, d_hash_ + (size_t(e) * M_ + c.r0) * 16, c_.rank, c.n, x, nullptr, c.s);
-        engram_proj(E.proj, x, c.n, ep_of(e) + size_t(c.r0) * kEngramProjN, c.s);
+        if (eng_mmap_) {  // form bf16: the step's gathered rows of this rank's heads (model.cc engram_rows)
+          EngramTable v;
+          v.form = kEngramBf16;
+          v.rows = (c_.rank ? erow_r_ : erow_d_) + size_t(e) * M_ * kEngramRankK;
+          v.row0 = 0, v.row1 = int64_t(M_) * 8;
+          engram_lookup(v, E.head_norm, esyn_d_ + (size_t(e) * M_ + c.r0) * 16, c_.rank, c.n, x, c.s);
+        } else {
+          engram_lookup(E.tab, E.head_norm, d_hash_ + (size_t(e) * M_ + c.r0) * 16, c_.rank, c.n, x, c.s);
+        }
+        bf16* ep = ep_of(e) + size_t(c.r0) * kEngramProjN;
+        if (M_ <= c_.logit_rows) {  // a decode-path step (ep_of: each layer its own rows, fp32 rows beside them)
+          float* y = ep4f_ + (size_t(e) * M_ + c.r0) * kEngramProjN;
+          lin_forward_f32(E.proj, x, y, c.n, c.s);
+          bias_round(y, E.bias, c.n, kEngramProjN, ep, c.s);
+        } else if (patch::on(patch::engram_bias) && lin_add_takes(E.proj, c.n)) {  // P2803: the bias in the store
+          lin_forward_bias(E.proj, x, E.bias, ep, c.n, c.s);
+        } else {
+          for (int r = 0; r < c.n; r += kEngRows) {
+            const int n = std::min(kEngRows, c.n - r);
+            lin_forward_f32(E.proj, x + size_t(r) * kEngramRankK, ep32_, n, c.s);
+            bias_round(ep32_, E.bias, n, kEngramProjN, ep + size_t(r) * kEngramProjN, c.s);
+          }
+        }
       };
+      o.weights = [this](int L, std::vector<L2Range>& v) { mat(eng_[L_[L]->engram]->proj, v); };
       o.early = true, o.hoist = true;
       v.push_back(side(o, 4, patch::engram_early));
     }
@@ -151,47 +226,66 @@ void Engine::build_program() {
       v.push_back(o);
     }
     {
-      POp o = op("engram.update", {b.R, b.EP, b.HASH}, {b.R}, Rows::kRep);
+      POp o = op("engram.update", {b.R, b.EP, b.HASH, b.FOUT, b.PF}, {b.R}, Rows::kRep);
       o.run = [=](const PCtx& c) {
         const int e = W(c).engram;
-        engram_update(eng_[e]->gate, R_ + size_t(c.r0) * kHcDim, ep_of(e) + size_t(c.r0) * kEngramProjN,
-                      d_hash_ + (size_t(e) * M_ + c.r0) * 16, c.n, c.s);
+        if (epost_)  // P2802: the previous FFN's iHC post step folded in (ihc.post skipped)
+          engram_update_post(eng_[e]->gate, R_ + size_t(c.r0) * kHcDim, ep_of(e) + size_t(c.r0) * kEngramProjN,
+                             d_hash_ + (size_t(e) * M_ + c.r0) * 16, fout_ + size_t(c.r0) * kHidden,
+                             post_f_ + size_t(c.r0) * 4, c.n, c.s);
+        else
+          engram_update(eng_[e]->gate, R_ + size_t(c.r0) * kHcDim, ep_of(e) + size_t(c.r0) * kEngramProjN,
+                        d_hash_ + (size_t(e) * M_ + c.r0) * 16, c.n, c.s);
         if (taps(c)) tap(tap_e_ + size_t(e) * taps_.size() * kHcDim, R_, kHcDim * 2, kHcDim * 2, c.s);
       };
-      v.push_back(o);
+      v.push_back(sp_ihc(o));
     }
   };
 
-  // ---- attention, both kinds: q_a ‖ kv_a (P1305 one launch), the prep (norms, rope, DSA: this rank's keys stored)
+  // ---- attention, both kinds: q_a ‖ kv_a (one fused BF16 linear), the prep (norms, rope, DSA: this rank's keys stored)
   auto front_ops = [&](std::vector<POp>& v, bool dsa) {
     {
-      POp o = op("attn.qkva", {b.INP}, {b.CQR, b.KVR}, Rows::kRep);
+      POp o = op("attn.qkva", {b.INP}, {b.QKV}, Rows::kRep);
       o.sp = true;
       o.run = [=](const PCtx& c) {
-        AttnW& a = W(c).a;
-        const bf16* x = inp_ + size_t(c.r0) * kHidden;
-        bf16 *cqr = cqr_ + size_t(c.r0) * kQLora, *kvr = kvr_ + size_t(c.r0) * 640;
-        if (!exl3_linear2(a.qa, a.kva, x, c.n, kHidden, cqr, kvr, c.s, ws(c.sid))) {
-          exl3_linear(a.qa, x, c.n, kHidden, cqr, c.s, ws(c.sid));
-          exl3_linear(a.kva, x, c.n, kHidden, kvr, c.s, ws(c.sid));
-        }
+        lin_forward(W(c).a.qkva, inp_ + size_t(c.r0) * kHidden, qkv_ + size_t(c.r0) * kQkvN, c.n, c.s);
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.qa, v), mat(L_[L]->a.kva, v); };
+      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.qkva, v); };
       o.pdl = pdl();
       v.push_back(o);
+    }
+    if (!dsa) {  // P4784 gate_q8: the gate's e8b activation of the layer input — in q_a ‖ kv_a's SP run (a prompt chunk's
+                 // lanes: this rank's part, gathered with its rows; patch off: a plain op that runs nothing, the bf16
+                 // input gathered with q_a ‖ kv_a's rows as before). Decode: on the gate's side stream (P754), forked
+                 // after the iHC pre with the gate chained behind it (P672) — where the gate was
+      POp o = op("attn.g8", {b.INP}, {b.GQ, b.GQS}, Rows::kRep);
+      o.sp = true, o.sp_gate = patch::gate_q8;
+      o.run = [=](const PCtx& c) {
+        if (!gq8(c)) return;
+        gemm_act_quant(kGemmFp8e8, inp_ + size_t(c.r0) * kHidden, kHidden, c.n, kHidden, gq8_ + size_t(c.r0) * kGqLd,
+                       kGqLd, gqs8_ + size_t(c.r0) * (kGqLd / 128), c.s);
+      };
+      v.push_back(side(o, 1, patch::attn_side));
     }
     {
       std::vector<int> wr{b.CQ, b.KROW};
       if (dsa) wr.push_back(b.MLA);
-      POp o = op("attn.prep", {b.CQR, b.KVR}, wr, Rows::kRep);
+      POp o = op("attn.prep", {b.QKV}, wr, Rows::kRep);
       o.run = [=](const PCtx& c) {
         AttnW& a = W(c).a;
-        attn_prep(cqr_ + size_t(c.r0) * kQLora, kQLora, a.qan, cq_ + size_t(c.r0) * kQLora, kQLora,
-                  kvr_ + size_t(c.r0) * 640, 640, a.kvan, d_arow_ + c.r0, c.n, a.dsa ? kDsaTheta : kSwaTheta, cache(c),
-                  krow_ + size_t(c.r0) * kKvRow, c.s);
+        const bf16* qkv = qkv_ + size_t(c.r0) * kQkvN;
+        AttnCache cc = cache(c);
+        cc.prep_ring = pring(c) ? 1 : 0;  // P2039
+        if (qf8(c))  // P4781
+          attn_prep_e8(qkv, kQkvN, a.qan, cq_ + size_t(c.r0) * kQLora, kQLora, qkv + kQLora, kQkvN, a.kvan,
+                       d_arow_ + c.r0, c.n, a.dsa ? kDsaTheta : kSwaTheta, cc, krow_ + size_t(c.r0) * kKvRow,
+                       cq8_ + size_t(c.r0) * kQLora, kQLora, cqs_ + size_t(c.r0) * (kQLora / 128), c.s);
+        else
+          attn_prep(qkv, kQkvN, a.qan, cq_ + size_t(c.r0) * kQLora, kQLora, qkv + kQLora, kQkvN, a.kvan,
+                    d_arow_ + c.r0, c.n, a.dsa ? kDsaTheta : kSwaTheta, cc, krow_ + size_t(c.r0) * kKvRow, c.s);
         if (a.dsa) {
-          dbg(c, "inp", inp_, kHidden * 2), dbg(c, "cqr", cqr_, kQLora * 2), dbg(c, "cq", cq_, kQLora * 2);
-          dbg(c, "kvr", kvr_, 640 * 2), dbg(c, "krow", krow_, kKvRow * 2);
+          dbg(c, "inp", inp_, kHidden * 2), dbg(c, "qkv", qkv_, kQkvN * 2), dbg(c, "cq", cq_, kQLora * 2);
+          dbg(c, "krow", krow_, kKvRow * 2);
         }
       };
       o.pdl = pdl();
@@ -203,11 +297,16 @@ void Engine::build_program() {
     POp o = op(n, {b.CQ}, {b.Q, b.Q576}, Rows::kHeads);
     o.run = [=](const PCtx& c) {
       AttnW& a = W(c).a;
-      bf16* q = q_ + size_t(c.r0) * a.qb.out;
-      exl3_linear(a.qb, cq_ + size_t(c.r0) * kQLora, c.n, kQLora, q, c.s, ws(c.sid));
+      if (qf8(c)) {  // P4781: c_q's e8b bytes from attn.prep; q_b + absorb + RoPE in one kernel (q not stored)
+        attn_q_fused(a.gqb.w, a.gqb.s, cq8_ + size_t(c.r0) * kQLora, cqs_ + size_t(c.r0) * (kQLora / 128), kQLora, c.n,
+                     a.uk, d_arow_ + c.r0, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s);
+        return;
+      }
+      bf16* q = q_ + size_t(c.r0) * a.qb_n;
+      aproj(a.lqb, a.gqb, cq_ + size_t(c.r0) * kQLora, kQLora, c.n, q, c.sid, c.s);
       attn_q_absorb(q, a.uk, d_arow_ + c.r0, c.n, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s);
     };
-    o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.qb, v); };
+    o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.lqb, v), mat(L_[L]->a.gqb, v); };
     o.pdl = pdl();
     return o;
   };
@@ -216,9 +315,14 @@ void Engine::build_program() {
     POp o = op("attn.gate", rd, {b.G}, Rows::kHeads);
     o.run = [=](const PCtx& c) {
       AttnW& a = W(c).a;
-      exl3_linear(a.gate, inp_ + size_t(c.r0) * kHidden, c.n, kHidden, g_ + size_t(c.r0) * a.gate.out, c.s, ws(c.sid));
+      if (gq8(c)) {  // P4784: attn.g8's e8b rows (SWA: rd = GQ, GQS)
+        aproj_q(a.ggate, gq8_ + size_t(c.r0) * kGqLd, gqs8_ + size_t(c.r0) * (kGqLd / 128), kGqLd, c.n,
+                g_ + size_t(c.r0) * a.gate_n, c.sid, c.s);
+        return;
+      }
+      aproj(a.lgate, a.ggate, inp_ + size_t(c.r0) * kHidden, kHidden, c.n, g_ + size_t(c.r0) * a.gate_n, c.sid, c.s);
     };
-    o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.gate, v); };
+    o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.lgate, v), mat(L_[L]->a.ggate, v); };
     o.pdl = pdl();
     return side(o, 1, patch::attn_side);
   };
@@ -229,8 +333,17 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         AttnW& a = W(c).a;
         const int h = ho(c);
-        attn_out(o_ + size_t(c.r0) * h * kKvLora, a.uv, g_ + size_t(c.r0) * a.gate.out, h * kVDim, c.n,
-                 y_ + size_t(c.r0) * h * kVDim, h * kVDim, c.s);
+        if (outmg(c)) {  // P2041: the merge of the two ranks' partials folded into the W_UV tile loads
+          const int r = c.rank;
+          attn_out_merge(part_ + size_t(2) * c.r0 * kAttnSlab + size_t(r) * c.n * kAttnSlab,
+                         recv_ + size_t(2) * c.r0 * kAttnSlab + size_t(1 - r) * c.n * kAttnSlab, a.sink + 16 * r, a.uv,
+                         g_ + size_t(c.r0) * a.gate_n, h * kVDim, c.n, y_ + size_t(c.r0) * h * kVDim, h * kVDim, c.s);
+        } else if (oq8(c))
+          attn_out_q(o_ + size_t(c.r0) * h * kKvLora, a.uv, g_ + size_t(c.r0) * a.gate_n, h * kVDim, c.n, yq(c, h),
+                     h * kVDim, yqs(c, h), c.s);
+        else
+          attn_out(o_ + size_t(c.r0) * h * kKvLora, a.uv, g_ + size_t(c.r0) * a.gate_n, h * kVDim, c.n,
+                   y_ + size_t(c.r0) * h * kVDim, h * kVDim, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
         const AttnWkvb& u = L_[L]->a.uv;
@@ -246,13 +359,14 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         AttnW& a = W(c).a;
         const int h = ho(c);
-        exl3_linear(a.o, y_ + size_t(c.r0) * h * kVDim, c.n, h * kVDim, zb_ + size_t(c.r0) * kHidden, c.s, ws(c.sid));
+        if (oq8(c)) aproj_q(a.go, yq(c, h), yqs(c, h), h * kVDim, c.n, zb_ + size_t(c.r0) * kHidden, c.sid, c.s);
+        else aproj(a.lo, a.go, y_ + size_t(c.r0) * h * kVDim, h * kVDim, c.n, zb_ + size_t(c.r0) * kHidden, c.sid, c.s);
         if (a.dsa) {
           dbg(c, "o", o_, 16 * kKvLora * 2), dbg(c, "g", g_, 16 * kVDim * 2), dbg(c, "y", y_, 16 * kVDim * 2);
           dbg(c, "zpart", zb_, kHidden * 2);
         }
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.o, v); };
+      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.lo, v), mat(L_[L]->a.go, v); };
       o.pdl = pdl();
       o.coll.kind = PColl::kAllReduce, o.coll.buf = b.ZB, o.coll.window = 1;
       v.push_back(o);
@@ -267,7 +381,7 @@ void Engine::build_program() {
         if (taps(c)) tap(tap_a_ + size_t(c.layer) * taps_.size() * kHidden, aout_, kHidden * 2, kHidden * 2, c.s);
         dbg(c, "aout", aout_, kHidden * 2);
       };
-      v.push_back(o);
+      v.push_back(sp_ihc(o));
     }
   };
   auto swa_ops = [&](std::vector<POp>& v) {
@@ -287,11 +401,14 @@ void Engine::build_program() {
     }
     {  // P759: the step rows into the ring beside q_b … the core (they read the step rows from krow_)
       POp o = op("swa.ring", {b.KROW}, {b.SWAN}, Rows::kRep);
-      o.run = [=](const PCtx& c) { attn_ring_store(krow_ + size_t(c.r0) * kKvRow, d_arow_ + c.r0, c.n, cache(c), c.s); };
+      o.run = [=](const PCtx& c) {
+        if (pring(c)) return;  // P2039: stored by the prep
+        attn_ring_store(krow_ + size_t(c.r0) * kKvRow, d_arow_ + c.r0, c.n, cache(c), c.s);
+      };
       o.pdl = pdl();
       v.push_back(side(o, 3, patch::dec_side));
     }
-    v.push_back(gate_op({b.INP}));
+    v.push_back(gate_op({b.GQ, b.GQS}));  // (P4784: GQ stands for the input — see ihc.attn)
     back_ops(v);
   };
   auto dsa_ops = [&](std::vector<POp>& v) {
@@ -303,24 +420,22 @@ void Engine::build_program() {
         AttnW& a = W(c).a;
         const int d = dsa_of_[c.layer];
         bf16* kt = kt_ + size_t(c.r0) * kIdxDim;
-        idx_proj(inp_ + size_t(c.r0) * kHidden, c.n, a.idx, idx_y_ + size_t(c.r0) * kIdxProjN, kt,
-                 hw_ + size_t(c.r0) * kIdxHeads, c.s);
+        float* y = idx_y_ + size_t(c.r0) * kIdxProjN;
+        lin_forward_f32(a.iproj, inp_ + size_t(c.r0) * kHidden, y, c.n, c.s);
+        idx_proj_epi(y, c.n, a.idx, kt, hw_ + size_t(c.r0) * kIdxHeads, c.s);
         idx_pool(kt, iseq(c), nseq(c), c.n, a.idx, ic_[d], c.s);
         if (kt_keep_)  // P168 long copy rounds: the step's raw keys kept (spec_commit)
           CUDA_CHECK(cudaMemcpyAsync(kt_st_ + (size_t(d) * c_.logit_rows + c.r0) * kIdxDim, kt, size_t(c.n) * kIdxDim * 2,
                                      cudaMemcpyDeviceToDevice, c.s));
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) {
-        v.push_back(L2Range{L_[L]->a.idx.proj_nk, size_t(kHidden) * kIdxProjN * 2});
-      };
+      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.iproj, v); };
       o.pdl = pdl();
       v.push_back(side(o, 3, patch::dec_side));
     }
     {
       POp o = op("idx.iq", {b.CQ}, {b.QI}, Rows::kRep);
       o.run = [=](const PCtx& c) {
-        exl3_linear(W(c).a.iq, cq_ + size_t(c.r0) * kQLora, c.n, kQLora, qi_ + size_t(c.r0) * kIdxHeads * kIdxDim, c.s,
-                    ws(c.sid));
+        lin_forward(W(c).a.iq, cq_ + size_t(c.r0) * kQLora, qi_ + size_t(c.r0) * kIdxHeads * kIdxDim, c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.iq, v); };
       o.pdl = pdl();
@@ -390,6 +505,7 @@ void Engine::build_program() {
     {
       POp o = op("dsa.merge", {b.PART, b.RECV}, {b.O}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
+        if (outmg(c)) return;  // P2041: folded by attn.out
         const int r = c.rank;
         const float* pb = part_ + size_t(2) * c.r0 * kAttnSlab;
         const float* rb = recv_ + size_t(2) * c.r0 * kAttnSlab;
@@ -406,7 +522,7 @@ void Engine::build_program() {
 
   // ---- FFN: the iHC pre (P2412: the attention's output norm folded in), dense (layer 0) or MoE, the output norm
   auto ihc_ffn = [&] {
-    POp o = op("ihc.ffn", {b.R, b.AOUT, b.PA, b.ZB}, {b.R, b.PF, b.INP, b.AOUT}, Rows::kRep);
+    POp o = op("ihc.ffn", {b.R, b.AOUT, b.PA, b.ZB}, {b.R, b.PF, b.INP, b.AOUT, b.GQ}, Rows::kRep);  // (GQ: above)
     o.run = [=](const PCtx& c) {
       Layer& l = W(c);
       bf16* R = R_ + size_t(c.r0) * kHcDim;
@@ -417,18 +533,18 @@ void Engine::build_program() {
     };
     o.weights = [this](int L, std::vector<L2Range>& v) { fn(L_[L]->hf, v); };
     o.pdl = pdl();
-    return o;
+    return sp_ihc(o);
   };
   auto dense_ops = [&](std::vector<POp>& v) {
     {  // gate, up, SiLU on all rows (lanes: the weights read once a chunk)
       POp o = op("dense.gu", {b.INP}, {b.A1}, Rows::kWhole);
       o.run = [=](const PCtx& c) {
         FfnW& f = W(c).f;
-        exl3_linear(f.gate, inp_, c.n, kHidden, g1_, c.s, xws_);
-        exl3_linear(f.up, inp_, c.n, kHidden, u1_, c.s, xws_);
-        silu_mul(g1_, u1_, size_t(c.n) * f.gate.out, a1_, c.s);
-        dbg(c, "finp", inp_, kHidden * 2), dbg(c, "g1", g1_, f.gate.out * 2), dbg(c, "u1", u1_, f.gate.out * 2);
-        dbg(c, "a1", a1_, f.gate.out * 2);
+        lin_forward(f.gate, inp_, g1_, c.n, c.s);
+        lin_forward(f.up, inp_, u1_, c.n, c.s);
+        silu_mul(g1_, u1_, size_t(c.n) * f.gate.n, a1_, c.s);
+        dbg(c, "finp", inp_, kHidden * 2), dbg(c, "g1", g1_, f.gate.n * 2), dbg(c, "u1", u1_, f.gate.n * 2);
+        dbg(c, "a1", a1_, f.gate.n * 2);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->f.gate, v), mat(L_[L]->f.up, v); };
       o.pdl = pdl();
@@ -438,7 +554,7 @@ void Engine::build_program() {
       POp o = op("dense.down", {b.A1}, {b.ZB}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         FfnW& f = W(c).f;
-        exl3_linear(f.down, a1_ + size_t(c.r0) * f.down.in, c.n, f.down.in, zb_ + size_t(c.r0) * kHidden, c.s, ws(c.sid));
+        lin_forward(f.down, a1_ + size_t(c.r0) * f.down.k, zb_ + size_t(c.r0) * kHidden, c.n, c.s);
         dbg(c, "fzpart", zb_, kHidden * 2);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->f.down, v); };
@@ -456,7 +572,8 @@ void Engine::build_program() {
                   mw_ + size_t(c.r0) * kTopK, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
-        v.push_back(L2Range{L_[L]->f.moe.router, size_t(kExperts) * kHidden * 2});
+        if (L_[L]->f.moe.router) v.push_back(L2Range{L_[L]->f.moe.router, size_t(kExperts) * kHidden * 2});
+        else mat(L_[L]->f.router, v);  // P2616: the router Lin's copy
       };
       v.push_back(side(o, 2, patch::route_side));
     }
@@ -464,28 +581,34 @@ void Engine::build_program() {
       POp o = op("moe.ldown", {b.INP}, {b.XL}, Rows::kRep);
       o.sp = true;
       o.run = [=](const PCtx& c) {
-        exl3_linear(W(c).f.ldown, inp_ + size_t(c.r0) * kHidden, c.n, kHidden, xl_ + size_t(c.r0) * kLatent, c.s,
-                    ws(c.sid));
+        lin_forward(W(c).f.ldown, inp_ + size_t(c.r0) * kHidden, xl_ + size_t(c.r0) * kLatent, c.n, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->f.ldown, v); };
       o.pdl = pdl();
       v.push_back(o);
     }
-    {  // the shared expert (this rank's 768): fp32(bf16(…)) for the latent up's sum (P1305 + P1306: pair, finishes)
-      POp o = op("moe.shared", {b.INP}, {b.Z32, b.A1}, Rows::kWhole);
+    {  // the shared expert (this rank's 768): its bf16 partial for the latent up's addmm (P4783 shared_lanes: lane by
+       // lane in a prompt chunk's lanes — rows r0 …; one call over the step elsewhere, r0 0)
+      POp o = op("moe.shared", {b.INP}, {b.ZS, b.A1}, Rows::kWhole);
       o.run = [=](const PCtx& c) {
         FfnW& f = W(c).f;
-        void* w = ws(c.sid);
-        if (!exl3_linear2_silu(f.gate, f.up, inp_, c.n, kHidden, a1_, c.s, w)) {
-          exl3_linear(f.gate, inp_, c.n, kHidden, g1_, c.s, w);
-          exl3_linear(f.up, inp_, c.n, kHidden, u1_, c.s, w);
-          silu_mul(g1_, u1_, size_t(c.n) * f.gate.out, a1_, c.s);
+        const size_t ri = size_t(c.r0) * f.gate.n;  // (g1_ / u1_ / a1_: [max_rows][6912], rows of 768 here)
+        const bf16* x = inp_ + size_t(c.r0) * kHidden;
+        bf16 *g1 = g1_ + ri, *u1 = u1_ + ri, *a1 = a1_ + ri;
+        // gate and up on the same x as one call: P671 lin_parts one launch at ≤ 32 rows (768 × 3072 split 2 each: two
+        // launches of 24 CTAs → one of 48; unit 36.0 → 32.8 µs at 1 row, 42.3 → 34.3 at 32), else one forward each
+        if (patch::on(patch::lin12_glu) && lin_glu_takes(f.gate, f.up, c.n)) {  // P778: gate ‖ up ‖ SiLU · up, one launch
+          lin_forward_glu(f.gate, f.up, x, a1, c.n, c.s);
+        } else {
+          const Lin* gu[2] = {&f.gate, &f.up};
+          const bf16* gx[2] = {x, x};
+          bf16* gy[2] = {g1, u1};
+          lin_forward_parts(gu, gx, gy, 2, c.n, c.s);
+          silu_mul(g1, u1, size_t(c.n) * f.gate.n, a1, c.s);
         }
-        if (!exl3_linear_round(f.down, a1_, c.n, f.down.in, z32_, c.s, w)) {
-          exl3_linear(f.down, a1_, c.n, f.down.in, z32_, c.s, w);
-          f32_round_bf16(z32_, size_t(c.n) * kHidden, c.s);
-        }
+        lin_forward(f.down, a1, zs_ + size_t(c.r0) * kHidden, c.n, c.s);
       };
+      o.by_lane = patch::shared_lanes;
       o.weights = [this](int L, std::vector<L2Range>& v) {
         mat(L_[L]->f.gate, v), mat(L_[L]->f.up, v), mat(L_[L]->f.down, v);
       };
@@ -497,17 +620,19 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) { moe_experts(W(c).f.moe, moe_, xl_, d_mids_, mw_, c.n, yl_, c.s); };
       v.push_back(o);
     }
-    {  // z = bf16(shared + yl · latent_up): one rounding (P1306: the bf16 copy in the finish)
-      POp o = op("moe.lup", {b.YL, b.Z32}, {b.ZB, b.Z32}, Rows::kCols);
+    {  // z = bf16(fp32(bf16 shared) + yl · latent_upᵀ): vLLM's addmm, one rounding
+      POp o = op("moe.lup", {b.YL, b.ZS}, {b.ZB, b.Z32}, Rows::kCols);
       o.run = [=](const PCtx& c) {
         FfnW& f = W(c).f;
         const bf16* yl = yl_ + size_t(c.r0) * kLatent;
-        float* z = z32_ + size_t(c.r0) * kHidden;
-        bf16* zb = zb_ + size_t(c.r0) * kHidden;
-        if (!exl3_linear_acc_bf16(f.lup, yl, c.n, kLatent, z, zb, c.s, ws(c.sid))) {
-          exl3_linear_acc(f.lup, yl, c.n, kLatent, z, c.s, ws(c.sid));
-          f32_to_bf16(z, size_t(c.n) * kHidden, zb, c.s);
+        bf16 *zs = zs_ + size_t(c.r0) * kHidden, *zb = zb_ + size_t(c.r0) * kHidden;
+        if (patch::on(patch::lin12_add) && lin_add_takes(f.lup, c.n)) {  // P776: the add in the GEMM's store (same bits)
+          lin_forward_add(f.lup, yl, zs, zb, c.n, c.s);
+          return;
         }
+        float* z = z32_ + size_t(c.r0) * kHidden;
+        lin_forward_f32(f.lup, yl, z, c.n, c.s);
+        add_round(zs, z, size_t(c.n) * kHidden, zb, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->f.lup, v); };
       o.pdl = pdl();
@@ -530,7 +655,7 @@ void Engine::build_program() {
         if (!f.dense) tap(tap_route_ + size_t(L) * taps_.size() * kTopK, d_mids_, kTopK * 4, kTopK * 4, c.s);
       }
     };
-    return o;
+    return sp_ihc(o);
   };
 
   auto make = [&](bool dsa, bool dense, bool engram) {
@@ -555,11 +680,13 @@ void Engine::build_program() {
   for (int L = 0; L < kLayers; L++) ks[L] = kinds[is_dsa(L)][L_[L]->f.dense][L_[L]->engram >= 0];
   p.layers(ks);
 
-  // ---- pre: the token embeddings (the 4 streams) and every Engram layer's hashes (the step's sequences)
+  // ---- pre: the token embeddings (the 4 streams; a picture's rows: the tower's) and every Engram layer's hashes
   {
     POp o = op("embed", {}, {b.R, b.HASH}, Rows::kWhole);
     o.run = [=](const PCtx& c) {
-      embed(emb_, emb_signs_, d_ids_, c.n, R_, nullptr, c.s);
+      embed(emb_, d_ids_, c.n, R_, c.s);
+      for (const auto& r : vruns_)  // set_input_embeds' rows: the tower's staging rows in all 4 streams (vLLM
+        embed(vis_->staging() + size_t(r[1]) * kHidden, d_iota_, r[2], R_ + size_t(r[0]) * kHcDim, c.s);  // merge)
       engram_hash(ehash_, d_ids_, c.n, d_starts_, B_, d_look_, d_hash_, c.s);
     };
     p.pre({o});
@@ -580,7 +707,7 @@ void Engine::build_program() {
         gather_rows(post_f_, 16, d_lrows_, R, pg_, 16, 16, c.s);
         ihc_head(head_, Rg_, fg_, pg_, R, ihc_ws_, hbuf_, c.s);
       }
-      exl3_linear(lm_, hbuf_, R, kHidden, lgh_, c.s, xws_);
+      lin_forward_f32(lm_, hbuf_, lgh_, R, c.s);
     };
     o.weights = [this](int, std::vector<L2Range>& v) { fn(head_, v), mat(lm_, v); };
     o.pdl = pdl();
@@ -596,4 +723,4 @@ void Engine::build_program() {
   }
 }
 
-}  // namespace hy4
+}  // namespace hy41

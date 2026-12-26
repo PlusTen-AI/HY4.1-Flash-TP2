@@ -1,426 +1,342 @@
 #!/usr/bin/env python3
-"""test_moe.py — kernels/moe (moe.h) on one real layer's weights:
-1. routing: ids and weights bitwise vs a torch fp32 reference of vLLM's formula (logits in the kernel's fixed order: lane c sums
-   k = 256i + 8c + j, then a lane tree;
-   sigmoid 0.5·tanh(0.5x)+0.5, stable descending top-16 of s + bias, cg::reduce tree sum, s · (3.998 / (Σ + 1e-20)))
-2. rank 0 / rank 1 partials vs a torch reference on dequantized experts (tools/ref/exl3_ref.py, same rounding points):
-   max abs / rel error
-3. batch invariance: rows of T = 1, 6, 64 bitwise equal to the same rows inside T = 4096 (routing and yl)
-4. ms per layer, L2 flushed before every call (CUDA events around the call alone, median): decode T = 1, 6 → GB/s on
-   the bytes read (router + the distinct experts' rank slices); prefill T = 4096 → TFLOPS
-  tools/agent.sh moe --gpu python3 engine/tests/test_moe.py --model /models/Hy4-flash-EXL3-4bpw"""
+"""test_moe.py — kernels/moe (moe.h) on synthetic data (no checkpoint):
+1. router: the bf16 instantiation (Hy4.1) == HY4's fp16 instantiation, bitwise (logits, ids, w), on router weights exact
+   in both formats, T = 1, 6, 32, 33, 300, P2603 / P2604 off and on (decode, fused decode route, prefill, P2604 logits)
+2. experts == a reference built from the library's verified pieces, bitwise (yl): per (token, slot) the library's
+   row-major chain k_ref on the rank's checkpoint slices (gate‖up, then down), torch for the elementwise steps (bf16
+   w13, SwiGLU-clamp in fp32 with silu x / (1 + exp(−x)): torch's exp if it equals the kernel's expf on every bf16
+   input, else the kernel's own silu helper), the library's quantizer k_act_tok, fl(d · w) → bf16, the slot-order fp32
+   sum → bf16. Synthetic full-width experts sliced as the tensor table does (gate rows 768r…, up rows 1536 + 768r…,
+   down K slice), ranks 0 and 1; skewed random routing (repeated experts, several n8 tiles / 64-row tiles), T = 1, 5,
+   32, 33, 700 (decode and prefill paths, both plans); batch invariance: T < 700 and a T = 1 call on row 345 equal to
+   the same rows of T = 700. Intermediate buffers poisoned (NaN) before every call.
+3. P2729 / P2730 (prefill experts) == the base, bitwise: yl and the down input (hq, hs), T = 33 / 700 / 8192, uniform
+   and skewed routing, each patch alone and both.
+4. (--time) ms by stage of one moe_experts call at T = 8192 (uniform, skewed, 16 hot experts).
+5. P2731 (decode T ≤ 8, one launch) == the base, bitwise yl, T = 1…8 on real routing windows (--routes) or skewed;
+   (--dec-time) one call's µs as a CUDA graph, L2 flushed, at 1 / 8 / 32 rows against the byte floor.
+  tools/agent.sh moe --gpu python3 engine/tests/test_moe.py [--time]"""
 import argparse
-import json
 import os
-import re
-import statistics
 import sys
 
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "..", "..", "tools", "ref"))
 import ext  # noqa: E402
-import exl3_ref  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--model", required=True)
-ap.add_argument("--layer", type=int, default=5)
 ap.add_argument("--log", default="/tmp/build-moe.log")
-ap.add_argument("--skip-ref", action="store_true", help="skip section 2")
-ap.add_argument("--prof", action="store_true", help="also µs per kernel (torch profiler, L2 flushed per call)")
-ap.add_argument("--patches-only", action="store_true", help="only section 5 (patches vs the base)")
-ap.add_argument("--bench", action="store_true", help="only section 6: prefill patches on the real routing (T 4096 / 8192)")
-ap.add_argument("--part", default="all", choices=["all", "bits", "time"], help="section 6: bitwise checks, timing or both")
-ap.add_argument("--router-only", action="store_true", help="section 6: only the router patches")
-ap.add_argument("--pf", default="", help="section 6: only these expert patch sets (comma list of PF_BITS / extra names)")
-ap.add_argument("--ncu", default="", help="only prefill experts calls on the real routing (ncu): patch sets split by /, "
-                "patches of a set by ','; each set 3 calls at T 4096 and 8192")
-ap.add_argument("--real", default="/work/results/ref/doc_long.safetensors,/work/results/ref/en_tools.safetensors,"
-                "/work/results/ref/ko_short.safetensors", help="reference dumps whose 'route' [42, T, 16] give real ids")
+ap.add_argument("--time", action="store_true", help="section 4: ms by stage at T = 8192")
+ap.add_argument("--routes", default="", help="section 5: real routing windows (json r1 / r8 / r32: [layer][rows][16])")
+ap.add_argument("--route-time", action="store_true", help="section 6: route call µs, old order vs P2616")
+ap.add_argument("--dec-time", action="store_true", help="section 5: decode call ms (graph, L2 flushed) at 1 / 8 / 32 rows")
 a = ap.parse_args()
-m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/model/patches.cc"], log=a.log)
-PATCHES = ["moe_route_topk"]
-PF_PATCHES = ["moe_pf_gu"]  # prefill expert patches (section 6)
-PF_DEFAULT = ["moe_pf_gu"]  # of those, on by default (patches.def): section 6 times base, defaults, defaults + each extra
-PF_EXTRA = []
-PF_BITS = PF_PATCHES + (["+".join(PF_PATCHES)] if len(PF_PATCHES) > 1 else [])
-for p_ in PF_PATCHES:
-    m.set_patch(p_, False)
-if a.bench or a.ncu:
-    a.patches_only = a.skip_ref = True
-for p_ in PATCHES:
-    m.set_patch(p_, False)  # sections 1–4: the base
+m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/kernels/linear/linear.cu", "src/core/weights.cc",
+                     "src/model/patches.cc"], log=a.log)
+print("[moe] built", flush=True)
 dev = torch.device("cuda")
 E, TOPK, H, LAT, IR = 512, 16, 3072, 1536, 768
-
-# ---- weights ---------------------------------------------------------------------------------------------------
-from safetensors import safe_open  # noqa: E402
-
-idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
-_fh = {}
+BAD = []
 
 
-def get(name):
-    f = idx[name]
-    if f not in _fh:
-        _fh[f] = safe_open(os.path.join(a.model, f), "pt")
-    return _fh[f].get_tensor(name)
+def ok(name, cond, detail=""):
+    print(f"[moe] {name}: {'ok' if cond else 'FAIL'}{' · ' + detail if detail else ''}", flush=True)
+    if not cond:
+        BAD.append(name)
 
 
-pre = f"model.layers.{a.layer}."
-router = get(pre + "mlp.gate.weight").to(dev).contiguous()
-bias = get(pre + "mlp.gate.e_score_correction_bias").to(dev).contiguous()
-norm_w = get(pre + "post_attention_layernorm.weight").to(dev)
-lat_down = {k: get(pre + "mlp.routed_expert_down_proj." + k).to(dev) for k in ("trellis", "suh", "svh")}
-X = {}
-for mat in ("gate", "up", "down"):
-    for k in ("trellis", "suh", "svh"):
-        X[mat, k] = torch.stack([get(f"{pre}mlp.experts.{e}.{mat}_proj.{k}") for e in range(E)]).contiguous()
-print(f"[moe] layer {a.layer}: router {tuple(router.shape)} {router.dtype}, bias {bias.dtype}, experts "
-      f"{tuple(X['gate', 'trellis'].shape)} {X['gate', 'trellis'].dtype}")
+def b16(t):
+    return t.contiguous().view(torch.int16)
 
 
-def rank_weights(r):
-    tgu, td = m.pack(r, X["gate", "trellis"], X["up", "trellis"], X["down", "trellis"])
-    sl = slice(IR * r, IR * r + IR)
-    return [router, bias, tgu.to(dev), td.to(dev),
-            torch.stack([X["gate", "suh"], X["up", "suh"]], 1).to(dev).contiguous(),
-            torch.stack([X["gate", "svh"][:, sl], X["up", "svh"][:, sl]], 1).to(dev).contiguous(),
-            X["down", "suh"][:, sl].to(dev).contiguous(), X["down", "svh"].to(dev).contiguous()]
+def b32(t):
+    return t.contiguous().view(torch.int32)
 
 
-RW = [rank_weights(0), rank_weights(1)] if not (a.bench or a.ncu) else [rank_weights(0)]
-m.set_layer(*RW[0])
-TMAX = 4096
-m.scratch(8192 if (a.bench or a.ncu) else TMAX)
-
-# ---- inputs: post-norm-like x, latent xl = bf16(EXL3 latent down(x)) -----------------------------------------------
-g = torch.Generator(device=dev).manual_seed(0)
-NX = 8192 if (a.bench or a.ncu) else TMAX
-x = (torch.randn(NX, H, device=dev, generator=g) * norm_w.float()).to(torch.bfloat16).contiguous()
-xl = exl3_ref.linear(x, lat_down).to(torch.bfloat16).contiguous()
-
-# ---- 6. prefill expert patches on the real routing ------------------------------------------------------------------
-if a.bench or a.ncu:
-    rr = [safe_open(f, "pt").get_tensor("route")[a.layer].int() for f in a.real.split(",")]
-    rid = torch.cat(rr + rr)[:8192].to(dev).contiguous()  # dumps back to back (doc_long 4176 + …), repeated to 8192
-    _, rw_ = m.route(x)
-    flush = torch.ones(64 << 20, dtype=torch.float32, device=dev)
-    flop1 = 2 * TOPK * (2 * LAT * IR + IR * LAT)
-
-    def timed6(fn, reps=9):
-        ts = []
-        for _ in range(reps):
-            flush.sum()
-            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            s.record()
-            fn()
-            e.record()
-            torch.cuda.synchronize()
-            ts.append(s.elapsed_time(e))
-        return statistics.median(ts)
-
-    if a.ncu:  # sets separated by "/", patches of a set by ","; each set: 3 calls at T = 4096 (and 8192), L2 flushed
-        for set_ in a.ncu.split("/"):
-            for q in PF_PATCHES:
-                m.set_patch(q, q in set_.split(","))
-            for T in (4096, 8192):
-                for _ in range(3):
-                    flush.sum()
-                    m.experts(xl[:T], rid[:T], rw_[:T])
-                torch.cuda.synchronize()
-        sys.exit(0)
-    c = torch.bincount(rid[:4096].flatten().long(), minlength=E)
-    print(f"[moe] 6. real routing layer {a.layer} T=4096: {(c > 0).sum().item()} experts, max {c.max().item()} rows, "
-          f"mean {c.float().mean().item():.1f}")
-    ok6 = True
-    cases = [(0, 1), (7, 2), (100, 6), (300, 32), (400, 33), (500, 64), (600, 65), (700, 100), (0, 1000), (0, 4096),
-             (0, 8192)]
-    for pn in ([q for q in PF_BITS if not a.pf or q in a.pf.split(",")] if a.part != "time" and not a.router_only else []):
-        bad = []
-        for (t0, T) in cases:
-            for src, ids_ in (("real", rid), ("rand", None)):
-                if ids_ is None:
-                    if T > TMAX:
-                        continue
-                    i2, w2 = m.route(x[t0:t0 + T].contiguous())
-                else:
-                    i2, w2 = ids_[t0:t0 + T].contiguous(), rw_[t0:t0 + T].contiguous()
-                ls = xl[t0:t0 + T].contiguous()
-                ys = []
-                for on in (False, True):
-                    for q in pn.split("+"):
-                        m.set_patch(q, on)
-                    m.poison()  # NaN intermediates: a skipped store shows
-                    ys.append(m.experts(ls, i2, w2).view(torch.int16).clone())
-                if not torch.equal(ys[0], ys[1]):
-                    bad.append(f"{src} T={T}: {(ys[0] != ys[1]).any(1).sum().item()} rows")
-        ok6 &= not bad
-        print(f"  {pn}: real + random routing T = " + ", ".join(str(T) for _, T in cases) +
-              (" bitwise identical to the base" if not bad else " DIFFERENT: " + "; ".join(bad)))
-        for q in pn.split("+"):
-            m.set_patch(q, False)
-    sets = [[], PF_DEFAULT] + [PF_DEFAULT + x for x in PF_EXTRA if not a.pf or "+".join(x) in a.pf.split(",")]
-    if a.part != "bits" and not a.router_only:
-        res = {}
-        for T in (4096, 8192):
-            ts = [[] for _ in sets]
-            for _ in range(9):  # the sets interleaved, one call each a round (drift / other GPU users hit all alike)
-                for i, st in enumerate(sets):
-                    for q in PF_PATCHES:
-                        m.set_patch(q, q in st)
-                    ts[i].append(timed6(lambda: m.experts(xl[:T], rid[:T], rw_[:T]), reps=1))
-            res[T] = [statistics.median(v) for v in ts]
-        for i, st in enumerate(sets):
-            print(f"  {'+'.join(st) or 'base'}: " + " · ".join(
-                f"T={T} {res[T][i]:.3f} ms ({flop1 * T / res[T][i] / 1e9:.1f} TFLOPS)" for T in (4096, 8192)))
-        for q in PF_PATCHES:
-            m.set_patch(q, False)
-    RT_PATCHES = ["moe_route_pf"]  # prefill router patches: logits, ids, w bitwise; route ms
-    bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
-    for pn in RT_PATCHES:
-        if a.part != "time":
-            bad = []
-            for (t0, T) in ((0, 33), (5, 100), (0, 1000), (3, 2049), (1, 4095), (0, 4096), (0, 8192)):
-                xs = x[t0:t0 + T].contiguous()
-                res = []
-                for on in (False, True):
-                    m.set_patch(pn, on)
-                    i2, w2 = m.route(xs)
-                    res.append([i2.clone(), bits(w2).clone(), bits(m.logits(T)).clone()])
-                if any(not torch.equal(u, v) for u, v in zip(*res)):
-                    bad.append(f"T={T}")
-            ok6 &= not bad
-            print(f"  {pn}: T = 33, 100, 1000, 2049, 4095, 4096, 8192 " +
-                  ("bitwise identical to the base (logits, ids, w)" if not bad else "DIFFERENT: " + ", ".join(bad)))
-        if a.part != "bits":
-            line = []
-            for T in (4096, 8192):
-                tt = []
-                for on in (False, True):
-                    m.set_patch(pn, on)
-                    tt.append(timed6(lambda: m.route(x[:T])))
-                line.append(f"T={T} {tt[0]:.3f} → {tt[1]:.3f} ms")
-            print(f"  {pn}: route " + " · ".join(line))
-        m.set_patch(pn, False)
-    if a.prof and a.part != "bits":
-        from torch.profiler import ProfilerActivity, profile
-        for st in sets[1:]:
-            for pn in PF_PATCHES:
-                m.set_patch(pn, pn in st)
-            for T in (4096, 8192):
-                with profile(activities=[ProfilerActivity.CUDA]) as pr:
-                    for _ in range(3):
-                        flush.sum()
-                        m.experts(xl[:T], rid[:T], rw_[:T])
-                    torch.cuda.synchronize()
-                tot = {}
-                for ev in pr.events():
-                    km = re.search(r"\b(k_\w+)", ev.name)
-                    if ev.device_type == torch.autograd.DeviceType.CUDA and km:
-                        tot[km.group(1)] = tot.get(km.group(1), 0) + ev.device_time / 3
-                print(f"  prof {'+'.join(st)} T={T}: " +
-                      ", ".join(f"{k} {v:.0f}" for k, v in tot.items()) + " µs")
-    print(f"[moe] gates: prefill patches {'ok' if ok6 else 'FAIL'}")
-    sys.exit(0)
+g = torch.Generator(device=dev).manual_seed(20261225)
 
 
-# ---- 1. routing ----------------------------------------------------------------------------------------------------
-def ref_logits(x):
-    T = x.shape[0]
-    xf = x.float().view(T, 12, 32, 8)
-    W = router.float().view(E, 12, 32, 8)
-    acc = torch.zeros(T, E, 32, device=dev)
-    for i in range(12):
-        for j in range(8):
-            acc = acc + xf[:, None, i, :, j] * W[None, :, i, :, j]
-    for k in (16, 8, 4, 2, 1):
-        acc = acc[..., :k] + acc[..., k:2 * k]
-    return acc[..., 0]
+def randn(*s):
+    return torch.randn(*s, generator=g, device=dev)
 
 
-def ref_route(lg):
-    s = 0.5 * torch.tanh(0.5 * lg) + 0.5
-    sel = s + bias[None]
-    order = torch.sort(sel, dim=1, descending=True, stable=True).indices[:, :TOPK]
-    ss = torch.gather(s, 1, order)
-    v = torch.cat([ss, torch.zeros_like(ss)], 1)
-    for k in (16, 8, 4, 2, 1):
-        v = v[:, :k] + v[:, k:2 * k]
-    scale = torch.tensor(3.998, dtype=torch.float32, device=dev) / (v[:, :1] + 1e-20)
-    return order.int(), ss * scale
+def rbytes(*s):
+    return torch.randint(0, 256, s, generator=g, device=dev, dtype=torch.uint8)
 
 
-bits = lambda t: t.contiguous().view(torch.int32)  # noqa: E731
-ids, w = m.route(x)
-lg = m.logits(TMAX)
-rl = ref_logits(x)
-rids, rw = ref_route(rl)
-nlog = (bits(lg) != bits(rl)).sum().item()
-nid = (ids != rids).any(1).sum().item()
-nw = (bits(w) != bits(rw)).any(1).sum().item()
-print(f"[moe] 1. routing T={TMAX}: logits {nlog} of {lg.numel()} differ in bits; ids differ in {nid} rows, weights in "
-      f"{nw} rows; Σw range [{w.sum(1).min():.6f}, {w.sum(1).max():.6f}]; distinct experts {ids.unique().numel()}")
-ok1 = nlog == 0 and nid == 0 and nw == 0
-ok2 = ok3 = True
+# ---- 1. router: bf16 instantiation vs HY4's fp16 instantiation ----------------------------------------------------------
+TR = [1, 6, 32, 33, 300]
+wr = (randn(E, H) * 0.02).to(torch.bfloat16)
+wr = torch.where(wr.float().abs() < 2.0 ** -14, torch.zeros_like(wr), wr).contiguous()  # fp16 normals only
+wr16 = wr.half().contiguous()
+assert torch.equal(wr16.float(), wr.float()), "router weights not exact in fp16"
+bias = (randn(E) * 0.02).float().contiguous()
+xr = randn(max(TR), H).to(torch.bfloat16).contiguous()
+m.set_layer(wr, bias, torch.zeros(16, dtype=torch.uint8, device=dev))
+m.scratch(8192)
+m.set_patch("moe_route_seq", False)  # section 1 tests the old order's kernels (P2616: section 6)
+PATCHES = ["moe_route_topk", "moe_route_pf"]
+res = {}
+for on in (False, True):
+    for p_ in PATCHES:
+        m.set_patch(p_, on)
+    for T in TR:
+        xs = xr[:T].contiguous()
+        for inst in ("f16", "bf16"):
+            ids, w = m.route_f16(wr16, xs) if inst == "f16" else m.route(xs)
+            res[on, T, inst] = (ids.clone(), b32(w).clone(), b32(m.logits(T)).clone())
+for p_ in PATCHES:
+    m.set_patch(p_, True)  # the defaults (patches.def)
+for T in TR:
+    base = res[False, T, "f16"]
+    for on in (False, True):
+        for inst in ("f16", "bf16"):
+            if (on, inst) == (False, "f16"):
+                continue
+            r = res[on, T, inst]
+            same = [torch.equal(x_, y_) for x_, y_ in zip(base, r)]
+            ok(f"1. router T={T} {inst} patches {'on' if on else 'off'} == fp16 base", all(same),
+               "" if all(same) else "differ: " + ", ".join(n for n, s in zip(("ids", "w", "logits"), same) if not s))
+    ids = base[0]
+    ok(f"1. router T={T} ids sane", bool(((ids >= 0) & (ids < E)).all()) and
+       all(len(set(row)) == TOPK for row in ids.tolist()))
 
-# ---- 2. partials vs the dequantized reference --------------------------------------------------------------------
+m.set_patch("moe_route_seq", True)
+
+# ---- 2. experts ---------------------------------------------------------------------------------------------------------
+# silu: torch's exp against the kernel's expf, every bf16 input
+gall = torch.arange(-32768, 32768, dtype=torch.int32, device=dev).to(torch.int16).view(torch.bfloat16)
+gall = gall[torch.isfinite(gall.float())].contiguous()
 
 
-def ref_partial(xl, ids, w, r):
-    T = xl.shape[0]
-    sl = slice(IR * r, IR * r + IR)
-    ts = slice(48 * r, 48 * r + 48)
-    o = torch.zeros(T * TOPK, LAT, dtype=torch.bfloat16, device=dev)
-    fid, fw = ids.flatten().long(), w.flatten()
-    for e in fid.unique().tolist():
-        pr = (fid == e).nonzero()[:, 0]
-        xe = xl[pr // TOPK]
-        gt = {"trellis": X["gate", "trellis"][e][:, ts].to(dev), "suh": X["gate", "suh"][e].to(dev),
-              "svh": X["gate", "svh"][e][sl].to(dev)}
-        ut = {"trellis": X["up", "trellis"][e][:, ts].to(dev), "suh": X["up", "suh"][e].to(dev),
-              "svh": X["up", "svh"][e][sl].to(dev)}
-        dt = {"trellis": X["down", "trellis"][e][ts].to(dev), "suh": X["down", "suh"][e][sl].to(dev),
-              "svh": X["down", "svh"][e].to(dev)}
-        gg = exl3_ref.linear(xe, gt).to(torch.bfloat16).float().clamp(max=10.0)
-        uu = exl3_ref.linear(xe, ut).to(torch.bfloat16).float().clamp(-10.0, 10.0)
-        act = (gg / (1.0 + torch.exp(-gg))).to(torch.bfloat16).float()
-        aa = (act * uu).to(torch.bfloat16)
-        y = exl3_ref.linear(aa, dt)
-        o[pr] = (y * fw[pr, None]).to(torch.bfloat16)
+def silu_torch(gb):
+    gg = gb.float().clamp(max=10.0)
+    return (gg / (1.0 + torch.exp(-gg))).to(torch.bfloat16)
+
+
+nd = int((b16(silu_torch(gall)) != b16(m.silu(gall))).sum())
+USE_HELPER = nd > 0
+print(f"[moe] silu: torch exp vs kernel expf differ on {nd} of {gall.numel()} bf16 inputs → reference silu from "
+      f"{'the kernel helper' if USE_HELPER else 'torch'}", flush=True)
+
+
+def silu_ref(gb):
+    return m.silu(gb.contiguous()) if USE_HELPER else silu_torch(gb)
+
+
+def scales(*s):  # bf16 bits, magnitudes that drive g / u past the ±10 clamp now and then
+    return b16((randn(*s).abs() * 0.03 + 1e-3).to(torch.bfloat16))
+
+
+# full-width synthetic experts, the checkpoint's form: gate_up_proj_packed [512, 3072 rows, 1536 / 2 B] (gate rows
+# 0..1535, up rows 1536..3071), scales [512, 3072, 12]; down_proj_packed [512, 1536 rows, 768 B], scales [512, 1536, 12]
+FGU, FGUS = rbytes(E, 2 * LAT, LAT // 2), scales(E, 2 * LAT, LAT // 128)
+FDN, FDNS = rbytes(E, LAT, LAT // 2), scales(E, LAT, LAT // 128)
+
+TX = 700
+xl = randn(TX, LAT).to(torch.bfloat16).contiguous()
+hot = torch.ones(E, device=dev)
+hot[:20] = 40.0  # 20 hot experts: many rows an expert (several n8 tiles at T ≤ 32, several 64-row tiles at 700)
+rid = torch.multinomial(hot.expand(TX, E).contiguous(), TOPK, replacement=False, generator=g).int().contiguous()
+rw = (torch.rand(TX, TOPK, generator=g, device=dev) * 0.5).float().contiguous()
+cnt = torch.bincount(rid.flatten().long(), minlength=E)
+print(f"[moe] routing T={TX}: {(cnt > 0).sum().item()} experts, max {cnt.max().item()} rows; T=32: "
+      f"max {torch.bincount(rid[:32].flatten().long(), minlength=E).max().item()} rows", flush=True)
+
+
+def ref_yl(T, S):
+    """S = (gu codes [512, 1536, 768], gu scales, dn codes [512, 1536, 384], dn scales) of the rank"""
+    gu, gus, dn, dns = S
+    xq, xs = m.act(xl[:T].contiguous())
+    ids, w = rid[:T], rw[:T]
+    O = torch.zeros(T, TOPK, LAT, device=dev)
+    for e in ids.unique().tolist():
+        rows, slot = torch.where(ids == e)
+        w13 = m.ref(xq[rows].contiguous(), xs[rows].contiguous(), gu[e], gus[e]).to(torch.bfloat16)
+        act = silu_ref(w13[:, :IR])
+        h = (act.float() * w13[:, IR:].float().clamp(-10.0, 10.0)).to(torch.bfloat16).contiguous()
+        hq, hs = m.act(h)
+        d = m.ref(hq, hs, dn[e], dns[e])
+        O[rows, slot] = (d * w[rows, slot][:, None]).to(torch.bfloat16).float()
     acc = torch.zeros(T, LAT, device=dev)
-    o = o.view(T, TOPK, LAT)
     for k in range(TOPK):
-        acc = acc + o[:, k].float()
+        acc = acc + O[:, k]
     return acc.to(torch.bfloat16)
 
 
-if not a.skip_ref and not a.patches_only:
-    T2 = 64
-    for r in (0, 1):
-        m.set_layer(*RW[r])
-        y = m.experts(xl[:T2], ids[:T2], w[:T2]).float()
-        ref = ref_partial(xl[:T2], ids[:T2], w[:T2], r).float()
-        d = (y - ref).abs()
-        rel = d.max().item() / ref.abs().max().item()
-        same = (y == ref).float().mean().item()
-        print(f"[moe] 2. rank {r} partial T={T2}: max |Δ| {d.max().item():.3e} (max |ref| {ref.abs().max().item():.3f}, "
-              f"rel {rel:.2e}), mean |Δ| {d.mean().item():.2e}, {100 * same:.2f}% elements equal")
-        ok2 = ok2 and rel < 1e-2
-    m.set_layer(*RW[0])
+for r in (0, 1):
+    S = (torch.cat([FGU[:, IR * r:IR * r + IR], FGU[:, LAT + IR * r:LAT + IR * r + IR]], 1).contiguous(),
+         torch.cat([FGUS[:, IR * r:IR * r + IR], FGUS[:, LAT + IR * r:LAT + IR * r + IR]], 1).contiguous(),
+         FDN[:, :, (IR // 2) * r:(IR // 2) * (r + 1)].contiguous(),
+         FDNS[:, :, (IR // 128) * r:(IR // 128) * (r + 1)].contiguous())
+    m.set_layer(wr, bias, m.pack(*S))
+    out = {}
+    for T in (700, 1, 5, 32, 33):
+        m.poison()
+        out[T] = m.experts(xl[:T].contiguous(), rid[:T].contiguous(), rw[:T].contiguous()).clone()
+        ref = ref_yl(T, S)
+        bad = (b16(out[T]) != b16(ref))
+        dmax = (out[T].float() - ref.float()).abs().max().item()
+        ok(f"2. rank {r} T={T} ({'decode' if T <= 32 else 'prefill'}) == reference", not bool(bad.any()),
+           f"{int(bad.sum())} of {bad.numel()} values differ, max |diff| {dmax:.3g}, |ref| max "
+           f"{ref.float().abs().max().item():.3g}" if bad.any() else f"|yl| max {ref.float().abs().max().item():.3g}")
+        if T < 700:
+            ok(f"2. rank {r} T={T} rows == T=700 rows", torch.equal(b16(out[T]), b16(out[700][:T])))
+    m.poison()
+    y1 = m.experts(xl[345:346].contiguous(), rid[345:346].contiguous(), rw[345:346].contiguous())
+    ok(f"2. rank {r} T=1 row 345 == T=700 row 345", torch.equal(b16(y1), b16(out[700][345:346])))
+    del S
 
-# ---- 3. batch invariance -------------------------------------------------------------------------------------------
-yl_full = m.experts(xl, ids, w)
-for (t0, T) in ((7, 1), (100, 6), (1000, 64)):
-    s = slice(t0, t0 + T)
-    i2, w2 = m.route(x[s].contiguous())
-    y2 = m.experts(xl[s].contiguous(), i2, w2)
-    bad_r = ((i2 != ids[s]).any(1) | (bits(w2) != bits(w[s])).any(1)).sum().item()
-    bad_y = (y2.view(torch.int16) != yl_full[s].view(torch.int16)).any(1).sum().item()
-    print(f"[moe] 3. T={T} (rows {t0}…) vs the same rows of T={TMAX}: routing differs in {bad_r} rows, yl in {bad_y} rows")
-    ok3 = ok3 and bad_r == 0 and bad_y == 0
-y_again = m.experts(xl, ids, w)
-rep = (y_again.view(torch.int16) != yl_full.view(torch.int16)).sum().item()
-print(f"[moe] 3. T={TMAX} run twice: {rep} elements differ")
-ok3 = ok3 and rep == 0
-
-# ---- 4. timing ----------------------------------------------------------------------------------------------------
-flush = torch.ones(64 << 20, dtype=torch.float32, device=dev)  # 256 MB, read (not written) to evict L2 clean
-EXP_BYTES = (96 * 48 * 2 + 48 * 96) * 128 + (2 * LAT + 2 * IR + IR + LAT) * 2  # one expert's rank slice
-ROUTER_BYTES = E * H * 2 + E * 4
+# ---- 3. P2729 moe_pf_fuse / P2730 moe_pf_pw == the base (both off), bitwise: yl and the down input (hq, hs) ---------
+# the rank-1 experts packed above; uniform and skewed routing (expert weights e^(σ·N(0,1)), σ = 1), T = 33, 700, 8192
+XB = randn(8192, LAT).to(torch.bfloat16).contiguous()
 
 
-def timed(fn, reps):
-    ts = []
-    for i in range(reps):
-        flush.sum()
-        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        s.record()
-        fn(i)
-        e.record()
-        torch.cuda.synchronize()
-        ts.append(s.elapsed_time(e))
-    return statistics.median(ts)
+def routing(T, sig):
+    pw = torch.exp(randn(E) * sig) if sig > 0 else torch.ones(E, device=dev)
+    ids_ = torch.multinomial(pw.expand(T, E).contiguous(), TOPK, replacement=False, generator=g).int().contiguous()
+    return ids_, (torch.rand(T, TOPK, generator=g, device=dev) * 0.5).float().contiguous()
 
 
-for T in (() if a.patches_only else (1, 6)):
-    reps = 21
-    win = [x[i * 37 % (TMAX - T):][:T].contiguous() for i in range(reps)]
-    lat = [xl[i * 37 % (TMAX - T):][:T].contiguous() for i in range(reps)]
-    rt = [m.route(v) for v in win]
-    used = []
-    for i in range(reps):
-        m.experts(lat[i], *rt[i])
-        used.append(m.used())
-    t_r = timed(lambda i: m.route(win[i]), reps)
-    t_e = timed(lambda i: m.experts(lat[i], *rt[i]), reps)
-    u = statistics.median(used)
-    print(f"[moe] 4. decode T={T}: route {t_r * 1e3:.1f} µs ({ROUTER_BYTES / t_r / 1e6:.0f} GB/s), experts "
-          f"{t_e * 1e3:.1f} µs for {u:.0f} distinct experts ({u * EXP_BYTES / 1e6:.1f} MB → "
-          f"{u * EXP_BYTES / t_e / 1e6:.0f} GB/s), layer {(t_r + t_e) * 1e3:.1f} µs")
+ROUT = {(T, sig): routing(T, sig) for T in (33, 700, 8192) for sig in (0.0, 1.0)}
+ARMS = ((False, False, False), (True, False, False), (True, True, False), (False, True, False), (True, True, True))
+# (P2729 moe_pf_fuse, P2730 moe_pf_pw, P2732 moe_pf_epi); first = base
 
-T = TMAX
-t_r = timed(lambda i: m.route(x), 5)
-t_e = timed(lambda i: m.experts(xl, ids, w), 5)
-flop = 2 * T * TOPK * (2 * LAT * IR + IR * LAT)
-if not a.patches_only:
-  print(f"[moe] 4. prefill T={T}: route {t_r:.3f} ms, experts {t_e:.3f} ms ({flop / t_e / 1e9:.1f} TFLOPS on "
-      f"{flop / 1e9:.0f} GFLOP), layer {t_r + t_e:.3f} ms")
-if a.prof:
-    from torch.profiler import ProfilerActivity, profile
-    for T in (1, 6, TMAX):
-        xs, ls = x[:T].contiguous(), xl[:T].contiguous()
-        rr = m.route(xs)
-        with profile(activities=[ProfilerActivity.CUDA]) as pr:
-            for _ in range(5):
-                flush.sum()
-                m.route(xs)
-                m.experts(ls, *rr)
-            torch.cuda.synchronize()
-        tot = {}
-        for ev in pr.events():
-            km = re.search(r"\b(k_\w+)", ev.name)
-            if ev.device_type == torch.autograd.DeviceType.CUDA and km:
-                k = km.group(1)
-                tot[k] = tot.get(k, 0) + ev.device_time / 5
-        print(f"[moe] prof T={T}: " + ", ".join(f"{k} {v:.1f}" for k, v in tot.items()) + " µs")
-# ---- 5. patches vs the base: bitwise, then µs per call (L2 flushed) ----------------------------------------------
-ok5 = True
-print("[moe] 5. patches vs the base (bitwise: ids, w, logits, yl; time: L2 flushed, median)")
-for pn in PATCHES:
-    same = True
-    for (t0, T) in ((0, 1), (7, 2), (9, 4), (100, 6), (200, 8), (300, 32), (400, 33), (500, 100), (0, TMAX)):
-        s_ = slice(t0, t0 + T)
-        xs, ls = x[s_].contiguous(), xl[s_].contiguous()
-        res = {}
-        for on in (False, True):
-            m.set_patch(pn, on)
-            i2, w2 = m.route(xs)
-            lg2 = m.logits(T)
-            y2 = m.experts(ls, i2, w2)
-            res[on] = [i2, bits(w2), bits(lg2), y2.view(torch.int16)]
-        d = [k for k, (u, v) in enumerate(zip(res[False], res[True])) if not torch.equal(u, v)]
-        if d:
-            print(f"  {pn} T={T}: DIFFERENT in {d}")
-        same &= not d
-    ok5 &= same
-    print(f"  {pn}: T = 1, 2, 4, 6, 8, 32, 33, 100, {TMAX} {'bitwise identical to the base' if same else 'DIFFERENT'}")
-    line = []
-    for T in (1, 6, TMAX):
-        reps = 21 if T < TMAX else 5
-        win = [x[i * 37 % (TMAX - T + 1):][:T].contiguous() for i in range(reps)]
-        lat = [xl[i * 37 % (TMAX - T + 1):][:T].contiguous() for i in range(reps)]
-        rt = [m.route(v) for v in win]
-        tt = []
-        for on in (False, True):
-            m.set_patch(pn, on)
-            tt.append((timed(lambda i: m.route(win[i]), reps), timed(lambda i: m.experts(lat[i], *rt[i]), reps)))
-        f = (lambda v: f"{v * 1e3:.1f} µs") if T < TMAX else (lambda v: f"{v:.3f} ms")
-        line.append(f"T={T} route {f(tt[0][0])} → {f(tt[1][0])}, experts {f(tt[0][1])} → {f(tt[1][1])}")
-    print(f"  {pn}: " + " · ".join(line))
-    m.set_patch(pn, False)
-print(f"[moe] gates: patches {'ok' if ok5 else 'FAIL'}")
-print(f"[moe] gates: routing {'ok' if ok1 else 'FAIL'} · partials {'ok' if ok2 else 'FAIL'} · invariance "
-      f"{'ok' if ok3 else 'FAIL'}")
+
+def arm(fu, pw, ep=True):
+    m.set_patch("moe_pf_fuse", fu)
+    m.set_patch("moe_pf_pw", pw)
+    m.set_patch("moe_pf_epi", ep)
+
+
+for (T, sig), (ids_, w_) in ROUT.items():
+    got = []
+    for fu, pw, ep in ARMS:
+        arm(fu, pw, ep)
+        m.poison()
+        y_ = m.experts(XB[:T].contiguous(), ids_, w_).clone()
+        hq_, hs_, inf_ = m.inter(T * TOPK)
+        got.append((y_, hq_.clone(), hs_.clone(), inf_.tolist()))
+    y0, q0, s0, i0 = got[0]
+    for (fu, pw, ep), (y1, q1, s1, i1) in zip(ARMS[1:], got[1:]):
+        nd = [int((b16(y0) != b16(y1)).sum()), int((q0 != q1).sum()), int((b32(s0) != b32(s1)).sum())]
+        name = " + ".join(n for n, on in (("P2729", fu), ("P2730", pw), ("P2732", ep and fu and pw)) if on)
+        ok(f"3. {name} T={T} σ={sig:g} == base ({i0[0]} tiles, {i0[1]} experts)", nd == [0, 0, 0] and i0 == i1,
+           f"yl / hq / hs differ: {nd}")
+arm(True, True, True)
+
+# ---- 4. ms by stage, T = 8192 (one layer call, after a warm one; 10 calls averaged) ------------------------------------
+if a.time:
+    STG = ("act", "plan", "gate/up", "swiglu+q", "down", "comb")
+    # hot16: every token on experts 0…15 (own order) — weights mostly from L2: the kernels' SM-side time
+    hot = torch.argsort(torch.rand(8192, E, generator=g, device=dev)[:, :TOPK], 1).int().contiguous()
+    ROUT["hot16"] = (hot, (torch.rand(8192, TOPK, generator=g, device=dev) * 0.5).float().contiguous())
+    # (P2729 alone, the base and its exact grid: run 1 / run 2 logs of 2026-12-26 — results/runs/2026-12-25-hy41/speed/6b-moe)
+    # (P2729 + P2730 without P2732: run 9 of 12-26, hy41-k-moe 35b74512 — uniform 12.10, hot16 10.10 ms)
+    for key in (0.0, 1.0, "hot16"):
+        ids_, w_ = ROUT[key] if key == "hot16" else ROUT[8192, key]
+        # (C, 6f-moe frun1–3 of 12-26 — gate/up uniform / skewed / hot16: P2732 with epilogue warps 5.64 / 5.58 / 5.24,
+        # interleaved (now P2732) 5.38 / 5.33 / 4.82, smooth schedule 5.41 / — / 4.75, h through shared memory 6.08 / 6.11
+        # / 5.22 ms)
+        for name, ep in (("P2732 on", True), ("P2732 off", False)):
+            arm(True, True, ep)
+            t = m.prof(XB, ids_, w_, 10, False)
+            print(f"[moe] t {key if key == 'hot16' else f'σ={key:g}'} {name:16s} total {sum(t):7.3f} ms · " +
+                  " · ".join(f"{n} {v:.3f}" for n, v in zip(STG, t)), flush=True)
+    arm(True, True, True)
+
+# ---- 5. P2731 moe_dec_fused == the base (off), bitwise yl, T = 1 … 8; real routing windows when given ---------------
+import json  # noqa: E402
+
+if a.routes:
+    RJ = json.load(open(a.routes))
+    RR = {k: torch.tensor(v, dtype=torch.int32, device=dev) for k, v in RJ.items()}  # [41, rows, 16]
+else:
+    RR = {"r8": torch.stack([routing(8, 1.0)[0] for _ in range(8)])}
+nL = RR["r8"].shape[0]
+nd = 0
+for T in range(1, 9):
+    for L in range(nL):
+        ids_ = RR["r8"][L, :T].contiguous()
+        w_ = (torch.rand(T, TOPK, generator=g, device=dev) * 0.5).float().contiguous()
+        x_ = randn(T, LAT).to(torch.bfloat16).contiguous()
+        m.set_patch("moe_dec_fused", False)
+        y0 = m.experts(x_, ids_, w_).clone()
+        m.set_patch("moe_dec_fused", True)
+        y1 = m.experts(x_, ids_, w_).clone()
+        nd += int((b16(y0) != b16(y1)).sum())
+ok(f"5. P2731 T=1…8 × {nL} routings ({'real' if a.routes else 'skewed'}) == base", nd == 0, f"{nd} values differ")
+if a.dec_time and a.routes:
+    EB = 1824768  # an expert a rank (P41::kExpertBytes)
+    for T, key in ((1, "r1"), (8, "r8"), (32, "r32")):
+        ids_all = RR[key].contiguous()
+        w_all = (torch.rand(*ids_all.shape, generator=g, device=dev) * 0.5).float().contiguous()
+        x_ = randn(T, LAT).to(torch.bfloat16).contiguous()
+        dist = sum(len(set(ids_all[L].flatten().tolist())) for L in range(nL)) / nL
+        fl = dist * EB / 237.6e9 * 1e3
+        arms = (("base", False), ("P2731", True)) if T <= 8 else (("base", False),)
+        res = []
+        for name, on in arms:
+            m.set_patch("moe_dec_fused", on)
+            res.append(f"{name} {m.graph_ms(x_, ids_all, w_all, 3) * 1e3:.1f} µs")
+        print(f"[moe] t dec T={T} ({dist:.1f} experts a layer, byte floor {fl * 1e3:.1f} µs): " + " · ".join(res), flush=True)
+    m.set_patch("moe_dec_fused", True)
+
+# ---- 6. P2616 moe_route_seq (the router as a common BF16 linear, fp32 logits): deterministic, a token's logits the same
+# alone and in any batch (decode kernel ≤ 64 rows, tiled above), against an fp64 reference; old-vs-new selections
+m.set_layer(wr, bias, torch.zeros(16, dtype=torch.uint8, device=dev))
+m.set_router_lin(wr.cpu().contiguous())
+X6 = randn(8192, H).to(torch.bfloat16).contiguous()
+m.set_patch("moe_route_seq", True)
+ids_a, w_a = m.route(X6)
+La = b32(m.logits(8192)).clone()
+ids_b, w_b = m.route(X6)
+Lb = b32(m.logits(8192)).clone()
+ok("6. P2616 T=8192 repeat: logits / ids / w identical",
+   torch.equal(La, Lb) and torch.equal(ids_a, ids_b) and torch.equal(b32(w_a), b32(w_b)))
+bad6 = []
+for T, r0 in ((1, 0), (1, 4321), (5, 17), (8, 8184), (9, 1000), (32, 0), (32, 5000), (33, 77), (64, 64), (65, 128),
+              (100, 3000), (256, 0), (300, 7892)):
+    m.route(X6[r0:r0 + T].contiguous())
+    if not torch.equal(b32(m.logits(T)), La[r0:r0 + T]):
+        bad6.append(f"T={T}@{r0}")
+ok("6. P2616 a token's logits alone / in batches of 1 … 300 == in the T=8192 call (decode and tiled kernels)", not bad6,
+   ", ".join(bad6))
+xs64, ws64 = X6[:64].double(), wr.double()
+ref = xs64 @ ws64.T
+bound = (xs64.abs() @ ws64.abs().T) * H * 2.0 ** -24
+err = (La[:64].view(torch.float32).double() - ref).abs()
+ok("6. P2616 vs fp64 within the fp32 chain bound (k · 2^-24 · Σ|x·w|)", bool((err <= bound).all()),
+   f"max err / Σ|x·w| = {(err / (xs64.abs() @ ws64.abs().T)).max().item():.2e}")
+m.set_patch("moe_route_seq", False)
+ids_o, _ = m.route(X6)
+same = sum(set(a_.tolist()) == set(b_.tolist()) for a_, b_ in zip(ids_o, ids_a))
+print(f"[moe] 6. old order vs P2616: top-16 sets identical on {same} of 8192 tokens (random inputs; information)",
+      flush=True)
+if a.route_time:
+    flush = torch.empty(64 << 18, dtype=torch.float32, device=dev)  # 64 MB, read before each decode call (cold weights)
+    res = []
+    for T, cold in ((8192, False), (32, True), (8, True), (1, True)):
+        xT = X6[:T].contiguous()
+        line = []
+        for name, on in (("old", False), ("P2616", True)):
+            m.set_patch("moe_route_seq", on)
+            m.route(xT)
+            tot = 0.0
+            for _ in range(20):
+                if cold:
+                    flush.sum()
+                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0.record()
+                m.route(xT)
+                e1.record()
+                torch.cuda.synchronize()
+                tot += e0.elapsed_time(e1)
+            line.append(f"{name} {tot / 20 * 1e3:.1f} µs")
+        print(f"[moe] t route T={T} ({'L2 read-flushed' if cold else 'weights L2-warm'}): " + " · ".join(line), flush=True)
+m.set_patch("moe_route_seq", True)
+
+print(f"[moe] {'ALL OK' if not BAD else 'FAILED: ' + ', '.join(BAD)}", flush=True)
+sys.exit(1 if BAD else 0)

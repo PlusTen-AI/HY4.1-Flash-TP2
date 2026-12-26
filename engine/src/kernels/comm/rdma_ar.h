@@ -41,6 +41,8 @@
 // anything (counters included), so it only hides the launch gap; results unchanged.
 // P261 sp_resid — reduce-scatter of two equal halves: the all-reduce's path with a separate source — each rank sends
 // the peer's half and adds the received half into its own (the same bf16(float(a) + float(b)) per element).
+// P905 sp_rs32 — the same reduce-scatter on the fp32 path (reduce_scatter_f32: the fp32 add of all_reduce_f32 per
+// element, half the bytes on the link).
 // Small calls (decode / verify; per-call phases measured with probe(), test_comm.py dec — ~2 µs GPU start → doorbell,
 // 4–6 µs doorbell → the peer's data on the GPU, ~1 µs to the next kernel):
 // P118 ar_bf_post — a chunk's data WRITE and flag WRITE (fused / large paths) as two single-WQE posts: libmlx5 sends a lone WQE
@@ -103,10 +105,17 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   void all_reduce_f32(float* buf, size_t n, cudaStream_t s) override;  // fp32 adds (max_elems counts bf16)
   // P261: buf [2·n] bf16; rank r's half [r·n, (r+1)·n) ← its own + the peer's (the peer's half is sent, not changed)
   void reduce_scatter_bf16(bf16* buf, size_t n, cudaStream_t s) override;
+  // P905: buf [2·n] fp32; rank r's half ← its own + the peer's (fp32 adds: all_reduce_f32's bits; the peer's half is
+  // sent, not changed) — P261's form on the fp32 path (2 bf16 slots an element)
+  void reduce_scatter_f32(float* buf, size_t n, cudaStream_t s) override;
   // P076: rows [M] of np ≤ kAgMaxPieces pieces (rows split in several calls when a call exceeds the staging).
   // bg (P261: gathers under compute): the one-kernel fused path only up to 1 MiB, as the all-reduce — above it the
   // large path, so no CTAs sit on SMs (spinning, at the comm stream's priority) while the NIC moves the data
   void all_gather(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
+  // P710 row exchange at world 2 (core/transport.h): half the gather's bytes on the link — each rank receives the
+  // peer's pieces of its own part's rows [r·h, (r+1)·h) ∩ [0, M), h = ⌈M / 2⌉ (rank 1 also row h − 1 when M is odd:
+  // both send h rows); this rank's own slot is written in every row (its own pieces, as the gather leaves them)
+  void exchange_rows(const AgPiece* p, int np, int M, cudaStream_t s, bool bg = false) override;
   // P707 (above). zc_alloc: both ranks, the same sizes in the same order (nullptr on both if either fails); freed and
   // deregistered by the destructor. put_ok: every range inside one region (src and dst) and the stream-memop path
   // usable (P131's: no stream ever captured). put: both ranks, the same piece sizes, in call order like the others.
@@ -116,6 +125,9 @@ class RdmaAR final : public Transport {  // "pair": world 2 (core/transport.h)
   void put(const ZcPut* p, int np, cudaStream_t s) override;
   int rails() const override;
   size_t max_elems() const override;
+  // the stall watch: calls issued (host), the call the proxy follows, the last doorbell this GPU rang and the last flag
+  // the peer's data set, per parity (the pinned header) — read racily, for a log line
+  std::string stall_state() const override;
   // P708 (above): calls issued so far (the host count, captured ones included); a graph launch that ran k calls
   unsigned long long calls() const;
   void replayed(unsigned long long k);

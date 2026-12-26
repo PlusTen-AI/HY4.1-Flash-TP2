@@ -1,5 +1,6 @@
 // p243_moe_route_topk.cuh — P2603 moe_route_topk (included by moe.cu inside its anonymous namespace): decode / verify
-// routing (T ≤ 32) as one launch. k_logits_dec's CTAs compute the logits exactly as the base; the CTA that finishes
+// routing (T ≤ 32) as one launch (HY4's, the router weight type WT a template parameter: half = HY4's code path, bf16 =
+// Hy4.1's weights). k_logits_dec's CTAs compute the logits exactly as the base; the CTA that finishes
 // last (integer ticket after a device fence — the classic last-block pattern, no float atomics) runs k_topk's code for
 // every token on the complete logits and resets the ticket. Same logits, same top-k code → the same ids and weights.
 #pragma once
@@ -40,8 +41,8 @@ __device__ __forceinline__ void topk_row(const float* __restrict__ logits, const
   __syncwarp();  // ss reused by the warp's next token
 }
 
-template <int TT>
-__global__ void __launch_bounds__(128) k_route_dec(const bf16* __restrict__ x, const half* __restrict__ wr, int T,
+template <int TT, class WT>
+__global__ void __launch_bounds__(128) k_route_dec(const bf16* __restrict__ x, const WT* __restrict__ wr, int T,
                                                    float* __restrict__ logits, const float* __restrict__ bias,
                                                    int* __restrict__ ids, float* __restrict__ wts,
                                                    unsigned* __restrict__ ticket) {
@@ -59,7 +60,7 @@ __global__ void __launch_bounds__(128) k_route_dec(const bf16* __restrict__ x, c
 #pragma unroll
     for (int i = 0; i < kRI; ++i) {
       float wf[8];
-      cvt8(wv[i], wf, false);
+      cvt8(wv[i], wf, kWBf<WT>);
 #pragma unroll
       for (int r = 0; r < TT; ++r) {
         float xf[8];
@@ -86,12 +87,13 @@ __global__ void __launch_bounds__(128) k_route_dec(const bf16* __restrict__ x, c
   if (threadIdx.x == 0) *ticket = 0u;
 }
 
-inline void route(const bf16* x, const half* wr, int T, float* logits, const float* bias, int* ids, float* w,
+template <class WT>
+inline void route(const bf16* x, const WT* wr, int T, float* logits, const float* bias, int* ids, float* w,
                   unsigned* ticket, cudaStream_t s) {
-  if (T == 1) k_route_dec<1><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
-  else if (T == 2) k_route_dec<2><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
-  else if (T <= 4) k_route_dec<4><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
-  else k_route_dec<8><<<dim3(kExperts / 4, cdiv(T, 8)), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
+  if (T == 1) k_route_dec<1, WT><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
+  else if (T == 2) k_route_dec<2, WT><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
+  else if (T <= 4) k_route_dec<4, WT><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
+  else k_route_dec<8, WT><<<dim3(kExperts / 4, cdiv(T, 8)), 128, 0, s>>>(x, wr, T, logits, bias, ids, w, ticket);
 }
 
 }  // namespace p243

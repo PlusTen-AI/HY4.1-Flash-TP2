@@ -1,4 +1,4 @@
-// ihc.cu — Hy4 iHC entries (contract: ihc.h): the hyper-connection library's iHC skeleton (kernels/mhc/ihc_lib.cuh)
+// ihc.cu — Hy4.1 iHC entries (contract: ihc.h): the hyper-connection library's iHC skeleton (kernels/mhc/ihc_lib.cuh)
 // with this model's policy, its schedules picked by T and the patches.
 #include "kernels/ihc/ihc.h"
 
@@ -7,7 +7,7 @@
 
 #include "kernels/mhc/ihc_lib.cuh"
 
-namespace hy4 {
+namespace hy41 {
 namespace {
 namespace L = ihclib;
 constexpr int kQ = L::kQ;
@@ -69,4 +69,4 @@ void ihc_head(const IhcW& w, bf16* R, const bf16* y, const float* post_in, int T
   L::run<4, true>(w, R, y, post_in, T, ws, nullptr, h, s);
 }
 
-}  // namespace hy4
+}  // namespace hy41

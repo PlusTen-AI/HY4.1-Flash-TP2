@@ -2,13 +2,16 @@
 the verify step by width. Called from step_prof.py (its arguments):
   XX_TREE=<t> XX_GPU_LOCK=1 tools/tp2.sh conc python3 engine/tests/step_prof.py --seqs 1,4 [--ctx 8192] [--reps 8]
       [--variants 'base=;x=-name;d3@4,prose=fixed=3'] [--staged-variant x] [--content prose=<file.json>,code]
-      [--turns 4]
+      [--turns 4] [--distinct]
 max(seqs) slots, each prefilled to --ctx (a filler rotated per slot — --prompts' doc_long — + one thinking + code
 request rendered by the server's own template path, server/chat.py), the first token and drafts drawn with the serving
-sampling (generation_config.json, as the server's defaults); then for each B:
+sampling (the server's defaults, ext.chat: temperature, top_k, top_p, min_p); then for each B:
   [round]  the first B slots' rounds (spec_round: verify [last, drafts] of every sequence in one step, accept, commit,
            draft the next round), per --variants entry: host wall median / mean, the phases (core/spec.h SpecStats,
            cudaEvents), tokens a round a sequence, the emitted-length histogram, tok/s (all B sequences)
+  [calib]  (a binding with spec_qp) per draft index j of the timed rounds: the verified drafts by their q product
+           Π_{i ≤ j} q_i in tenths — how many, and how many had drafts 1 … j accepted (the stopping rules' estimate vs
+           what the target took)
   [parts]  the same rounds with every stage synchronized (sync mode 2): verify parts by op, summed per stage of
            tools/floor_model.py (STAGES / PARTS) when it exists, and the drafting parts (DRAFT_PREFIXES)
 then, for each B, after all rounds (the slots rewound to their histories, nothing committed):
@@ -24,8 +27,13 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 "filler" (text, or a list of paragraphs joined by blank lines; tokenized here by the server's tokenizer;
                 none: doc_long), "thinking" (false: the request without thinking, as a client's enable_thinking
                 false; none: CHAT_THINKING) and "sampling" ({temperature, top_k, top_p} over the serving sampling, e.g.
-                {"temperature": 0} for a greedy copy of a content beside it). Each content: the slots reset and prefilled again, then its rounds and parts; the width
-                steps on the first content only.
+                {"temperature": 0} for a greedy copy of a content beside it; "min_p" too). "after_think" (N, or true = 4096: before
+                the content's rounds every slot decodes, uncounted, until its reply closed its thinking block — the chat's
+                think_end token — or N tokens: the rounds then read the answer, e.g. the code itself of a thinking code
+                request; Flash's own code replies think ~900 tokens, more than a run's rounds reach). Each content: the
+                slots reset and prefilled again, then its rounds and parts; the width steps on the first content only.
+                After a content's rounds a [think] line: where each slot's reply closed its thinking block (or that it is
+                still open) — the rounds before that read the thinking, not the answer.
 --variants      'name[@scope]=toggles;…', each on top of the defaults: toggles '+patch,-patch', 'th=a,b,…' (the stopping
                 thresholds of drafts 2, 3, … — the binding's spec_rule th, the built ones restored after) and 'fixed=N' (the
                 binding's spec_rule: core/spec.h SpecRule.fixed, the drafts a sequence in rounds of more than rule.solo
@@ -46,9 +54,17 @@ decides the acceptance (thinking + code, the common decode kind). Rank 0 prints.
                 model's constant (server/model.py DTH_THETA); a variant without dth runs the built thresholds; the
                 rates are counts, the same on every rank); a binding with
                 spec_qp: a [calib] line a variant and content — the drafts reached by their q probability and the
-                share accepted;
+                share accepted; 'dargs=FILE' (a json of draft_init's args, a path relative to the tree root: the
+                variant's draft_init(DRAFTER, those args) — e.g. another round-cost table —, the model's draft_args
+                for the others);
                 scope 'B,…,content,…' (numbers: B values, names: contents) — the
                 variant runs only there (e.g. 'base=;d3@4,prose=fixed=3': d3 only in prose's B 4 rounds).
+--distinct      (default off: every slot the content's one request, only the filler differs) each slot a request of
+                its own of the same kind: slot b the (b mod n)-th of the content's list — 'code' (and no --content): the
+                4 code requests CODES (CODE first); a content FILE: its "distinct" (a list of user texts, its "request"
+                first by convention; none: an error). Different requests route the rows to far more different experts
+                than one request with rotated fillers (real concurrent traffic); the [mem] line shows each request's
+                tokens. Not with --replies (its "requests" already differ).
 --reps-at B=N,… the timed rounds of those B values (others: --reps), e.g. '1=96' — one sequence's rounds vary more
                 (default: none)
 --turns K       a B's variants measured in turns of K rounds each, round robin until each has --reps (every turn after
@@ -92,6 +108,21 @@ CODE = ("Write a Python function `monthly_report(path)` that reads a CSV file of
         "YYYY-MM-DD, account, amount) and returns, for every account, the total per month and the largest single "
         "transaction. Use type hints, skip and count malformed rows instead of failing, and add two short pytest "
         "tests.")
+# --distinct: the code content's requests, slot b the (b mod 4)-th — the same kind and length as CODE (a Python
+# function over a data file, type hints, bad input counted not fatal, two pytest tests), CODE first (slot 0 as without)
+CODES = (CODE,
+         "Write a Python function `top_customers(path, n)` that reads a JSON Lines file of shop orders (fields: "
+         "customer id, ISO timestamp, list of items with price and quantity) and returns the n customers with the "
+         "highest total spend and their order counts. Use type hints, skip and count malformed lines instead of "
+         "failing, and add two short pytest tests.",
+         "Write a Python function `sensor_summary(path)` that reads a CSV file of sensor readings (columns: sensor id, "
+         "timestamp in ISO 8601, temperature in Celsius) and returns, for every sensor, the daily minimum, maximum and "
+         "mean. Use type hints, skip and count rows with missing or non-numeric values instead of failing, and add two "
+         "short pytest tests.",
+         "Write a Python function `slow_endpoints(path, limit_ms)` that parses a web server access log (one request a "
+         "line: timestamp, method, path, status code, duration in ms) and returns, for every path, the request count, "
+         "the 95th percentile duration and how many requests exceeded limit_ms. Use type hints, skip and count "
+         "unparseable lines instead of failing, and add two short pytest tests.")
 # MODEL: server/model.py DRAFT_PREFIXES — the stage names (chk points) of the drafter's forward start with one of these
 DRAFT_PREFIXES = tuple(getattr(M, "DRAFT_PREFIXES", ("draft.",)))
 # MODEL: server/model.py CHAT_THINKING — the request's thinking decision (the template's top level when on)
@@ -113,20 +144,25 @@ def request(model_dir, text=None, ch=None, thinking=None):
     """a thinking request (default: the code one) as the server renders it (server/chat.py), and the serving sampling
     (thinking False: without thinking)"""
     if ch is None:
-        from chat import Chat
-        ch = Chat(model_dir)
+        ch = ext.chat(model_dir)
     th = CHAT_THINKING if thinking is None else bool(thinking) and CHAT_THINKING
     ids = ch.encode_chat(ch.render([{"role": "user", "content": text or CODE}], thinking=th))
     return ids, ch.defaults
 
 
-def contents(spec, model_dir, doc_long):
+def contents(spec, model_dir, doc_long, distinct=False):
     """--content → [(name, request ids, filler ids)] and the serving sampling; '' → one unlabelled content: the code
-    request on doc_long (the default)"""
-    from chat import Chat
-    ch = Chat(model_dir)
+    request on doc_long (the default). distinct (--distinct): also SLOTS[name] = each of the content's requests' ids
+    (the code ones: CODES; a FILE: its "distinct" list) — the content's request ids are the first's"""
+    ch = ext.chat(model_dir)
+    THINK["end"] = getattr(ch, "think_end", None)  # (the [think] lines / after_think: the token closing a thinking block)
+
+    def code_content(name):
+        if distinct:
+            SLOTS[name] = [request(model_dir, t, ch)[0] for t in CODES]
+        return (name, request(model_dir, ch=ch)[0], doc_long)
     if not spec:
-        return [("", request(model_dir, ch=ch)[0], doc_long)], ch.defaults
+        return [code_content("")], ch.defaults
     out = []
     for it in [x.strip() for x in spec.split(",") if x.strip()]:
         name, _, path = it.partition("=")
@@ -136,7 +172,7 @@ def contents(spec, model_dir, doc_long):
         if not path:
             if name != "code":
                 raise SystemExit(f"--content {it}: 'code' (the built-in request on doc_long) or {name}=FILE")
-            out.append((name, request(model_dir, ch=ch)[0], doc_long))
+            out.append(code_content(name))
             continue
         with open(path if os.path.isabs(path) else os.path.join(ROOT, path)) as f:
             j = json.load(f)
@@ -145,17 +181,29 @@ def contents(spec, model_dir, doc_long):
             fl = "\n\n".join(fl)
         out.append((name, request(model_dir, j.get("request"), ch, j.get("thinking"))[0],
                     ch.encode(fl) if fl else doc_long))
+        if distinct:
+            ds = j.get("distinct")
+            if not (isinstance(ds, list) and ds and all(isinstance(x, str) and x for x in ds)):
+                raise SystemExit(f"--distinct: content {name}'s {path} has no \"distinct\" (a list of user texts)")
+            SLOTS[name] = [request(model_dir, t, ch, j.get("thinking"))[0] for t in ds]
         if j.get("sampling"):  # (rounds: this content's sampling over the serving one — e.g. T 0 beside it)
             SAMPLING[name] = j["sampling"]
+        if j.get("after_think"):  # (rounds: read after each slot's thinking block — the docstring)
+            if THINK["end"] is None:
+                raise SystemExit(f"--content {name}: after_think, but the chat has no think_end token")
+            AFTER[name] = 4096 if j["after_think"] is True else int(j["after_think"])
     return out, ch.defaults
 
 
-SAMPLING = {}  # contents(): a content FILE's "sampling" ({temperature, top_k, top_p}) by content name
+SLOTS = {}  # contents() with --distinct: a content's requests (ids) by content name — slot b takes the (b mod n)-th
+SAMPLING = {}  # contents(): a content FILE's "sampling" ({temperature, top_k, top_p, min_p}) by content name
+AFTER = {}  # contents(): a content FILE's "after_think" (tokens at most) by content name
+THINK = {"end": None}  # contents(): the chat's think_end token id
 
 
 def reply_sets(spec, model_dir, cont, dflt):
     """--replies: the contents of contents() with their requests → ([(name, [request ids, …], the uncounted reply's
-    request ids, filler ids, (T, top_k, top_p), effort or None)], the end tokens). A content FILE's "requests" (each a
+    request ids, filler ids, (T, top_k, top_p, min_p), effort or None)], the end tokens). A content FILE's "requests" (each a
     user text or a list of chat messages; none: its one request), "warm", "effort" (server/chat.py EFFORT_LEVEL → the
     template's level; none: the template's default) and "sampling" (over dflt, the serving sampling)."""
     import chat
@@ -181,7 +229,8 @@ def reply_sets(spec, model_dir, cont, dflt):
         s = dict(dflt, **(j.get("sampling") or {}))
         tk = int(s.get("top_k", -1) or 0)
         out.append((name, reqs, enc(j["warm"]) if j.get("warm") else reqs[0], fill,
-                    (float(s.get("temperature", 1.0)), max(tk, 0), float(s.get("top_p", 1.0))), eff))
+                    (float(s.get("temperature", 1.0)), max(tk, 0), float(s.get("top_p", 1.0)),
+                     float(s.get("min_p", 0.0) or 0.0)), eff))
     return out, set(ch.eos)
 
 
@@ -201,8 +250,9 @@ COPY_MATCH = 8  # 'copy=R': decode.copy_match's default (serve.toml)
 
 def variants_of(spec):
     """--variants 'name[@scope]=toggles;…' → [(name, scope set or None, patch toggles, fixed drafts or None, thresholds
-    or None, dfl_force value or None, copy rows or None, dth or None, solo or None, thresholds by round size or None)]
-    — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash'; 'copy=R'; 'solo=N'; 'ths=a/b/…'"""
+    or None, dfl_force value or None, copy rows or None, dth or None, solo or None, thresholds by round size or None,
+    draft_init args file or None)] — 'th=a,b,…' takes the numbers after it (drafts 2, 3, …); 'dfl=auto|mtp|dflash';
+    'copy=R'; 'solo=N'; 'ths=a/b/…'; 'dargs=FILE'"""
     out = []
     for v in spec.split(";"):
         if v.strip():
@@ -227,11 +277,13 @@ def variants_of(spec):
             dt = [t[len("dth="):] for t in ts if t.startswith("dth=")]
             so = [int(t[len("solo="):]) for t in ts if t.startswith("solo=")]
             tz = [[float(x) for x in t[len("ths="):].split("/")] for t in ts if t.startswith("ths=")]
+            da = [t[len("dargs="):] for t in ts if t.startswith("dargs=")]
             out.append((name.strip(), {x.strip() for x in sc.split(",") if x.strip()} or None,
                         toggles(",".join(t for t in ts if not t.startswith(("fixed=", "dfl=", "copy=", "dth=", "solo=",
-                                                                             "ths=")))),
+                                                                             "ths=", "dargs=")))),
                         fx[-1] if fx else None, th, DFL[df[-1]] if df else None, cr[-1] if cr else None,
-                        dt[-1] if dt else None, so[-1] if so else None, tz[-1] if tz else None))
+                        dt[-1] if dt else None, so[-1] if so else None, tz[-1] if tz else None,
+                        da[-1] if da else None))
     return out
 
 
@@ -255,19 +307,24 @@ def main(a, say):
     CH = a.chunk
     LR = max(NR * S, 64)  # server/main.py: max(slots × (drafts + 1), …)
     E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR))
+    E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, LR,
+                        world=getattr(a, "world", 2), links=getattr(a, "links", "")))
     m0 = E.mem_free()
     ext.after_init(E, M)  # MODEL: server/model.py INIT_CALLS, then draft_init(DRAFTER, draft_args)
     m1 = E.mem_free()
-    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB rank0/rank1 after load "
-        f"{m0[0]:.1f}/{m0[1]:.1f} · after the init calls and draft_init {m1[0]:.1f}/{m1[1]:.1f}")
+    say(f"[mem] {S} slots, ctx {a.ctx + CH}, logit_rows {LR} · MemFree GiB by rank after load "
+        f"{'/'.join(f'{x:.1f}' for x in m0)} · after the init calls and draft_init {'/'.join(f'{x:.1f}' for x in m1)}")
     d, = ext.prompts(a.prompts, ("doc_long",))
-    cont, dflt = contents(a.content, a.model, d)  # [(name, request ids, filler ids)]
+    distinct = bool(getattr(a, "distinct", False))
+    if distinct and getattr(a, "replies", 0):
+        raise SystemExit("--distinct: the continued rounds' (not with --replies — its \"requests\" already differ)")
+    cont, dflt = contents(a.content, a.model, d, distinct)  # [(name, request ids, filler ids)]
     T = float(dflt.get("temperature", 1.0))
     tk = int(dflt.get("top_k", -1) or 0)
     tk = tk if tk > 0 else 0
     tp = float(dflt.get("top_p", 1.0))
-    T0, tk0, tp0 = T, tk, tp
+    mp = float(dflt.get("min_p", 0.0) or 0.0)
+    T0, tk0, tp0, mp0 = T, tk, tp, mp
     variants = variants_of(a.variants)
     names_c = {x[0] for x in cont}
     for var in variants:
@@ -295,7 +352,10 @@ def main(a, say):
     dfl_on = any(v[5] is not None for v in variants)
     if dfl_on and not hasattr(E, "dfl_force"):
         raise SystemExit("--variants dfl=…: this engine's binding has no dfl_force (no second drafter)")
-    if any(v[6] for v in variants) and not getattr(a, "replies", 0) and max(seqs) > 1 and \
+    def copy_shared_needed(v):  # a copy=R variant whose scope runs it in rounds of B > 1 (no B named: every B)
+        bs = [int(x) for x in (v[1] or ()) if x.isdigit()] or list(seqs)
+        return bool(v[6]) and any(b > 1 for b in bs if b in seqs)
+    if any(copy_shared_needed(v) for v in variants) and not getattr(a, "replies", 0) and \
             not hasattr(E, "spec_round_copy"):
         raise SystemExit("--variants copy=R in rounds of B > 1: the binding's spec_round_copy (decode.copy_shared)")
     # dth=: a block drafter's thresholds (the binding's dfl_th; the built ones kept for the variants without it)
@@ -323,19 +383,22 @@ def main(a, say):
         th = [min(0.99, round(th0 / max(x, 1e-3), 2)) for x in r]
         return (th + [th[-1]] * len(dth0))[:len(dth0)]
 
-    BASE = ("", None, [], None, None, None, None, None, None, None)
+    BASE = ("", None, [], None, None, None, None, None, None, None, None)
     cpz = {"rq": {}, "cp": {}}  # copy=R in rounds: per slot its history / last token (a request as the matcher sees it)
 
     def prefill(lab, code, d):
         t0 = time.perf_counter()
-        T, tk, tp = T0, tk0, tp0  # the serving sampling, or the content FILE's "sampling" over it
+        T, tk, tp, mp = T0, tk0, tp0, mp0  # the serving sampling, or the content FILE's "sampling" over it
         if lab in SAMPLING:
             s = dict(dflt, **SAMPLING[lab])
             T, tk, tp = float(s.get("temperature", 1.0)), max(int(s.get("top_k", -1) or 0), 0), float(s.get("top_p", 1.0))
+            mp = float(s.get("min_p", 0.0) or 0.0)
+        reqs = SLOTS.get(lab) or [code]  # (--distinct: slot b the (b mod n)-th request of the content)
         for b in range(S):  # each slot its own filler (rotated) + the thinking request
             r = (997 * b) % len(d)
             fill = (d[r:] + d[:r]) * (a.ctx // len(d) + 2)
-            ids = fill[:max(0, a.ctx - len(code))] + code
+            rq_b = reqs[b % len(reqs)]
+            ids = fill[:max(0, a.ctx - len(rq_b))] + rq_b
             n_all = len(ids)
             E.reset(b)
             for c0 in range(0, n_all, CH):
@@ -344,28 +407,45 @@ def main(a, say):
                     E.fill(iface.PROMPT, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], [ids[c0 + n]])
                 else:
                     E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
-            t0b = E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
+            t0b = E.spec_begin(b, T, 1000 + b, 0, tk, tp, mp, 1.0, 0.0, 0.0, True)
+            gen_toks[b].append(t0b)  # (the reply's tokens from its first: the [think] lines count them)
             cpz["rq"][b] = types.SimpleNamespace(slot=types.SimpleNamespace(i=b, hist=list(ids)), last=t0b, cp=None,
-                                                 nodraft=False)
+                                                 nodraft=False, pred=None)  # (pred: no decode.prediction text)
         cpz["cp"] = {}  # copy=R: a matcher per R (its index per slot), made at the first round that needs it
         fx["drafted"] = fx["now"]
         E.sync()
         m3 = E.mem_free()
-        say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; request {len(code)} tokens) "
-            f"{m3[0]:.1f}/{m3[1]:.1f} GiB · sampling T {T} top_k {tk} top_p {tp}" +
+        rq_s = (f"--distinct: {len(reqs)} requests of {'/'.join(str(len(x)) for x in reqs)} tokens, slot b the "
+                f"(b mod {len(reqs)})-th" if lab in SLOTS else f"request {len(code)} tokens")
+        say(f"[mem] after {S} × {a.ctx}-token prefills ({time.perf_counter() - t0:.0f} s; {rq_s}) "
+            f"{'/'.join(f'{x:.1f}' for x in m3)} GiB · sampling T {T} top_k {tk} top_p {tp} min_p {mp}" +
             (f" · content {lab} (filler {len(d)} tokens)" if lab else ""))
+        if lab in AFTER:  # after_think: every slot decodes (uncounted) until its thinking block closed or N tokens
+            t1, nmax = time.perf_counter(), min(AFTER[lab], a.ctx + CH - len(ids) - 2048)
+            while True:
+                left = [b for b in range(S) if THINK["end"] not in gen_toks[b] and len(gen_toks[b]) < nmax]
+                if not left:
+                    break
+                rounds(left, 1)
+            say(f"[think] {lab}: after_think ({time.perf_counter() - t1:.0f} s) — " + think_line())
 
     defaults = {}
     for var in variants:
         for p, _on in var[2]:
             defaults.setdefault(p, E.patch_on(p))
     fx = {"now": fixed0, "drafted": fixed0}  # the fixed count in effect / the one the drafts in hand were made under
+    # dargs=: draft_init's args of a variant (a json), the model's own (draft_args, as ext.after_init) for the others —
+    # given first in apply (draft_init sets the built thresholds; a variant's th= / solo= / fixed= come after it)
+    dargs = {v[10]: json.load(open(v[10])) for v in variants if v[10]}
+    dargs0 = M.draft_args(None) if dargs else None
 
     def apply(var):
         for p, w in defaults.items():
             E.patch(p, w)
         for p, w in var[2]:
             E.patch(p, w)
+        if dargs:
+            E.draft_init(M.DRAFTER, dargs[var[10]] if var[10] else dargs0)
         want = var[3] if var[3] is not None else fixed0
         if want != fx["now"]:
             E.spec_rule([], want, 0)
@@ -405,7 +485,7 @@ def main(a, say):
                     E.fill(iface.PROMPT, ctx[c0:c0 + k], list(range(c0, c0 + k)), [0], [0, k], [ctx[c0 + k]])
                 else:
                     E.step(iface.LAST, ctx[c0:c0 + k], list(range(c0, c0 + k)), [0], [0, k], False, [])
-            out = [E.spec_begin(0, smp[0], seed, 0, smp[1], smp[2], 0.0, 1.0, 0.0, 0.0, True)]
+            out = [E.spec_begin(0, smp[0], seed, 0, smp[1], smp[2], smp[3], 1.0, 0.0, 0.0, True)]
             E.spec_stats(True)
             ns, cps = [], []
             qcal = calib is not None and hasattr(E, "spec_qp")
@@ -427,7 +507,8 @@ def main(a, say):
             if cpr:  # the server's matcher on this slot's history (the prompt indexed as after its chunks)
                 from copy_draft import MIN_COPY, Copier
                 cp = Copier(cpr, COPY_MATCH)
-                rq = types.SimpleNamespace(slot=types.SimpleNamespace(i=0, hist=list(ctx)), last=out[0], cp=None)
+                rq = types.SimpleNamespace(slot=types.SimpleNamespace(i=0, hist=list(ctx)), last=out[0], cp=None,
+                                           pred=None)  # (pred: no decode.prediction text — copy_draft.propose reads it)
                 cp.sync(rq.slot)
             t0 = time.perf_counter()
             while len(out) < N and out[-1] not in eos:
@@ -512,7 +593,7 @@ def main(a, say):
                         f"{hashlib.sha256(','.join(map(str, out)).encode()).hexdigest()[:16]}")
                 R = max(1.0, st.get("rounds", 0.0))
                 say(f"[replies] B 1 {lab}: {len(reqs)} replies of ≤ {N} tokens · prompt {min(lens)}–{max(lens)} tokens "
-                    f"(--ctx {a.ctx}) · T {smp[0]} top_k {smp[1]} top_p {smp[2]} · effort {eff or 'the template default'}"
+                    f"(--ctx {a.ctx}) · T {smp[0]} top_k {smp[1]} top_p {smp[2]} min_p {smp[3]} · effort {eff or 'the template default'}"
                     f" · tok/s mean {statistics.mean(rates):.1f} (lowest {min(rates):.1f} – highest {max(rates):.1f}) · "
                     f"rows/round {st['rows'] / R:.1f} · round wall mean {secs * 1e3 / R:.2f} ms (verify "
                     f"{st['ms_verify'] / R:.2f} · accept {st['ms_accept'] / R:.2f} · commit {st['ms_commit'] / R:.2f} · "
@@ -544,6 +625,15 @@ def main(a, say):
 
     gen_toks = collections.defaultdict(list)  # slot → its emitted tokens (the width steps' tokens)
 
+    def think_line():
+        """each slot's reply: the token that closed its thinking block (think_end), or still open"""
+        te, out = THINK["end"], []
+        for b in range(S):
+            g = gen_toks[b]
+            out.append(f"slot {b} closed at token {g.index(te) + 1} of {len(g)}" if te is not None and te in g else
+                       f"slot {b} open after {len(g)} tokens")
+        return " · ".join(out)
+
     def copies(sl, cpr):
         """copy=R: each sequence's copy as the scheduler offers it (B = 1: _copy_round; B > 1: decode.copy_shared's
         _copy_shared, cut to logit rows / B − 1) → (the matcher, [(source, tokens, follow) or None])"""
@@ -570,7 +660,9 @@ def main(a, say):
             out.append((m[0], m[1][:k], m[1][k]))
         return cp, out
 
-    def rounds(sl, n, hist=None, cpr=None, cst=None):
+    def rounds(sl, n, hist=None, cpr=None, cst=None, cal=None):
+        """n rounds of the slots sl → walls; cal (a binding with spec_qp): per verified draft j, its drafts' q product
+        Π_{i ≤ j} q_i (tenths) — reached, and drafts 1 … j accepted ([calib] lines)"""
         ws = []
         for _ in range(n):
             t = time.perf_counter()  # (the matcher's host time counts, as in the server's round)
@@ -591,7 +683,22 @@ def main(a, say):
                     cpz["rq"][b].nodraft = False
                 out = E.spec_round_copy(sl, True, [], [x[1] if x else [] for x in cx])
             else:
+                qps = [list(E.spec_qp(b)) for b in sl] if cal is not None else None
                 out = E.spec_round(sl, True, [])
+                if cal is not None:  # (host reads outside the timed span would not change the drafts)
+                    ver = list(E.spec_verified())
+                    nj = len(cal) // 2
+                    for j0, (qv, toks) in enumerate(zip(qps, out)):
+                        c = 1.0
+                        for j in range(min(len(qv), ver[j0] if j0 < len(ver) else 0, nj)):
+                            bv = cal[nj + j][min(9, int(c * 10))]  # [value]: by the product of the drafts before it
+                            c *= qv[j]
+                            bn = cal[j][min(9, int(c * 10))]
+                            got = len(toks) - 1 > j
+                            bn[0] += 1
+                            bn[1] += got
+                            bv[0] += 1
+                            bv[1] += got
             ws.append((time.perf_counter() - t) * 1e3)
             for j, (b, toks) in enumerate(zip(sl, out)):
                 gen_toks[b].extend(toks)
@@ -634,26 +741,29 @@ def main(a, say):
                 apply(var)
                 rounds(sl, 6, cpr=var[6])  # warm (graphs captured)
                 E.spec_stats(True)
-                hist, cst = [0] * (NR + 1), [0, 0, 0, 0]
-                ws = rounds(sl, reps(len(sl)), hist, var[6], cst)
-                out.append((var[0], ws, hist, E.spec_stats(True), cst))
+                hist, cst, cal = [0] * (NR + 1), [0, 0, 0, 0], new_cal()
+                ws = rounds(sl, reps(len(sl)), hist, var[6], cst, cal)
+                out.append((var[0], ws, hist, E.spec_stats(True), cst, cal))
             return out
-        acc = [(var, [], [0] * (NR + 1), {}, [reps(len(sl))], [0, 0, 0, 0]) for var in vs]
+        acc = [(var, [], [0] * (NR + 1), {}, [reps(len(sl))], [0, 0, 0, 0], new_cal()) for var in vs]
         for var in vs:  # warm each (its graphs captured)
             apply(var)
             rounds(sl, 6, cpr=var[6])
         while any(x[4][0] for x in acc):
-            for var, ws, hist, st, left, cst in acc:
+            for var, ws, hist, st, left, cst, cal in acc:
                 k = min(a.turns, left[0])
                 if k:
                     apply(var)
                     rounds(sl, 1, cpr=var[6])  # (its drafts were made under the variant before: not counted)
                     E.spec_stats(True)
-                    ws += rounds(sl, k, hist, var[6], cst)
+                    ws += rounds(sl, k, hist, var[6], cst, cal)
                     for key, x in E.spec_stats(True).items():
                         st[key] = st.get(key, 0.0) + x
                     left[0] -= k
-        return [(var[0], ws, hist, st, cst) for var, ws, hist, st, _, cst in acc]
+        return [(var[0], ws, hist, st, cst, cal) for var, ws, hist, st, _, cst, cal in acc]
+
+    def new_cal():  # [calib] then [value]: per draft index, 10 bins of its q product / its drafts-before product
+        return [[[0, 0] for _ in range(10)] for _ in range(2 * (NR - 1))] if hasattr(E, "spec_qp") else None
 
     def split(pr, n):
         """prof rows → (verify parts, drafting parts) by name, ms per call"""
@@ -749,7 +859,7 @@ def main(a, say):
         prefill(lab, code, dl)
         for B in seqs:
             sl = list(range(B))
-            for name, ws, hist, st, cst in measure(sl, [v for v in variants if runs_at(v, B, lab)]):
+            for name, ws, hist, st, cst, cal in measure(sl, [v for v in variants if runs_at(v, B, lab)]):
                 R = st["rounds"]
                 tok = st["emitted"] / st["seqs"]
                 rm, mean = statistics.median(ws), statistics.mean(ws)
@@ -763,7 +873,17 @@ def main(a, say):
                     f"{mean:.2f} ms (verify {row['verify']:.2f} · accept {row['accept']:.2f} · commit "
                     f"{row['commit']:.2f} · draft {row['draft']:.2f}) · tokens/round/seq {tok:.2f} (drafts accepted "
                     f"{row['acc']:.3f}; emitted 1…{NR}: {'/'.join(str(x) for x in hist[1:])}) · {row['tps']:.1f} tok/s "
-                    f"(all {B}) · walls {'/'.join(f'{x:.0f}' for x in ws)}")
+                    f"(all {B})" + (f" · draft steps/call {st['draft_steps'] / st['draft_calls']:.2f}"
+                                     if st.get("draft_calls") else "") + f" · walls {'/'.join(f'{x:.0f}' for x in ws)}")
+                nj = len(cal or []) // 2
+                for j, bins in enumerate(cal or []):
+                    if any(x[0] for x in bins):
+                        k = j % nj
+                        head = (f"[calib] B {B} {L(name)} draft {k + 1}: by Π q of drafts 1 … {k + 1} (0.0–0.1 … 0.9–1.0) "
+                                f"reached/accepted " if j < nj else
+                                f"[value] B {B} {L(name)} draft {k + 1}: by Π q of the drafts before it (0.0–0.1 … "
+                                f"0.9–1.0; draft 1: 0.9–1.0) reached/all accepted ")
+                        say(head + " ".join(f"{x[0]}/{x[1]}" for x in bins))
                 if vmap[name][6]:  # copy=R: the sequence-rounds that copied (the histogram counts the others)
                     sr = max(1.0, st["seqs"])
                     say(f"[copy] B {B} {L(name)}: copying sequence-rounds {cst[0]} of {sr:.0f} (≤ "
@@ -787,6 +907,8 @@ def main(a, say):
                 say(f"[parts] B {B} {L(lbl)} drafting (synchronized, sum {sum(dr.values()):.2f} ms): " +
                     " · ".join(f"{k} {x:.3f}" for k, x in dr.items()))
                 apply(BASE)
+        if THINK["end"] is not None:
+            say(f"[think] {lab or 'code'}: after the rounds — " + think_line())
         if ci == 0:
             widths(lab, L)
     say(f"[table] B · {'content/' if cont[0][0] else ''}variant · rows · round ms (mean) · verify · draft · "

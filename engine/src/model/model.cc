@@ -1,10 +1,14 @@
-// model.cc — the Hy4 flash step on this rank (contract: model.h). TP=2 placement: tools/tensor_table.py; math and
-// rounding points: docs/model.md (the reference forward tools/ref/hy4_ref.py follows the same points).
+// model.cc — the Hy4.1 flash step on this rank (contract: model.h), ported from HY4's. TP=2 placement:
+// tools/tensor_table.py; math and rounding points: docs/model.md (the reference forward tools/ref/hy41_ref.py).
 #include "model/model.h"
 
+#include <fcntl.h>
 #include <malloc.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -12,11 +16,12 @@
 #include <thread>
 
 #include "core/log.h"
+#include "kernels/glue/glue.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/patches.h"
 
-namespace hy4 {
+namespace hy41 {
 
 namespace {
 // zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
@@ -59,21 +64,35 @@ constexpr size_t kRowB = size_t(kKvRow) * 2;
 constexpr int kSlab = kAttnSlab;
 constexpr int kVh = kVocabHalf;
 constexpr int kDecRowsMax = 128;  // P530 conc_rows: decode / verify steps take the decode path up to this many rows
+constexpr int kQkvN = kQLora + kKvRow;  // 1600: the fused q_a ‖ kv_a output (c_q 1024 ‖ kv 576)
+constexpr int kEngRows = 1024;          // the Engram projection's fp32 scratch rows (prefill: passes of these)
+// MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
+double mem_avail_gib() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) qlog::fail("engine", "cannot read /proc/meminfo");
+  char k[64], u[16];
+  long v = -1, x;
+  while (std::fscanf(f, "%63s %ld %15s", k, &x, u) == 3)
+    if (!std::strcmp(k, "MemAvailable:")) v = x;
+  std::fclose(f);
+  if (v < 0) qlog::fail("engine", "no MemAvailable in /proc/meminfo");
+  return v / 1048576.0;
+}
 
-// HY4_SYNC (debugging, also the binding's sync_mode): core/stage.h's mode from the environment at load — 1 = synchronize
+// HY41_SYNC (debugging, also the binding's sync_mode): core/stage.h's mode from the environment at load — 1 = synchronize
 // after every stage of a step and name the first stage whose kernel failed; 2 = that, and add each stage's wall time
 // (since the previous stage) to a per-line table (prof_take; model.cc lines, dfly.cc lines + 2048: core/stage.h's
 // model region below kStageProg; core/program's ops and collectives above it)
 [[maybe_unused]] const bool g_sync_env = [] {
-  if (const char* e = std::getenv("HY4_SYNC")) set_sync_mode(std::atoi(e));
+  if (const char* e = std::getenv("HY41_SYNC")) set_sync_mode(std::atoi(e));
   return true;
 }();
 }  // namespace
 
-// HY4_EXACT_P=1 (gate diagnostics only, not a serving option): attention P as bf16 hi + lo instead of bf16 (attn.h
+// HY41_EXACT_P=1 (gate diagnostics only, not a serving option): attention P as bf16 hi + lo instead of bf16 (attn.h
 // exact_p) — separates FlashMLA's P rounding point from everything else when comparing with the fp32 reference
 bool exact_p() {
-  static const bool on = [] { const char* e = std::getenv("HY4_EXACT_P"); return e && *e == '1'; }();
+  static const bool on = [] { const char* e = std::getenv("HY41_EXACT_P"); return e && *e == '1'; }();
   return on;
 }
 
@@ -121,183 +140,141 @@ void Engine::flush() {
   lq_.clear();
 }
 
-void Engine::want_exl3(Exl3Mat& m, const std::string& key) {
-  const auto sh = w_->local_shape(key + ".trellis");
-  if (sh.size() != 3 || sh[2] % 16) qlog::fail("load", "%s.trellis: not an EXL3 trellis", key.c_str());
-  m.in = int(sh[0] * 16), m.out = int(sh[1] * 16), m.K = int(sh[2] / 16);
-  const auto su = w_->local_shape(key + ".suh"), sv = w_->local_shape(key + ".svh");
-  if (su.at(0) != m.in || sv.at(0) != m.out) qlog::fail("load", "%s: suh %lld / svh %lld for %d × %d", key.c_str(),
-                                                        (long long)su[0], (long long)sv[0], m.in, m.out);
-  want(key + ".trellis", &m.trellis);
-  want(key + ".suh", &m.suh);
-  want(key + ".svh", &m.svh);
+// A BF16 linear (this rank's slices of `names`, fused along n). P013 lin_pack12: also a lossless 12-bit copy for the
+// decode kernel; with P098 lin12_prefill on, only that copy (every M reads it, the same bits as the bf16 copy).
+Lin Engine::lin(const std::vector<std::string>& names, int pack12) {
+  for (auto& n : names)
+    if (w_->info(n).dtype != "BF16") qlog::fail("load", "%s: %s, expected BF16", n.c_str(), w_->info(n).dtype.c_str());
+  if (pack12 < 0)
+    pack12 = !patch::on(patch::lin_pack12) ? kPack12None : patch::on(patch::lin12_prefill) ? kPack12Only : kPack12Both;
+  lins_.push_back(lin_upload(*w_, names, pack12));
+  return lins_.back();
 }
 
-// kv_b_proj (fp16, [H·448, 512] for H heads, per head [W_UK 192 | W_UV 256]) → the absorbed operands of all H heads.
-// The lo halves are written to a temporary first and copied into the arena only when one is not zero: this
-// checkpoint's are all zero (every fp16 value a bf16 — P2023's premise), and the arena never gives a block back, so
-// allocating them there first held 14.7 MB a layer (47 layers with DFly's: ~690 MB a rank) for nothing.
-static void prep_wkvb(Engine* e, const std::vector<uint8_t>& kvb, int H, AttnWkvb& uk, void* (*alloc)(Engine*, size_t),
-                      cudaStream_t s) {
-  half* d = nullptr;
-  CUDA_CHECK(cudaMalloc(&d, kvb.size()));
-  CUDA_CHECK(cudaMemcpy(d, kvb.data(), kvb.size(), cudaMemcpyHostToDevice));
+// An FP8 block 128 × 128 linear with BF16 block scales → kGemmFp8e8 after vLLM's UE8M0 re-rounding at load (design ③)
+GemmLin Engine::glin(const std::string& name) {
+  if (w_->info(name).dtype != "F8_E4M3") qlog::fail("load", "%s: %s, expected F8_E4M3", name.c_str(), w_->info(name).dtype.c_str());
+  glins_.push_back(gemm_upload(*w_, {name}, 0, kGemmFp8e8Rq));
+  return glins_.back();
+}
+
+// kv_b_proj (BF16 [H·448, 512], per head [W_UK 192 | W_UV 256] rows) → the absorbed operands of the H heads (attn.h
+// AttnWkvb): uk [H][512][192] = W_UK_h transposed, uv [H][256][512] as stored. BF16 values: hi = the value, no lo half.
+static void prep_wkvb(Engine* e, const std::vector<uint8_t>& kvb, int H, AttnWkvb& w, void* (*alloc)(Engine*, size_t)) {
+  const uint16_t* src = reinterpret_cast<const uint16_t*>(kvb.data());
   const size_t nk = size_t(H) * kKvLora * kNope, nv = size_t(H) * kVDim * kKvLora;
-  bf16* ukh = static_cast<bf16*>(alloc(e, nk * 2));
-  bf16* uvh = static_cast<bf16*>(alloc(e, nv * 2));
-  bf16* tl = nullptr;  // the lo halves: [nk] W_UK, then [nv] W_UV
-  CUDA_CHECK(cudaMalloc(&tl, (nk + nv) * 2));
-  const bool lo = attn_wkvb_prep(d, H, ukh, tl, uvh, tl + nk, s);  // (synchronizes s: its flag read back)
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  cudaFree(d);
-  bf16 *ukl = nullptr, *uvl = nullptr;
-  if (lo) {
-    ukl = static_cast<bf16*>(alloc(e, nk * 2));
-    uvl = static_cast<bf16*>(alloc(e, nv * 2));
-    CUDA_CHECK(cudaMemcpy(ukl, tl, nk * 2, cudaMemcpyDeviceToDevice));
-    CUDA_CHECK(cudaMemcpy(uvl, tl + nk, nv * 2, cudaMemcpyDeviceToDevice));
+  std::vector<uint16_t> uk(nk), uv(nv);
+  for (int h = 0; h < H; h++) {
+    for (int k = 0; k < kNope; k++)
+      for (int n = 0; n < kKvLora; n++)
+        uk[(size_t(h) * kKvLora + n) * kNope + k] = src[(size_t(h) * 448 + k) * kKvLora + n];
+    std::memcpy(uv.data() + size_t(h) * kVDim * kKvLora, src + (size_t(h) * 448 + kNope) * kKvLora,
+                size_t(kVDim) * kKvLora * 2);
   }
-  cudaFree(tl);
-  uk.uk_hi = ukh, uk.uk_lo = ukl, uk.uv_hi = uvh, uk.uv_lo = uvl, uk.heads = H;
+  bf16* ukd = static_cast<bf16*>(alloc(e, nk * 2));
+  bf16* uvd = static_cast<bf16*>(alloc(e, nv * 2));
+  CUDA_CHECK(cudaMemcpy(ukd, uk.data(), nk * 2, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(uvd, uv.data(), nv * 2, cudaMemcpyHostToDevice));
+  w = AttnWkvb{};
+  w.uk_hi = ukd, w.uv_hi = uvd, w.heads = H;
 }
 
-void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool indexer) {
-  a.dsa = dsa;
+void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool fp8, bool indexer) {
+  a.dsa = dsa, a.fp8 = fp8;
   a.hq = 32, a.ho = dsa ? 16 : 32;
   const std::string q = p + "self_attn.";
-  want_exl3(a.qa, q + "q_a_proj");
-  want_exl3(a.kva, q + "kv_a_proj_with_mqa");
-  want_exl3(a.qb, q + "q_b_proj");
-  want_exl3(a.gate, q + "linear_gate");
-  want_exl3(a.o, q + "o_proj");
+  a.qkva = lin({q + "q_a_proj.weight", q + "kv_a_proj_with_mqa.weight"});
+  if (a.qkva.n != kQLora + kKvRow || a.qkva.k != kHidden) qlog::fail("load", "%sq_a ‖ kv_a: %d × %d", q.c_str(), a.qkva.n, a.qkva.k);
+  if (fp8) {
+    a.gqb = glin(q + "q_b_proj.weight");
+    a.ggate = glin(q + "linear_gate.weight");
+    a.go = glin(q + "o_proj.weight");
+    a.qb_n = a.gqb.n, a.gate_n = a.ggate.n, a.o_k = a.go.k;
+  } else {
+    a.lqb = lin({q + "q_b_proj.weight"});
+    a.lgate = lin({q + "linear_gate.weight"});
+    a.lo = lin({q + "o_proj.weight"});
+    a.qb_n = a.lqb.n, a.gate_n = a.lgate.n, a.o_k = a.lo.k;
+  }
+  if (a.qb_n != a.hq * kQkDim || a.gate_n != a.ho * kVDim || a.o_k != a.ho * kVDim)
+    qlog::fail("load", "%s: q_b %d / gate %d / o_proj k %d for %d / %d heads", q.c_str(), a.qb_n, a.gate_n, a.o_k, a.hq, a.ho);
   want(q + "q_a_layernorm.weight", &a.qan);
   want(q + "kv_a_layernorm.weight", &a.kvan);
   want(q + "post_proj_norm.weight", &a.ppn);
-  want(q + "learnable_sink_param", &a.sink);
+  if (w_->info(q + "learnable_sink_param").dtype == "F32") {
+    want(q + "learnable_sink_param", &a.sink);
+  } else {  // (a BF16 sink — the drafter's: widened to fp32 exactly)
+    auto b = w_->slice(q + "learnable_sink_param");
+    std::vector<float> f(b.size() / 2);
+    for (size_t i = 0; i < f.size(); i++) {
+      const uint32_t u = uint32_t(reinterpret_cast<const uint16_t*>(b.data())[i]) << 16;
+      std::memcpy(&f[i], &u, 4);
+    }
+    a.sink = static_cast<float*>(dev_alloc(f.size() * 4));
+    CUDA_CHECK(cudaMemcpy(a.sink, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+  }
   // kv_b: DSA all 32 heads (W_UK of every head; W_UV of this rank's 16 used), SWA this rank's 32 (d0 slice)
   auto kvb = dsa ? w_->raw(q + "kv_b_proj.weight") : w_->slice(q + "kv_b_proj.weight");
-  if (kvb.size() != size_t(32) * 448 * kKvLora * 2) qlog::fail("load", "%skv_b_proj: %zu B", q.c_str(), kvb.size());
+  if (kvb.size() != size_t(32) * 448 * kKvLora * 2 || w_->info(q + "kv_b_proj.weight").dtype != "BF16")
+    qlog::fail("load", "%skv_b_proj: %zu B", q.c_str(), kvb.size());
   AttnWkvb all;
-  prep_wkvb(this, kvb, 32, all, [](Engine* e, size_t n) { return e->dev_alloc(n); }, s_);
-  if (patch::on(patch::attn_kvb12) && !all.uk_lo)  // P2023: a 12-bit copy of W_UK (absorb)
-    attn_wkvb_pack12(reinterpret_cast<const uint16_t*>(kvb.data()), 32, all,
-                     [](void* e, size_t n) { return static_cast<Engine*>(e)->dev_alloc(n); }, this);
+  prep_wkvb(this, kvb, 32, all, [](Engine* e, size_t n) { return e->dev_alloc(n); });
   a.uk = all;
   a.uv = all;
   if (dsa) {
-    const size_t h0 = size_t(16) * c_.rank;
-    a.uv.uv_hi = all.uv_hi + h0 * kVDim * kKvLora;
-    a.uv.uv_lo = all.uv_lo ? all.uv_lo + h0 * kVDim * kKvLora : nullptr;
+    a.uv.uv_hi = all.uv_hi + size_t(16) * c_.rank * kVDim * kKvLora;
     a.uv.heads = 16;
   }
   if (dsa && indexer) {  // IndexPool (replicated)
     const std::string ip = q + "compressed_indexer.";
-    want_exl3(a.iq, ip + "query_projection");
-    auto tk = w_->slice(ip + "token_key_projection.weight"), hwp = w_->slice(ip + "head_weight_projection.weight");
+    a.iq = lin({ip + "query_projection.weight"});
+    a.iproj = lin({ip + "token_key_projection.weight", ip + "head_weight_projection.weight"});
+    if (a.iq.n != kIdxHeads * kIdxDim || a.iproj.n != kIdxProjN) qlog::fail("load", "%s: indexer shapes", ip.c_str());
     auto wv = w_->slice(ip + "key_value_projection.weight"), wg = w_->slice(ip + "key_gate_projection.weight");
-    if (tk.size() != size_t(128) * kHidden * 2 || hwp.size() != size_t(16) * kHidden * 2 ||
-        wv.size() != size_t(128) * 128 * 4 || wg.size() != wv.size())
-      qlog::fail("load", "%s: indexer shapes", ip.c_str());
-    void *dtk, *dhw, *dwv, *dwg;
-    CUDA_CHECK(cudaMalloc(&dtk, tk.size()));
-    CUDA_CHECK(cudaMalloc(&dhw, hwp.size()));
+    if (wv.size() != size_t(128) * 128 * 4 || wg.size() != wv.size()) qlog::fail("load", "%s: pooling shapes", ip.c_str());
+    void *dwv, *dwg;
     CUDA_CHECK(cudaMalloc(&dwv, wv.size()));
     CUDA_CHECK(cudaMalloc(&dwg, wg.size()));
-    CUDA_CHECK(cudaMemcpy(dtk, tk.data(), tk.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dhw, hwp.data(), hwp.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dwv, wv.data(), wv.size(), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dwg, wg.data(), wg.size(), cudaMemcpyHostToDevice));
-    half* proj = static_cast<half*>(dev_alloc(size_t(kHidden) * kIdxProjN * 2));
-    half* proj_nk = static_cast<half*>(dev_alloc(size_t(kHidden) * kIdxProjN * 2));
     float* pool = static_cast<float*>(dev_alloc(size_t(128) * 32 * 8 * 4));
     float* inv = static_cast<float*>(dev_alloc(32 * 4));
-    idx_pack(static_cast<half*>(dtk), static_cast<half*>(dhw), static_cast<float*>(dwv), static_cast<float*>(dwg), proj,
-             proj_nk, pool, s_);
+    idx_pack_pool(static_cast<float*>(dwv), static_cast<float*>(dwg), pool, s_);
     idx_rope_inv(inv, kDsaTheta, s_);
     CUDA_CHECK(cudaStreamSynchronize(s_));
-    cudaFree(dtk), cudaFree(dhw), cudaFree(dwv), cudaFree(dwg);
-    a.idx.proj = proj, a.idx.proj_nk = proj_nk, a.idx.pool = pool, a.idx.inv = inv;
+    cudaFree(dwv), cudaFree(dwg);
+    a.idx.pool = pool, a.idx.inv = inv;
     want(ip + "token_key_norm.weight", &a.idx.tk_norm);
     want(ip + "intra_group_ape", &a.idx.ape);
     want(ip + "key_norm.weight", &a.idx.key_norm);
   }
 }
 
-// every routed expert's rank-r half, packed as moe.h MoeW describes (gate / up out-split slices [96][48][8·k2] int16,
-// down in-split slices [48][96][8·k2]: tile (kt, nt) of a slice = tile (kt, 48r + nt) / (48r + kt, nt) of the stored
-// one). k2 = 2·K from the trellis width (64 int16 a tile: K 4, 56: K 3.5, 48: K 3), the same for all 512 × 3 of the layer.
+// every routed expert's rank-r half (tensor table: gate‖up rows seg1 768 + 768, down K d2) → kernels/moe's packed form
 void Engine::load_experts(FfnW& f, const std::string& p) {
-  const auto sh0 = w_->local_shape(p + "mlp.experts.0.gate_proj.trellis");
-  const int k2 = sh0.size() == 3 && sh0[2] % 8 == 0 ? int(sh0[2] / 8) : 0;
-  if (!moe_k2_ok(k2) || w_->local_shape(p + "mlp.experts.0.down_proj.trellis").back() != sh0[2])
-    qlog::fail("load", "%smlp.experts: trellis width %lld (K %.1f) — the expert kernels take K 4, 3.5 and 3", p.c_str(),
-               sh0.empty() ? 0LL : (long long)sh0.back(), sh0.empty() ? 0.0 : sh0.back() / 16.0);
-  const size_t kTW = moe_tile_words(k2), kTgu = moe_tgu_words(k2), kTd = moe_td_words(k2);
-  const size_t kTrB = size_t(96) * 48 * kTW * 4;  // one slice's bytes (gate, up, down alike)
-  std::vector<uint8_t> gu(size_t(kExperts) * 2 * kTrB);
-  std::vector<uint32_t> td(size_t(kExperts) * kTd), tgu(size_t(kExperts) * kTgu);
-  std::vector<uint16_t> suh_gu(size_t(kExperts) * 2 * kLatent), svh_gu(size_t(kExperts) * 2 * kMoeInterR);
-  std::vector<uint16_t> suh_d(size_t(kExperts) * kMoeInterR), svh_d(size_t(kExperts) * kLatent);
-  std::vector<Weights::Job> jobs;
-  for (int e = 0; e < kExperts; e++) {
-    const std::string x = p + "mlp.experts." + std::to_string(e) + ".";
-    for (int j = 0; j < 2; j++) {
-      const std::string k = x + (j ? "up_proj." : "gate_proj.");
-      if (w_->local_bytes(k + "trellis") != kTrB || w_->local_bytes(k + "suh") != size_t(kLatent) * 2 ||
-          w_->local_bytes(k + "svh") != size_t(kMoeInterR) * 2)
-        qlog::fail("load", "%s: expert slice shapes", k.c_str());
-      jobs.push_back({k + "trellis", gu.data() + (size_t(e) * 2 + j) * kTrB});
-      jobs.push_back({k + "suh", suh_gu.data() + (size_t(e) * 2 + j) * kLatent});
-      jobs.push_back({k + "svh", svh_gu.data() + (size_t(e) * 2 + j) * kMoeInterR});
-    }
-    const std::string k = x + "down_proj.";
-    if (w_->local_bytes(k + "trellis") != kTd * 4 || w_->local_bytes(k + "suh") != size_t(kMoeInterR) * 2 ||
-        w_->local_bytes(k + "svh") != size_t(kLatent) * 2)
-      qlog::fail("load", "%s: expert slice shapes", k.c_str());
-    jobs.push_back({k + "trellis", td.data() + size_t(e) * kTd});
-    jobs.push_back({k + "suh", suh_d.data() + size_t(e) * kMoeInterR});
-    jobs.push_back({k + "svh", svh_d.data() + size_t(e) * kLatent});
+  const std::string x = p + "mlp.experts.";
+  const char* nm[4] = {"gate_up_proj_packed", "gate_up_proj_scale", "down_proj_packed", "down_proj_scale"};
+  const size_t want_b[4] = {size_t(kExperts) * kExpInter * (kLatent / 2), size_t(kExperts) * kExpInter * (kLatent / 128) * 2,
+                            size_t(kExperts) * kLatent * (kMoeInterR / 2), size_t(kExperts) * kLatent * (kMoeInterR / 128) * 2};
+  size_t off[5] = {0};
+  for (int i = 0; i < 4; i++) {
+    const size_t b = w_->local_bytes(x + nm[i]);
+    if (b != want_b[i]) qlog::fail("load", "%s%s: %zu B on this rank, expected %zu", x.c_str(), nm[i], b, want_b[i]);
+    off[i + 1] = off[i] + ((b + 255) & ~size_t(255));
   }
+  if (!exp_host_) {  // (one pinned host buffer and one device staging buffer for every layer, freed after the load)
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&exp_host_), off[4]));
+    CUDA_CHECK(cudaMalloc(&exp_dev_, off[4]));
+  }
+  std::vector<Weights::Job> jobs;
+  for (int i = 0; i < 4; i++) jobs.push_back({x + nm[i], exp_host_ + off[i]});
   w_->read_many(jobs);
-  // gate / up slices → tgu [e][96 kt][48 nt][2][kTW words]; P2712: then every tile pair (tgu: gate | up, td: 2j | 2j + 1)
-  // word-interleaved for the kernels' 8-byte loads (moe_pair_interleave)
-  const bool il = patch::on(patch::moe_pair_ld);
-  // P2713: then the pairs as quads (moe_quad_pack) — K 3.5 / K 3 experts only (K 4's 256 B pairs read at the full rate)
-  const bool quad = il && k2 != 8 && patch::on(patch::moe_quad_ld);
-  auto pack = [&](int e0, int e1) {
-    for (int e = e0; e < e1; e++)
-      for (int kt = 0; kt < 96; kt++)
-        for (int nt = 0; nt < 48; nt++) {
-          uint32_t* d = tgu.data() + size_t(e) * kTgu + (size_t(kt) * 48 + nt) * 2 * kTW;
-          const size_t so = (size_t(kt) * 48 + nt) * kTW * 4;
-          std::memcpy(d, gu.data() + (size_t(e) * 2 + 0) * kTrB + so, kTW * 4);
-          std::memcpy(d + kTW, gu.data() + (size_t(e) * 2 + 1) * kTrB + so, kTW * 4);
-        }
-    if (il)
-      for (int e = e0; e < e1; e++) {
-        moe_pair_interleave(tgu.data() + size_t(e) * kTgu, kTgu / (2 * kTW), k2);
-        moe_pair_interleave(td.data() + size_t(e) * kTd, kTd / (2 * kTW), k2);
-        if (quad) moe_quad_pack(tgu.data() + size_t(e) * kTgu, 96, k2), moe_quad_pack(td.data() + size_t(e) * kTd, 48, k2);
-      }
-  };
-  const int nth = load_threads();
-  std::vector<std::thread> th;
-  for (int t = 0; t < nth; t++) th.emplace_back(pack, kExperts * t / nth, kExperts * (t + 1) / nth);
-  for (auto& x : th) x.join();
-  auto upv = [&](const void* src, size_t n) {
-    void* d = dev_alloc(n);
-    CUDA_CHECK(cudaMemcpy(d, src, n, cudaMemcpyHostToDevice));
-    return d;
-  };
-  f.moe.tgu = static_cast<const uint32_t*>(upv(tgu.data(), tgu.size() * 4));
-  f.moe.td = static_cast<const uint32_t*>(upv(td.data(), td.size() * 4));
-  f.moe.k2 = k2;
-  f.moe.il = il;
-  f.moe.quad = quad;
-  f.moe.suh_gu = static_cast<const half*>(upv(suh_gu.data(), suh_gu.size() * 2));
-  f.moe.svh_gu = static_cast<const half*>(upv(svh_gu.data(), svh_gu.size() * 2));
-  f.moe.suh_d = static_cast<const half*>(upv(suh_d.data(), suh_d.size() * 2));
-  f.moe.svh_d = static_cast<const half*>(upv(svh_d.data(), svh_d.size() * 2));
+  CUDA_CHECK(cudaMemcpyAsync(exp_dev_, exp_host_, off[4], cudaMemcpyHostToDevice, s_));
+  uint8_t* dst = static_cast<uint8_t*>(dev_alloc(moe_layer_bytes()));
+  moe_pack_layer(exp_dev_ + off[0], reinterpret_cast<const uint16_t*>(exp_dev_ + off[1]), exp_dev_ + off[2],
+                 reinterpret_cast<const uint16_t*>(exp_dev_ + off[3]), dst, s_);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  f.moe.experts = dst;
 }
 
 void Engine::load_layer(int i) {
@@ -311,61 +288,42 @@ void Engine::load_layer(int i) {
     auto nw = host_as<uint16_t>(*w_, p + (k ? "post_attention_layernorm.weight" : "input_layernorm.weight"), kHidden);
     (k ? l.hf : l.ha) = ihc_make(kHcMix, fn.data(), base.data(), sc.data(), nw.data());
   }
-  load_attn(l.a, p, is_dsa(i));
+  load_attn(l.a, p, is_dsa(i), i > 0);
   FfnW& f = l.f;
   f.dense = i == 0;
   if (f.dense) {
-    want_exl3(f.gate, p + "mlp.gate_proj");
-    want_exl3(f.up, p + "mlp.up_proj");
-    want_exl3(f.down, p + "mlp.down_proj");
+    f.gate = lin({p + "mlp.gate_proj.weight"});
+    f.up = lin({p + "mlp.up_proj.weight"});
+    f.down = lin({p + "mlp.down_proj.weight"});
     want(p + "mlp.post_fc2_norm.weight", &f.norm);
   } else {
-    want_exl3(f.gate, p + "mlp.shared_experts.gate_proj");
-    want_exl3(f.up, p + "mlp.shared_experts.up_proj");
-    want_exl3(f.down, p + "mlp.shared_experts.down_proj");
-    want_exl3(f.ldown, p + "mlp.routed_expert_down_proj");
-    want_exl3(f.lup, p + "mlp.routed_expert_up_proj");
+    f.gate = lin({p + "mlp.shared_experts.gate_proj.weight"});
+    f.up = lin({p + "mlp.shared_experts.up_proj.weight"});
+    f.down = lin({p + "mlp.shared_experts.down_proj.weight"});
+    f.ldown = lin({p + "mlp.routed_expert_down_proj.weight"});
+    f.lup = lin({p + "mlp.routed_expert_up_proj.weight"});
     want(p + "mlp.combine_output_norm.weight", &f.norm);
-    want(p + "mlp.gate.weight", &f.moe.router);
+    if (w_->info(p + "mlp.gate.weight").dtype != "BF16") qlog::fail("load", "%smlp.gate.weight: not BF16", p.c_str());
+    f.router = lin({p + "mlp.gate.weight"});  // P2616's logits (lin_forward_f32)
+    f.moe.rlin = &f.router;
+    if (!patch::on(patch::moe_route_seq)) want(p + "mlp.gate.weight", &f.moe.router);  // the old order's row-major copy
     want(p + "mlp.gate.e_score_correction_bias", &f.moe.bias);
   }
   flush();
   if (!f.dense) load_experts(f, p);
-  for (const Exl3Mat* m : {&l.a.qa, &l.a.kva, &l.a.qb, &l.a.gate, &l.a.o, &l.a.iq, &f.gate, &f.up, &f.down, &f.ldown,
-                           &f.lup})
-    if (m->trellis) {
-      xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(*m, c_.max_rows));
-      xws_side_ = std::max(xws_side_, exl3_ws_bytes(*m, std::min(c_.logit_rows, kDecRowsMax)));  // (P530: ≤ 128)
-    }
-  if (l.a.qa.trellis && f.gate.trellis) {  // P1305 / P1311 pairs (q_a + kv_a, shared gate + up): both partials in one ws
-    const int pr = std::min(c_.logit_rows, kDecRowsMax);  // (P1311: up to 128 rows)
-    const size_t p = std::max(exl3_ws_bytes2(l.a.qa, l.a.kva, pr), exl3_ws_bytes2(f.gate, f.up, pr));
-    xws_bytes_ = std::max(xws_bytes_, p), xws_side_ = std::max(xws_side_, p);
-  }
-}
-
-void Engine::grow_xws() {
-  if (xws_ && xws_have_ >= xws_bytes_) return;
-  if (xws_) {
-    CUDA_CHECK(cudaStreamSynchronize(s_));
-    cudaFree(xws_);
-  }
-  CUDA_CHECK(cudaMalloc(&xws_, std::max<size_t>(xws_bytes_, 256)));
-  xws_have_ = xws_bytes_;
 }
 
 Engine::Engine(const EngineCfg& c) : c_(c) {
   const auto t0 = std::chrono::steady_clock::now();
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < c_.slots)
-    qlog::fail("engine", "config: slots %d ctx %d max_rows %d logit_rows %d", c_.slots, c_.ctx, c_.max_rows,
-               c_.logit_rows);
+  if (c_.slots < 1 || c_.ctx < 64 || c_.max_rows < 1 || c_.logit_rows < c_.slots || c_.max_rows > kMaxRows)
+    qlog::fail("engine", "config: slots %d ctx %d max_rows %d (≤ %d) logit_rows %d", c_.slots, c_.ctx, c_.max_rows,
+               kMaxRows, c_.logit_rows);
   qlog::info("engine", "rank%d · patches: %s", c_.rank, patch::active().c_str());
   w_ = std::make_unique<Weights>(c_.model_dir, c_.table, c_.rank);
   comm_ = std::make_unique<Comm>(c_.rank, c_.head_ip, c_.port);
   pc_ = std::make_unique<CommP>(*comm_);
-  exl3_init();
   const int MR = c_.max_rows, LR = c_.logit_rows, S = c_.slots;
 
   // ---- weights ----
@@ -376,6 +334,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     if (i % 7 == 6) qlog::info("load", "rank%d · layers 0–%d · %.0f s", c_.rank, i,
                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
+  if (exp_host_) cudaFreeHost(exp_host_), cudaFree(exp_dev_), exp_host_ = exp_dev_ = nullptr;
   for (int e = 0, i = 0; i < kLayers; i++)
     if (is_engram(i)) L_[i]->engram = e++;
   {
@@ -385,16 +344,23 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     auto nw = host_as<uint16_t>(*w_, "model.norm.weight", kHidden);
     head_ = ihc_make(4, fn.data(), base.data(), sc.data(), nw.data());
   }
-  want_exl3(lm_, "lm_head");
-  want("model.embed_tokens.trellis", &emb_);
-  want("model.embed_tokens.signs", &emb_signs_);
+  lm_ = lin({"lm_head.weight"});
+  if (lm_.n != kVh || lm_.k != kHidden) qlog::fail("load", "lm_head: %d × %d a rank, expected %d × %d", lm_.n, lm_.k, kVh, kHidden);
+  if (w_->info("model.embed_tokens.weight").dtype != "BF16") qlog::fail("load", "embed_tokens: not BF16");
+  want("model.embed_tokens.weight", &emb_);
   flush();
   w_->drop_cache();
-  if (lm_.out != kVh) qlog::fail("load", "lm_head: %d vocabulary rows a rank, expected %d", lm_.out, kVh);
-  xws_bytes_ = std::max(xws_bytes_, exl3_ws_bytes(lm_, std::max(LR, kDflyBlock * S)));
-  grow_xws();
-  // the side streams' own EXL3 workspaces (P1301's decode partials; side work only on the decode path)
-  for (int k = 1; k <= kSides; k++) CUDA_CHECK(cudaMalloc(&sws_[k], std::max<size_t>(xws_side_, 256)));
+  // the format GEMM's scratch: main stream (any step) and each side stream (decode-path rows, P530 ≤ 128)
+  {
+    const int SR = std::min(LR, kDecRowsMax);
+    size_t pm = 0, ps = 0;
+    int kmax = 0;
+    for (const GemmLin& g : glins_) {
+      pm = std::max(pm, gemm_ws_part(g, MR)), ps = std::max(ps, gemm_ws_part(g, SR));
+      kmax = std::max(kmax, g.k);
+    }
+    for (int k = 0; k <= kSides; k++) gws_[k] = gemm_ws_alloc(k ? SR : MR, std::max(kmax, 128), 0, k ? ps : pm);
+  }
 
   // ---- caches ----
   cap_pos_ = long(c_.ctx) + kKvSlack;
@@ -429,14 +395,18 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   R_ = dmalloc<bf16>(size_t(MR) * kHcDim);
   inp_ = dmalloc<bf16>(size_t(MR) * kHidden), aout_ = dmalloc<bf16>(size_t(MR) * kHidden);
   fout_ = dmalloc<bf16>(size_t(MR) * kHidden), zb_ = dmalloc<bf16>(size_t(MR) * kHidden);
-  cqr_ = dmalloc<bf16>(size_t(MR) * kQLora), cq_ = dmalloc<bf16>(size_t(MR) * kQLora);
-  kvr_ = dmalloc<bf16>(size_t(MR) * 640), krow_ = dmalloc<bf16>(size_t(MR) * kKvRow);
+  zs_ = dmalloc<bf16>(size_t(MR) * kHidden);
+  qkv_ = dmalloc<bf16>(size_t(MR) * kQkvN), cq_ = dmalloc<bf16>(size_t(MR) * kQLora);
+  cq8_ = dmalloc<uint8_t>(size_t(MR) * kQLora), cqs_ = dmalloc<uint8_t>(size_t(MR) * (kQLora / 128));  // P4781
+  gq8_ = dmalloc<uint8_t>(size_t(MR) * kGqLd), gqs8_ = dmalloc<uint8_t>(size_t(MR) * (kGqLd / 128));  // P4784
+  krow_ = dmalloc<bf16>(size_t(MR) * kKvRow);
   q_ = dmalloc<bf16>(size_t(MR) * 32 * kQkDim), q576_ = dmalloc<bf16>(size_t(MR) * 32 * kKvRow);
   o_ = dmalloc<bf16>(size_t(MR) * 32 * kKvLora), g_ = dmalloc<bf16>(size_t(MR) * 32 * kVDim);
   y_ = dmalloc<bf16>(size_t(MR) * 32 * kVDim);
   kt_ = dmalloc<bf16>(size_t(MR) * kIdxDim), hw_ = dmalloc<bf16>(size_t(MR) * kIdxHeads);
   qi_ = dmalloc<bf16>(size_t(MR) * kIdxHeads * kIdxDim), q8_ = dmalloc<uint8_t>(size_t(MR) * kIdxHeads * kIdxDim);
   ex_ = dmalloc<bf16>(size_t(MR) * kEngramRankK), ep_ = dmalloc<bf16>(size_t(MR) * kEngramProjN);
+  ep32_ = dmalloc<float>(size_t(std::min(MR, kEngRows)) * kEngramProjN);
   g1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2), u1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2);
   a1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2);
   xl_ = dmalloc<bf16>(size_t(MR) * kLatent), yl_ = dmalloc<bf16>(size_t(MR) * kLatent);
@@ -457,6 +427,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   d_ids_ = reinterpret_cast<int*>(si_.at(6));
   d_arow_ = reinterpret_cast<AttnRow*>(si_.at(7));  // (last: a copy ends at its row M)
   ep4_ = dmalloc<bf16>(size_t(4) * LR * kEngramProjN);
+  ep4f_ = dmalloc<float>(size_t(4) * LR * kEngramProjN);
   {
     const size_t aw = attn_core_ws_bytes(MR, 32, kAttnMaxList);
     aws_ = dmalloc<uint8_t>(aw);  // zeroed once (its counters return to zero after every call)
@@ -471,16 +442,34 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   src_h_ = dmalloc<bf16>(size_t(S) * kHidden), src_sel_ = dmalloc<int>(size_t(S) * kDflyLayers * kIdxTop);
   sel_st_ = dmalloc<int>(size_t(kDflyLayers) * LR * kIdxTop);
   kt_st_ = dmalloc<bf16>(size_t(12) * LR * kIdxDim);
+  // M-RoPE: every slot's table (plain positions until set_mrope), read by the rotary kernels
+  rtab_h_.assign(S, RopeTab{});
+  rtab_d_ = dmalloc<RopeTab>(S);  // (zeroed: e 0, delta 0)
+  attn_rope_tab(rtab_d_);
+  idx_rope_tab(rtab_d_);
+  d_iota_ = dmalloc<int>(MR);
+  {
+    std::vector<int> io(MR);
+    for (int i = 0; i < MR; i++) io[i] = i;
+    CUDA_CHECK(cudaMemcpy(d_iota_, io.data(), size_t(MR) * 4, cudaMemcpyHostToDevice));
+  }
+  if (Vision::present(*w_)) {  // the tower (vit.* rep: every rank), its call buffers in prefill activations
+    Vision::Init vi;
+    vi.w = w_.get(), vi.s = s_, vi.stage_rows = MR;
+    vi.donors = {{q576_, size_t(MR) * 32 * kKvRow * 2}, {o_, size_t(MR) * 32 * kKvLora * 2},
+                 {part_, size_t(2) * MR * kSlab * 4}, {recv_, size_t(2) * MR * kSlab * 4}};
+    vis_ = std::make_unique<Vision>(vi);
+  }
   build_program();
   prog_.init(pc_.get(), s_, {16, 16, 8, 12, 3, 230});  // P350 windows (MiB): FFN, attention o, DSA candidates, DSA
-  CUDA_CHECK(cudaDeviceSynchronize());                // partials; delay µs; GB/s (HY4_L2PF)
+  CUDA_CHECK(cudaDeviceSynchronize());                // partials; delay µs; GB/s (HY41_L2PF)
   malloc_trim(0);
   size_t fr = 0, tot = 0;
   CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
   qlog::ok("engine", "rank%d · loaded in %.0f s · %d slots × %d positions (DSA %ld rows / %ld IndexPool pages a slot, "
-           "SWA ring %d) · max_rows %d · logit_rows %d · GPU free %.1f GiB", c_.rank,
+           "SWA ring %d) · max_rows %d · logit_rows %d · GPU free %.1f GiB · MemAvailable %.1f GiB", c_.rank,
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), S, c_.ctx, drows_, dpages_,
-           ring_, MR, LR, fr / 1073741824.0);
+           ring_, MR, LR, fr / 1073741824.0, mem_avail_gib());
 }
 
 Engine::~Engine() {
@@ -489,25 +478,38 @@ Engine::~Engine() {
   ihc_free(head_);
   for (auto& e : eng_) {
     engram_table_free(e->tab);
-    engram_proj_free(e->proj);
     engram_gate_free(e->gate);
   }
   if (eng_ready_) engram_hash_free(ehash_);
+  for (auto& m : emap_)
+    if (m.map) munmap(m.map, m.len);
+  if (erow_h_) cudaFreeHost(erow_h_);
+  if (esyn_h_) cudaFreeHost(esyn_h_);
+  for (void* p : std::initializer_list<void*>{erow_d_, erow_r_, esyn_d_})
+    if (p) cudaFree(p);
   dfl_.reset();
   spec_.reset();
+  vis_.reset();
+  for (auto& t : rtab_h_)
+    if (t.p3) cudaFree(const_cast<int*>(t.p3));
+  if (rtab_d_) cudaFree(rtab_d_);
+  if (d_iota_) cudaFree(d_iota_);
   prog_.destroy();
   graphs_.clear();
   si_.destroy();
   if (moe_) moe_scratch_free(moe_);
+  for (Lin& l : lins_) lin_free(l);
+  for (GemmLin& g : glins_) gemm_free(g);
+  for (GemmWs& g : gws_) gemm_ws_free(g);
   for (void* p : arena_) cudaFree(p);
   for (auto* p : dkv_) cudaFree(p);
   for (auto& ic : ic_) cudaFree(ic.pool), cudaFree(ic.tail);
   for (auto* p : skv_) cudaFree(p);
   for (auto& e : ck_) cudaFree(e.buf);
-  for (void* p : std::initializer_list<void*>{R_, inp_, aout_, fout_, zb_, cqr_, cq_, kvr_, krow_, q_, q576_, o_, g_,
-                                              y_, kt_, hw_, qi_, q8_, ex_, ep_, g1_, u1_, a1_, xl_, yl_, post_a_,
+  for (void* p : std::initializer_list<void*>{cq8_, cqs_, gq8_, gqs8_, R_, inp_, aout_, fout_, zb_, zs_, qkv_, cq_, krow_, q_, q576_, o_, g_,
+                                              y_, kt_, hw_, qi_, q8_, ex_, ep_, ep32_, g1_, u1_, a1_, xl_, yl_, post_a_,
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
-                                              ep4_, sws_[1], sws_[2], sws_[3], sws_[4], d_idx_, d_hash_, d_mids_, xws_, aws_, iws_, Rg_, fg_,
+                                              ep4_, ep4f_, d_idx_, d_hash_, d_mids_, aws_, iws_, Rg_, fg_,
                                               hbuf_, pg_, lgh_, lg_, src_h_, src_sel_, sel_st_, kt_st_, mem_d_,
                                               d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_})
     if (p) cudaFree(p);
@@ -517,68 +519,218 @@ Engine::~Engine() {
 }
 
 // ---- Engram ---------------------------------------------------------------------------------------------------------
+namespace {
+// The hash parameters vLLM builds (common/engram.py FlashEngramLayout; hy41_ref.py EngramTables): per layer id the 16
+// head primes (config engram_layer_head_vocab_sizes: 8 bigram, 8 trigram) and offsets (their running sum), and the
+// multipliers m = default_rng(engram_seed + 10007·id).integers(0, (INT64_MAX // (max(lookup) + 1)) // 2, 3) · 2 + 1.
+// numpy's PCG64 stream is not reimplemented here: the multipliers of this checkpoint's settings (engram_seed 0, the
+// lookup table's max 92619 — both checked at load) as numpy gives them (stage 1's reference run printed them).
+struct EngramIdMult {
+  int id;
+  int64_t m[3];
+};
+constexpr int kEngramSeed = 0, kEngramLookupMax = 92619;
+constexpr EngramIdMult kEngramMult[4] = {{2, {81853575799317LL, 39690085502883LL, 24229915018165LL}},
+                                         {12, {19457948045719LL, 44729556510419LL, 84779352922315LL}},
+                                         {22, {72974230057307LL, 21530602121221LL, 55998057243097LL}},
+                                         {32, {29128509562787LL, 16745155128523LL, 22474588302733LL}}};
+
+// config.json (the checkpoint's): the text of one key's value (an object / list / number), by bracket matching
+std::string cfg_value(const std::string& js, const std::string& key) {
+  const size_t k = js.find("\"" + key + "\"");
+  if (k == std::string::npos) return "";
+  size_t i = js.find(':', k) + 1;
+  while (i < js.size() && std::isspace(static_cast<unsigned char>(js[i]))) i++;
+  size_t j = i;
+  int depth = 0;
+  for (; j < js.size(); j++) {
+    const char ch = js[j];
+    if (ch == '[' || ch == '{') depth++;
+    else if (ch == ']' || ch == '}') {
+      if (depth == 0) break;
+      if (--depth == 0) { j++; break; }
+    } else if (ch == ',' && depth == 0) break;
+  }
+  return js.substr(i, j - i);
+}
+std::vector<int64_t> ints_of(const std::string& s) {
+  std::vector<int64_t> v;
+  for (size_t i = 0; i < s.size();) {
+    if (std::isdigit(static_cast<unsigned char>(s[i])) || (s[i] == '-' && i + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[i + 1])))) {
+      size_t e = 0;
+      v.push_back(std::stoll(s.substr(i), &e));
+      i += e;
+    } else {
+      i++;
+    }
+  }
+  return v;
+}
+}  // namespace
+
 void Engine::engram_init() {
   if (eng_ready_) return;
   const auto t0 = std::chrono::steady_clock::now();
+  // the config's Engram keys, read on rank 0 (rank 1 may have no checkpoint folder: cluster.weights_on "head") and
+  // sent to every rank: [0..3] layer ids, [4] engram_seed, [5] engram_fp8_embedding, [6..69] the 4 × 16 head sizes
+  constexpr int kCfgN = 70;
+  int32_t cv[kCfgN] = {};
+  if (c_.rank == 0) {
+    std::string js;
+    FILE* f = std::fopen((c_.model_dir + "/config.json").c_str(), "rb");
+    if (!f) qlog::fail("engram", "cannot read %s/config.json", c_.model_dir.c_str());
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) js.append(buf, n);
+    std::fclose(f);
+    const auto ids = ints_of(cfg_value(js, "engram_layer_ids"));
+    const auto seed = ints_of(cfg_value(js, "engram_seed"));
+    const std::string vs = cfg_value(js, "engram_layer_head_vocab_sizes");
+    if (ids.size() != 4 || seed.size() != 1) qlog::fail("engram", "config: engram_layer_ids / engram_seed");
+    for (int k = 0; k < 4; k++) {
+      cv[k] = int32_t(ids[k]);
+      const auto pr = ints_of(cfg_value(vs, std::to_string(ids[k])));
+      if (pr.size() != 16) qlog::fail("engram", "config: %zu head sizes for layer id %lld", pr.size(), (long long)ids[k]);
+      for (int j = 0; j < 16; j++) cv[6 + 16 * k + j] = int32_t(pr[j]);
+    }
+    cv[4] = int32_t(seed[0]);
+    cv[5] = cfg_value(js, "engram_fp8_embedding").find("true") == 0;
+  }
+  {
+    float* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, size_t(3) * kCfgN * 4));
+    CUDA_CHECK(cudaMemcpy(d, cv, kCfgN * 4, cudaMemcpyHostToDevice));
+    comm_->all_gather_f32(d, d + kCfgN, kCfgN, s_);  // (bytes only: int32 bits in fp32 slots) [rank0 ‖ rank1]
+    CUDA_CHECK(cudaMemcpyAsync(cv, d + kCfgN, kCfgN * 4, cudaMemcpyDeviceToHost, s_));
+    CUDA_CHECK(cudaStreamSynchronize(s_));
+    cudaFree(d);
+  }
+  if (cv[0] != 2 || cv[1] != 12 || cv[2] != 22 || cv[3] != 32 || cv[4] != kEngramSeed || cv[5] != 0)
+    qlog::fail("engram", "config: engram_layer_ids / engram_seed / engram_fp8_embedding are not this checkpoint's "
+               "(2, 12, 22, 32 / %d / false): the built-in hash multipliers do not apply", kEngramSeed);
+  const int form = c_.engram_form;
+  if (form != kEngramFp8 && form != kEngramBf16) qlog::fail("engram", "form %d", form);
   std::vector<int32_t> lookup;
   int64_t mult[4][3], prime[4][16], off[4][16];
   double load_s = 0;
   bool direct = true;
   for (int i = 0, e = 0; i < kLayers; i++) {
     if (!is_engram(i)) continue;
+    const int id = i + 1;
     const std::string p = "model.layers." + std::to_string(i) + ".engram_layer.";
+    // primes (config, this id), offsets
+    if (cv[e] != id) qlog::fail("engram", "layer %d: config id %d", i, cv[e]);
+    int64_t acc = 0;
+    for (int k = 0; k < 16; k++) prime[e][k] = cv[6 + 16 * e + k], off[e][k] = acc, acc += prime[e][k];
+    std::memcpy(mult[e], kEngramMult[e].m, sizeof mult[e]);
+    if (kEngramMult[e].id != id) qlog::fail("engram", "layer %d: id %d", i, id);
+    // the table: this rank's heads 8r … 8r + 7 = rows [off[8r], off[8r + 8]) (tensor table rng, checked here)
+    const std::string tn = p + "multi_head_embedding.embedding.weight";
+    const TensorInfo& ti = w_->info(tn);
+    if (ti.dtype != "BF16" || ti.shape.size() != 2 || ti.shape[0] != acc || ti.shape[1] != kEngramDim)
+      qlog::fail("engram", "%s: %s %lld × %lld, expected BF16 %lld × 96", tn.c_str(), ti.dtype.c_str(),
+                 (long long)ti.shape[0], (long long)(ti.shape.size() > 1 ? ti.shape[1] : 0), (long long)acc);
+    const int64_t r0 = off[e][8 * c_.rank], r1 = c_.rank ? acc : off[e][8];
+    if (w_->row_base(tn) != r0 || w_->local_shape(tn).at(0) != r1 - r0)
+      qlog::fail("engram", "%s: the table's rows on this rank [%lld, +%lld) are not heads %d–%d [%lld, %lld)", tn.c_str(),
+                 (long long)w_->row_base(tn), (long long)w_->local_shape(tn).at(0), 8 * c_.rank, 8 * c_.rank + 7,
+                 (long long)r0, (long long)r1);
     auto E = std::make_unique<EngramL>();
-    const std::string tr = p + "multi_head_embedding.embedding.trellis";
-    E->tab = engram_table_load(c_.model_dir + "/" + w_->info(tr).file, i, c_.rank, 2);
-    load_s += E->tab.load_s, direct = direct && E->tab.direct;
-    auto lk = host_as<int32_t>(*w_, p + "lookup_table", kVocab);
+    if (form == kEngramFp8) {
+      E->tab = engram_table_load(c_.model_dir + "/" + ti.file, ti.offset, r0, r1, form);
+      load_s += E->tab.load_s, direct = direct && E->tab.direct;
+    } else if (c_.rank == 0) {  // bf16: the whole table (all 16 heads) mapped, read through the page cache
+      const std::string path = c_.model_dir + "/" + ti.file;
+      const int fd = ::open(path.c_str(), O_RDONLY);
+      if (fd < 0) qlog::fail("engram", "%s: cannot open (form bf16 maps the tables on rank 0, which needs the files: "
+                             "cluster.weights_on head / both)", path.c_str());
+      const size_t pg = size_t(sysconf(_SC_PAGESIZE)), a0 = ti.offset / pg * pg;
+      const size_t len = ti.offset - a0 + size_t(acc) * kEngramDim * 2;
+      void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, off_t(a0));
+      ::close(fd);
+      if (m == MAP_FAILED) qlog::fail("engram", "%s: mmap of %zu B failed", path.c_str(), len);
+      madvise(m, len, MADV_RANDOM);  // (rows are scattered: no readahead)
+      emap_[e] = EngMap{static_cast<const uint8_t*>(m) + (ti.offset - a0), m, len};
+    }
+    auto lk = host_as<int32_t>(*w_, p + "lookup_table", size_t(w_->info(p + "lookup_table").shape.at(0)));
     if (lookup.empty()) lookup = lk;
     else if (lk != lookup) qlog::fail("engram", "layer %d: lookup_table differs from layer 1's", i);
-    std::memcpy(mult[e], E->tab.mult, sizeof mult[e]);
-    std::memcpy(prime[e], E->tab.prime, sizeof prime[e]);
-    std::memcpy(off[e], E->tab.off, sizeof off[e]);
-    auto hn = host_as<uint16_t>(*w_, p + "head_norm.weight", size_t(kEngramHeads) * kEngramDim);
-    CUDA_CHECK(cudaMalloc(&E->head_norm, hn.size() * 2));
+    // this rank's 8 heads' norms
+    std::vector<uint16_t> hn(size_t(8) * kEngramDim);
+    for (int k = 0; k < 8; k++) {
+      auto v = host_as<uint16_t>(*w_, p + "lookup_per_head_norms." + std::to_string(8 * c_.rank + k) + ".weight", kEngramDim);
+      std::memcpy(hn.data() + size_t(k) * kEngramDim, v.data(), kEngramDim * 2);
+    }
+    E->head_norm = static_cast<bf16*>(dev_alloc(hn.size() * 2));
     CUDA_CHECK(cudaMemcpy(E->head_norm, hn.data(), hn.size() * 2, cudaMemcpyHostToDevice));
-    auto kw = w_->raw(p + "key_proj.weight"), vw = w_->raw(p + "value_proj.weight");
-    auto kb = w_->raw(p + "key_proj.bias"), vb = w_->raw(p + "value_proj.bias");
-    if (kw.size() != size_t(4) * kHidden * 1536 * 2 || vw.size() != size_t(kHidden) * 1536 * 2)
-      qlog::fail("engram", "layer %d: projection shapes", i);
-    E->proj = engram_proj_make(reinterpret_cast<const uint16_t*>(kw.data()), reinterpret_cast<const uint16_t*>(vw.data()),
-                               reinterpret_cast<const uint16_t*>(kb.data()), reinterpret_cast<const uint16_t*>(vb.data()),
-                               c_.rank);
-    auto nk = host_as<uint16_t>(*w_, p + "norm_key.weight", size_t(4) * kHidden);
-    auto nq = host_as<uint16_t>(*w_, p + "norm_query.weight", size_t(4) * kHidden);
-    auto bs = host_as<uint16_t>(*w_, p + "branch_scales", size_t(4) * kHidden);
+    // projections: this rank's 768 input columns of key_projs.0..3 ‖ value_proj (tensor table d1), biases on rank 0
+    std::vector<std::string> pw, pb;
+    for (int c = 0; c < 4; c++) pw.push_back(p + "key_projs." + std::to_string(c) + ".weight"), pb.push_back(p + "key_projs." + std::to_string(c) + ".bias");
+    pw.push_back(p + "value_proj.weight"), pb.push_back(p + "value_proj.bias");
+    E->proj = lin(pw);
+    if (E->proj.n != kEngramProjN || E->proj.k != kEngramRankK)
+      qlog::fail("engram", "layer %d: projection %d × %d a rank", i, E->proj.n, E->proj.k);
+    if (c_.rank == 0) {
+      std::vector<uint16_t> b(kEngramProjN);
+      for (int c = 0; c < 5; c++) {
+        auto v = host_as<uint16_t>(*w_, pb[c], kHidden);
+        std::memcpy(b.data() + size_t(c) * kHidden, v.data(), kHidden * 2);
+      }
+      E->bias = static_cast<bf16*>(dev_alloc(b.size() * 2));
+      CUDA_CHECK(cudaMemcpy(E->bias, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
+    }
+    std::vector<uint16_t> nk(size_t(4) * kHidden), nq(size_t(4) * kHidden), bs(size_t(4) * kHidden);
+    for (int c = 0; c < 4; c++) {
+      const std::string cs = std::to_string(c);
+      auto a = host_as<uint16_t>(*w_, p + "norm_key." + cs + ".weight", kHidden);
+      auto b = host_as<uint16_t>(*w_, p + "norm_query." + cs + ".weight", kHidden);
+      auto d = host_as<uint16_t>(*w_, p + "unified_per_hc_scales." + cs, kHidden);
+      std::memcpy(nk.data() + size_t(c) * kHidden, a.data(), kHidden * 2);
+      std::memcpy(nq.data() + size_t(c) * kHidden, b.data(), kHidden * 2);
+      std::memcpy(bs.data() + size_t(c) * kHidden, d.data(), kHidden * 2);
+    }
     auto gm = host_as<uint16_t>(*w_, p + "unified_pre_gamma", kHidden);
     E->gate = engram_gate_make(nk.data(), nq.data(), bs.data(), gm.data());
     eng_.push_back(std::move(E));
     e++;
   }
+  // the token map padded to the vocabulary with map[pad] (vLLM: padded-vocab ids hash as pad)
+  if (int(lookup.size()) > kVocab || int(lookup.size()) <= kPad) qlog::fail("engram", "lookup_table of %zu", lookup.size());
+  const int32_t lmax = *std::max_element(lookup.begin(), lookup.end());
+  if (lmax != kEngramLookupMax)
+    qlog::fail("engram", "lookup_table max %d, expected %d: the built-in hash multipliers do not apply", lmax, kEngramLookupMax);
+  lookup.resize(kVocab, lookup[kPad]);
   ehash_ = engram_hash_make(lookup.data(), mult, prime, off);
+  if (form == kEngramBf16) {  // the host side of the mmap path: the hash's tables, the step's row buffers
+    eng_mmap_ = true;
+    etm_ = lookup, epad_ = lookup[kPad];
+    std::memcpy(emul_, mult, sizeof emul_), std::memcpy(epr_, prime, sizeof epr_), std::memcpy(eoff_, off, sizeof eoff_);
+    const size_t nr = size_t(2) * 4 * c_.max_rows * kEngramRankK;
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&erow_h_), nr * 2));
+    CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&esyn_h_), size_t(4) * c_.max_rows * 16 * 4));
+    erow_d_ = dmalloc<bf16>(nr), erow_r_ = dmalloc<bf16>(nr);
+    esyn_d_ = dmalloc<int>(size_t(4) * c_.max_rows * 16);
+  }
   w_->drop_cache();
   CUDA_CHECK(cudaDeviceSynchronize());
+  malloc_trim(0);
   eng_ready_ = true;
   int64_t rows = 0;
   for (auto& e : eng_) rows += e->tab.row1 - e->tab.row0;
-  qlog::ok("engram", "rank%d · heads %d–%d of 4 layers · %.1f GiB managed · read %.0f s%s · %.0f s", c_.rank,
-           8 * c_.rank, 8 * c_.rank + 7, rows * double(kEngramWords * 2) / 1073741824.0, load_s,
-           direct ? " (O_DIRECT)" : "", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  const double rb = kEngramDim + 2;
+  if (eng_mmap_)
+    qlog::ok("engram", "rank%d · heads %d–%d of 4 layers · bf16 rows %s · %.0f s · MemAvailable %.1f GiB", c_.rank,
+             8 * c_.rank, 8 * c_.rank + 7, c_.rank ? "from rank 0 each step" : "mapped (all 16 heads, page cache)",
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), mem_avail_gib());
+  else
+  qlog::ok("engram", "rank%d · heads %d–%d of 4 layers · %s rows · %.1f GiB managed · read %.0f s%s · %.0f s · "
+           "MemAvailable %.1f GiB", c_.rank, 8 * c_.rank, 8 * c_.rank + 7, "fp8",
+           rows * rb / 1073741824.0, load_s, direct ? " (O_DIRECT)" : "",
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), mem_avail_gib());
 }
 
 // ---- P125 kv_pool (accounting) -------------------------------------------------------------------------------------
 namespace {
-double mem_free_local() {  // MemAvailable (GiB): GB10's driver takes page cache back for CUDA memory
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
-  char k[64], u[16];
-  long v = -1, x;
-  while (std::fscanf(f, "%63s %ld %15s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemAvailable:")) v = x;
-  std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
-  return v / 1048576.0;
-}
 size_t chunks(size_t b) { return (b + Engine::kChunk - 1) / Engine::kChunk; }
 bool g_discard = true;  // cudaMemDiscardBatchAsync works here (off after its first failure)
 }  // namespace
@@ -653,6 +805,7 @@ void Engine::kv_discard(int slot, long from_tokens) {
 }
 
 void Engine::reset(int slot) {
+  if (rtab_h_.at(slot).e || rtab_h_[slot].delta) set_mrope(slot, {}, 0);
   hist_.at(slot) = 0;
   toks_.at(slot).clear();
   src_pos_.at(slot) = -1;
@@ -668,9 +821,24 @@ void Engine::set_history(int slot, int n) {
   kv_cover_.at(slot) = std::max(kv_cover_[slot], std::min(cap_pos_, long(n) + kKvSlack));
 }
 
+std::string Engine::hidden_hash(int rows) {
+  if (rows < 0 || rows > M_) qlog::fail("hidden_hash", "%d rows of %d", rows, M_);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  uint64_t f = 1469598103934665603ull;
+  auto add = [&](const void* d, size_t row) {
+    std::vector<uint8_t> h(size_t(rows) * row);
+    CUDA_CHECK(cudaMemcpy(h.data(), d, h.size(), cudaMemcpyDeviceToHost));
+    for (uint8_t b : h) f = (f ^ b) * 1099511628211ull;
+  };
+  add(R_, size_t(kHcDim) * 2), add(fout_, size_t(kHidden) * 2), add(post_f_, 16);
+  char s[17];
+  std::snprintf(s, sizeof s, "%016llx", (unsigned long long)f);
+  return s;
+}
+
 std::vector<double> Engine::mem_free_gib() {
   if (!mem_d_) mem_d_ = dmalloc<float>(8);
-  const float v[2] = {float(mem_free_local()), 0.f};
+  const float v[2] = {float(mem_avail_gib()), 0.f};
   CUDA_CHECK(cudaMemcpyAsync(mem_d_, v, 8, cudaMemcpyHostToDevice, s_));
   comm_->all_gather_f32(mem_d_, mem_d_ + 4, 2, s_);  // [rank0 ‖ rank1], 2 floats each
   float h[4];
@@ -832,6 +1000,126 @@ bf16* Engine::ep_of(int e) const {  // (decode-path steps: each layer its own ro
   return M_ <= c_.logit_rows ? ep4_ + size_t(e) * M_ * kEngramProjN : ep_;
 }
 
+// q_b / linear_gate / o_proj: the format GEMM (layers 1–41: FP8 block, UE8M0 re-rounded, W8A8 with the UE8M0 activation
+// groups quantized by the call into the stream's GemmWs) or the BF16 linear (layer 0)
+void Engine::aproj(const Lin& l, const GemmLin& g, const bf16* x, int ldx, int M, bf16* y, int sid, cudaStream_t s) {
+  if (g.w) {
+    GemmOut o;
+    o.L = &g, o.y = y, o.ldy = g.n, o.epi = kEpiBf16;
+    GemmAct a;
+    a.x = x, a.ldx = ldx;
+    gemm(gkind_, o, a, M, gws_[sid], s);
+  } else {
+    if (ldx != l.k) qlog::fail("engine", "aproj: BF16 input stride %d ≠ k %d", ldx, l.k);
+    lin_forward(l, x, y, M, s);
+  }
+}
+
+void Engine::aproj_q(const GemmLin& g, const uint8_t* q, const uint8_t* qs, int ldq, int M, bf16* y, int sid,
+                     cudaStream_t s) {
+  if (!g.w || ldq < g.k || ldq % 128) qlog::fail("engine", "aproj_q: an FP8 weight of k %d (ldq %d)", g.k, ldq);
+  GemmOut o;
+  o.L = &g, o.y = y, o.ldy = g.n, o.epi = kEpiBf16;
+  gemm(gkind_, o, gemm_aq(q, qs, ldq), M, gws_[sid], s);
+}
+
+// ---- images ---------------------------------------------------------------------------------------------------------
+void Engine::set_input_embeds(const std::vector<int>& rows) {
+  if (!rows.empty() && !vis_) qlog::fail("vision", "given embedding rows without a vision tower (tensor table vit.*)");
+  if (vis_ && int(rows.size()) > vis_->stage_rows())
+    qlog::fail("vision", "%zu given embedding rows > %d staging rows", rows.size(), vis_->stage_rows());
+  vgiven_ = rows;
+}
+
+void Engine::set_mrope(int slot, const std::vector<int>& pos3, int delta) {
+  if (slot < 0 || slot >= c_.slots || pos3.size() % 3 || pos3.size() / 3 > size_t(c_.ctx))
+    qlog::fail("mrope", "slot %d · %zu values (3 a row, ≤ ctx rows)", slot, pos3.size());
+  for (int v : pos3)
+    if (v < 0 || v >= c_.ctx) qlog::fail("mrope", "slot %d: rotary position %d outside 0 … %d", slot, v, c_.ctx - 1);
+  CUDA_CHECK(cudaStreamSynchronize(s_));  // (no step of the slot in flight reads the table)
+  RopeTab& t = rtab_h_.at(slot);
+  if (t.p3) cudaFree(const_cast<int*>(t.p3));
+  t = RopeTab{};
+  if (!pos3.empty()) {
+    int* d = nullptr;
+    CUDA_CHECK(cudaMalloc(&d, pos3.size() * 4));
+    CUDA_CHECK(cudaMemcpy(d, pos3.data(), pos3.size() * 4, cudaMemcpyHostToDevice));
+    t.p3 = d, t.e = int(pos3.size() / 3);
+  }
+  t.delta = pos3.empty() ? 0 : delta;
+  CUDA_CHECK(cudaMemcpy(rtab_d_ + slot, &t, sizeof t, cudaMemcpyHostToDevice));
+}
+
+// [engram] form bf16: this step's rows of every Engram layer, read on rank 0 through its mapping of the checkpoint's
+// tables (the page cache), for this rank's heads into the kernels' row buffer and for rank 1's into the gather's half;
+// rank 1 receives them (a gather of [4][M][8][96] bf16 a rank — rank 1's half carries nothing). The hashes on the
+// host are engram_hash's (kernels/engram k_hash: int64 products wrapping, the remainder made non-negative), and the
+// lookup then reads row t·8 + j of the step's buffer for (token t, head 8·rank + j) — the stored row's values, so X is
+// the managed bf16 form's bit for bit. Issued on the main stream before the step (outside its graph: the graph reads
+// the buffers at fixed places); the host waits for the previous step first (the pinned buffers are reused).
+void Engine::engram_rows(const std::vector<int>& ids, const std::vector<int>& ss, const std::vector<int>& look) {
+  const int M = int(ids.size()), B = int(ss.size()) - 1;
+  const size_t ne = size_t(4) * M * kEngramRankK;  // a half: [4][M][8][96]
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  if (ehash_m_ > 0) {  // the previous step's host hashes against its device hashes (k_hash): the port, bit for bit
+    std::vector<int> g(size_t(4) * ehash_m_ * 16);
+    CUDA_CHECK(cudaMemcpy(g.data(), d_hash_, g.size() * 4, cudaMemcpyDeviceToHost));
+    for (size_t x = 0; x < g.size(); x++)
+      if (g[x] != ehash_h_[x])
+        qlog::fail("engram", "host hash %d ≠ device hash %d (layer %zu, row %zu, head %zu of a %d-row step)", ehash_h_[x],
+                   g[x], x / (size_t(ehash_m_) * 16), x / 16 % ehash_m_, x % 16, ehash_m_);
+    if (ehash_ok_++ == 0) qlog::info("engram", "rank%d · host hashes == device hashes (checked every step)", c_.rank);
+  }
+  ehash_h_.assign(size_t(4) * M * 16, -1);
+  for (int b = 0; b < B; b++)
+    for (int t = ss[b]; t < ss[b + 1]; t++) {
+      const int i = t - ss[b], own = ids[t];
+      if (own < 0 || own >= kVocab || own == kPad || own == kImagePad) continue;  // (k_hash's skip ids)
+      for (int l = 0; l < 4; l++)
+        for (int k = 0; k < 16; k++) {
+          const int ns = k < 8 ? 2 : 3;
+          uint64_t h = 0;
+          bool blocked = false;
+          for (int q = 0; q < ns; q++) {
+            const int id = i - q >= 0 ? ids[t - q] : look[b * 2 + (q - i - 1)];
+            blocked |= id < 0 || id >= kVocab;
+            h ^= uint64_t(int64_t(blocked ? epad_ : etm_[id])) * uint64_t(emul_[l][q]);
+          }
+          const int64_t p = epr_[l][k];
+          int64_t bk = int64_t(h) % p;
+          if (bk < 0) bk += p;
+          ehash_h_[(size_t(l) * M + t) * 16 + k] = int(bk + eoff_[l][k]);
+        }
+    }
+  for (int l = 0; l < 4; l++)  // the lookup's indices: this rank's heads
+    for (int t = 0; t < M; t++)
+      for (int k = 0; k < 16; k++) {
+        const int j = k - 8 * c_.rank;
+        const bool mine = j >= 0 && j < 8, live = ehash_h_[(size_t(l) * M + t) * 16 + k] >= 0;
+        esyn_h_[(size_t(l) * M + t) * 16 + k] = mine && live ? t * 8 + j : -1;
+      }
+  if (c_.rank == 0) {  // the rows of all 16 heads (rows of tokens without an update: zeros, never read)
+    const int nth = std::min(load_threads(), std::max(1, M / 8));
+    std::vector<std::thread> th;
+    for (int w = 0; w < nth; w++)
+      th.emplace_back([&, w] {
+        for (int t = w; t < M; t += nth)
+          for (int l = 0; l < 4; l++)
+            for (int k = 0; k < 16; k++) {
+              const int bk = ehash_h_[(size_t(l) * M + t) * 16 + k];
+              bf16* d = erow_h_ + (k < 8 ? 0 : ne) + ((size_t(l) * M + t) * 8 + (k & 7)) * kEngramDim;
+              if (bk >= 0) std::memcpy(d, emap_[l].rows + size_t(bk) * kEngramDim * 2, kEngramDim * 2);
+              else std::memset(d, 0, kEngramDim * 2);
+            }
+      });
+    for (auto& x : th) x.join();
+    CUDA_CHECK(cudaMemcpyAsync(erow_d_, erow_h_, 2 * ne * 2, cudaMemcpyHostToDevice, s_));
+  }
+  CUDA_CHECK(cudaMemcpyAsync(esyn_d_, esyn_h_, size_t(4) * M * 16 * 4, cudaMemcpyHostToDevice, s_));
+  comm_->all_gather_f32(reinterpret_cast<const float*>(erow_d_ + ne), reinterpret_cast<float*>(erow_r_), ne / 2, s_);
+  ehash_m_ = M;
+}
+
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   const int M = int(ids.size()), B = int(slot.size());
@@ -862,6 +1150,19 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     look[2 * b + 1] = p0 >= 2 && p0 - 2 < int(tk.size()) ? tk[p0 - 2] : -1;
   }
   kv_ensure(slot, end);  // (KvFull: nothing changed)
+  // set_input_embeds' rows (this step's only): runs of consecutive rows ↔ consecutive staging rows
+  vruns_.clear();
+  {
+    std::vector<int> given;
+    given.swap(vgiven_);
+    for (size_t k = 0; k < given.size(); k++) {
+      const int r = given[k];
+      if (r < 0 || r >= M || (k && r <= given[k - 1])) qlog::fail("vision", "given row %d of a %d-row step (ascending)", r, M);
+      if (!vruns_.empty() && vruns_.back()[0] + vruns_.back()[2] == r) vruns_.back()[2]++;
+      else vruns_.push_back({r, int(k), 1});
+    }
+  }
+  if (eng_mmap_) engram_rows(ids, ss, look);  // (form bf16: this step's Engram rows on both ranks, before the step)
   // logit rows; the stashed rows (DFly sources: verify — every row; else each sequence's last row)
   std::vector<int> lr;
   if (!rows.empty()) lr = rows;
@@ -882,20 +1183,20 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   PMode pm;
   bool graph = false;
   lanes_.clear();
-  if (!nt && decode_path(M, dec_kind, std::min(c_.logit_rows, 4 * kExl3Fused), patch::on(patch::conc_rows),
+  if (!nt && decode_path(M, dec_kind, std::min(c_.logit_rows, kDecodeRows), patch::on(patch::conc_rows),
                          std::min(c_.logit_rows, kDecRowsMax))) {
     pm.sides = true, pm.nside = kSides;
     pm.l2pf = patch::on(patch::l2pf);
-    if (pm.l2pf) prog_.l2().configure(std::getenv("HY4_L2PF"));  // "ffn,attn,cand,part MiB[,delay µs[,GB/s]]"
+    if (pm.l2pf) prog_.l2().configure(std::getenv("HY41_L2PF"));  // "ffn,attn,cand,part MiB[,delay µs[,GB/s]]"
     if (patch::on(patch::graph_split)) {  // P383: parts cut before these layers (read each step: tests switch it)
-      const char* e = std::getenv("HY4_GRAPH_SPLIT");
+      const char* e = std::getenv("HY41_GRAPH_SPLIT");
       pm.cuts = parse_cuts(e && *e ? e : "2,10,24", kLayers);
     }
-    graph = patch::on(patch::step_graph);
+    graph = patch::on(patch::step_graph) && vruns_.empty();  // (a step with given rows runs eagerly)
   } else if (B == 1 && M >= kPfLaneMin && !nt && !kt_keep_ && !verify_ && !sync_mode() && patch::on(patch::pf_lanes)) {
     // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
     // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane
-    const char* e = std::getenv("HY4_PF_LANES");
+    const char* e = std::getenv("HY41_PF_LANES");
     const int want = std::clamp(e && *e ? std::atoi(e) : std::clamp(M / kPfLaneRows, 2, 4), 1, kPfMaxLanes);
     lanes_.plan(M, want, 256);
     if (!lanes_.empty()) {
@@ -916,6 +1217,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // P2412 (decode / verify, no taps): each sublayer's output norm done by the next iHC pre (not before an Engram layer's
   // post or the head)
   dn_ = !nt && M <= 64 && patch::on(patch::ihc_pdl) && patch::on(patch::ihc_norm);
+  // P2802 (no taps: they read R between the post and the update): the Engram layers' iHC post step in engram.update
+  epost_ = !nt && patch::on(patch::engram_post);
   const StepInputs::Up up[] = {{d_iseq_, is.data(), size_t(B) * sizeof(IdxSeq)},
                                {d_starts_, ss.data(), size_t(B + 1) * 4},
                                {d_look_, look.data(), size_t(B) * 8},
@@ -929,11 +1232,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   else
     si_.send(up, 8, s_);
   // Step kind → the kernels' numerics class (11-28 rule: by kind, never by M): a decode / verify step keeps the decode
-  // bits at any M (attn_core without P2025, EXL3 without P1304 / P1308); a prefill chunk takes the prefill-rule
-  // kernels from 65 rows as before. Host state read at launch (a captured graph keeps it: only decode-kind steps are
-  // captured, and their key holds M).
+  // bits at any M (attn_core without P2025); a prefill chunk takes the prefill-rule attention from 65 rows. The linears
+  // give the same bits at any M (kernels/linear; the format GEMM's e8b rule ignores the kind — it is passed as gemm.h
+  // asks). Host state read at launch (a captured graph keeps it: only decode-kind steps are captured, and their key
+  // holds M).
   attn_dec_step(dec_kind);
-  exl3_dec_step(dec_kind);
+  gkind_ = dec_kind ? kGemmDec : kGemmPrefill;
   chk_begin(s_);
   chk_layer(-1);
   const auto& P = prog_.plan(M, pm);
@@ -989,4 +1293,4 @@ void Engine::keep_source(int slot, int li, int si, long pos) {
   src_pos_[slot] = pos;
 }
 
-}  // namespace hy4
+}  // namespace hy41

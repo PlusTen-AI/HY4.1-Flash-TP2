@@ -35,6 +35,10 @@ TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat_templa
 # takes, the role markers that open a message (P146's last-message checkpoint): chat_model.py
 THINK, THINK_END, CALLS, CALLS_END, CALL, CALL_END = M.THINK, M.THINK_END, M.CALLS, M.CALLS_END, M.CALL, M.CALL_END
 GRAMMAR, KNOWN_ROLES, KWARGS, MSG_STARTS = M.GRAMMAR, M.KNOWN_ROLES, M.KWARGS, M.MSG_STARTS
+# MODEL (optional): dict keys of tool schemas / call arguments the template tests by name (e.g. `'additionalProperties'
+# not in parameters`), left unmarked so the test sees them (a fixed key holds no added token: the same ids); () = all
+# keys marked
+TEMPLATE_KEYS = frozenset(getattr(M, "TEMPLATE_KEYS", ()))
 
 # noncharacters: never assigned, so text that has them is rare — the pair is still checked per request
 _MARKS = [chr(c) for c in range(0xFDD0, 0xFDF0)] + [chr((p << 16) | 0xFFFE) for p in range(1, 17)] + \
@@ -63,8 +67,9 @@ def _environment():
     return env
 
 
-def load_template(path=TEMPLATE):
-    with open(path, encoding="utf-8") as f:
+def load_template(path=None):
+    """path None = TEMPLATE as it is at the call (usecases.py points it at the model's copy after import)"""
+    with open(path or TEMPLATE, encoding="utf-8") as f:
         return _environment().from_string(f.read())
 
 
@@ -173,7 +178,7 @@ def _loops_over_content(root):
     return False
 
 
-def content_format(path=TEMPLATE, given="auto"):
+def content_format(path=None, given="auto"):
     """"openai" or "string" (vLLM's resolve_chat_template_content_format, hf.py:701-777): given (MODEL:
     chat_model.CONTENT_FORMAT, vLLM's --chat-template-content-format; "auto" = detected from the template)."""
     if given != "auto":
@@ -181,7 +186,7 @@ def content_format(path=TEMPLATE, given="auto"):
             raise ValueError(f"chat_model.CONTENT_FORMAT must be auto, openai or string, not {given!r}")
         return given
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path or TEMPLATE, encoding="utf-8") as f:
             return "openai" if _loops_over_content(_environment().parse(f.read())) else "string"
     except Exception:  # no template, one that does not parse, a shape the walk refuses: vLLM's default
         return "string"
@@ -233,7 +238,7 @@ class _Marker:
         if isinstance(x, str):
             return self.s(x)
         if isinstance(x, dict):
-            return {self.s(k): self.tree(v) for k, v in x.items()}
+            return {(k if k in TEMPLATE_KEYS else self.s(k)): self.tree(v) for k, v in x.items()}
         if isinstance(x, list):
             return [self.tree(v) for v in x]
         return x
