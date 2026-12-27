@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.5 — 2026-12-27
+- common: server.slots default 4 → 8 (engines that set their own keep it)
+- image `hy41-plus:3c31b541` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.4 — 2026-12-26
 - prompt log-probabilities on `/v1/completions` (vLLM's `echo` + `logprobs` and `prompt_logprobs`, up to 20 a position; was a 400): the engine's hook on the common pass — the model's own head over the prompt rows (`hc_head` + `model.norm`, `lm_head` BF16, fp32 logits; at TP2 each rank its vocabulary half, one gather), the log-softmax in double; a request that does not ask runs as before
 
