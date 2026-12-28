@@ -807,6 +807,7 @@ void Engine::kv_discard(int slot, long from_tokens) {
 }
 
 void Engine::reset(int slot) {
+  if (disk_guard) disk_guard(slot, -1, 0);
   if (rtab_h_.at(slot).e || rtab_h_[slot].delta) set_mrope(slot, {}, 0);
   hist_.at(slot) = 0;
   toks_.at(slot).clear();
@@ -815,6 +816,7 @@ void Engine::reset(int slot) {
   kv_cover_[slot] = 0;
   for (int k = 0; k < ckpt_cap(); k++)  // P146: the slot's checkpoints go with its caches
     if (ck_[k].slot == slot) ckpt_drop(k);
+  if (tl_) tl_->clear(slot);  // (logit_bias / tok_lp: reset clears them)
 }
 
 void Engine::set_history(int slot, int n) {
@@ -910,6 +912,7 @@ void Engine::ckpt_move(int slot, uint8_t* p, bool save) {
   for (size_t d = 0; d < ic_.size(); d++) cp(p + d * tb, reinterpret_cast<uint8_t*>(ic_[d].tail) + size_t(slot) * tb, tb);
 }
 bool Engine::ckpt_save(int slot, int id) {
+  if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
   const long q = hist_.at(slot);
   if (e.pos >= 0) ckpt_drop(id);  // (another slot's too: its pages discarded, the count taken again below)
@@ -923,6 +926,7 @@ long Engine::ckpt_restore(int slot, int id) {
   const long q = e.pos;
   if (e.slot != slot || q < 0 || q > hist_.at(slot))
     qlog::fail("ckpt", "slot %d buffer %d (slot %d) at %ld: history %d", slot, id, e.slot, q, hist_.at(slot));
+  if (disk_guard) disk_guard(slot, -1, q);
   ckpt_move(slot, e.buf, false);
   hist_[slot] = int(q);
   toks_[slot].resize(q);
@@ -933,6 +937,73 @@ long Engine::ckpt_restore(int slot, int id) {
   kv_discard(slot, kv_cover_[slot]);
   return q;
 }
+// ---- [prefix] disk prefixes (tests/bind/disk_bind.h) ----------------------------------------------------------------
+std::string Engine::disk_layout() const {
+  char b[320];
+  std::snprintf(b, sizeof b, "hy41 caches 1 · rank %d · world %d · dsa %zu × rows %ld of %d B (pages of 256 by rank) · "
+                "indexpool %zu × pages %ld of %d B · swa %zu × ring %d of %d B · tails %d × %d × 2 B · slack %ld",
+                c_.rank, comm_->world(), dkv_.size(), drows_, int(kRowB), ic_.size(), dpages_, int(kIdxPage), skv_.size(),
+                ring_, int(kRowB), int(kIdxRing), int(kIdxDim), long(kKvSlack));
+  return b;
+}
+std::vector<Engine::DiskRange> Engine::disk_rows(int slot, long a, long b) const {
+  if (slot < 0 || slot >= c_.slots || a < 0 || b < a || a % 512) qlog::fail("prefix", "rows of slot %d [%ld, %ld)", slot, a, b);
+  std::vector<DiskRange> out;
+  const size_t rb = size_t(drows_) * kRowB, pb = size_t(dpages_) * kIdxPage;
+  const long r0 = rows_for(a), r1 = rows_for(b), g0 = pages_for(a), g1 = pages_for(b);  // (a: 512-aligned, exact)
+  for (size_t d = 0; d < dkv_.size(); d++) {
+    if (r1 > r0)
+      out.push_back(DiskRange{uint32_t(d) << 8, reinterpret_cast<uint8_t*>(dkv_[d]) + slot * rb + size_t(r0) * kRowB,
+                              size_t(r1 - r0) * kRowB, 0});
+    if (g1 > g0)
+      out.push_back(DiskRange{uint32_t(1) << 24 | uint32_t(d) << 8, ic_[d].pool + slot * pb + size_t(g0) * kIdxPage,
+                              size_t(g1 - g0) * kIdxPage, 0});
+  }
+  return out;
+}
+std::vector<Engine::DiskRange> Engine::disk_rows_below(int slot, long q) const {
+  std::vector<DiskRange> out;
+  const size_t rb = size_t(drows_) * kRowB, pb = size_t(dpages_) * kIdxPage;
+  const long g0 = q / 256, full = std::max(0L, (g0 + 1 - c_.rank) / 2);  // this rank's pages wholly below q's page
+  const bool mine = g0 % 2 == c_.rank;                                       // (pages of 256 positions by rank)
+  const long rows = full * 256 + (mine ? q % 256 : 0), groups = mine ? (q % 256) / 4 : 0;
+  for (size_t d = 0; d < dkv_.size(); d++) {
+    if (rows) out.push_back(DiskRange{uint32_t(d) << 8, reinterpret_cast<uint8_t*>(dkv_[d]) + slot * rb, size_t(rows) * kRowB, 0});
+    uint8_t* pg = ic_[d].pool + slot * pb;
+    if (full) out.push_back(DiskRange{uint32_t(1) << 24 | uint32_t(d) << 8, pg, size_t(full) * kIdxPage, 0});
+    if (groups) {  // (q's page: its keys, then its scales — kernels/indexpool's page layout)
+      uint8_t* p = pg + size_t(full) * kIdxPage;
+      out.push_back(DiskRange{uint32_t(1) << 24 | uint32_t(d) << 8 | 4, p, size_t(groups) * 128, 0});
+      out.push_back(DiskRange{uint32_t(1) << 24 | uint32_t(d) << 8 | 5, p + 64 * 128, size_t(groups) * 4, 0});
+    }
+  }
+  return out;
+}
+
+std::vector<Engine::DiskRange> Engine::disk_ck(int slot) const {  // (ckpt_move's layout)
+  std::vector<DiskRange> out;
+  const size_t rb = size_t(ring_) * kRowB, tb = size_t(kIdxRing) * kIdxDim * 2;
+  for (size_t i = 0; i < skv_.size(); i++)
+    out.push_back(DiskRange{uint32_t(2) << 24 | uint32_t(i) << 8 | 2, reinterpret_cast<uint8_t*>(skv_[i]) + size_t(slot) * rb,
+                            rb, i * rb});
+  for (size_t d = 0; d < ic_.size(); d++)
+    out.push_back(DiskRange{uint32_t(3) << 24 | uint32_t(d) << 8 | 1, reinterpret_cast<uint8_t*>(ic_[d].tail) + size_t(slot) * tb,
+                            tb, skv_.size() * rb + d * tb});
+  return out;
+}
+void Engine::disk_reserve(int dst, long q) {
+  if (dst < 0 || dst >= c_.slots || hist_.at(dst) || kv_cover_.at(dst) || ckpt_held(dst))
+    qlog::fail("prefix", "reserve: slot %d is not empty (reset it first)", dst);
+  kv_ensure({dst}, {q});  // (KvFull: nothing changed)
+}
+void Engine::disk_placed(int dst, long q, const std::vector<int>& ids) {
+  if (dst < 0 || dst >= c_.slots || hist_.at(dst) || long(ids.size()) < q)
+    qlog::fail("prefix", "placed: slot %d holds %d positions, %zu ids for %ld", dst, hist_.at(dst), ids.size(), q);
+  hist_[dst] = int(q);
+  toks_[dst].assign(ids.begin(), ids.begin() + q);
+  src_pos_[dst] = -1;
+}
+
 long Engine::ckpt_share(int dst, int id) {
   const auto& e = ck_.at(id);
   const int src = e.slot;
@@ -955,6 +1026,7 @@ long Engine::ckpt_share(int dst, int id) {
   return q;
 }
 void Engine::ckpt_drop(int id) {
+  if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
   if (e.pos >= 0 && g_discard) {
     void* p = e.buf;
@@ -1218,6 +1290,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // among its own groups), so a graph takes max_pos rounded up to a bucket of kGraphBucket positions
   if (graph) max_pos = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
   M_ = M, B_ = B, NR_ = R, maxpos_ = max_pos;
+  vpart_ = verify_ && spec_ && spec_->part_only;  // P812: the round's accept from the parts (target() part)
   r_post_ = nt != 0;  // (taps: the head op posts R_ in place — prompt_lp then reads it posted)
   // P2412 (decode / verify, no taps): each sublayer's output norm done by the next iHC pre (not before an Engram layer's
   // post or the head)
@@ -1255,7 +1328,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (graph) {
     const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
     const size_t nodes =
-        graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P)}, prog_.parts(P),
+        graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P), long(vpart_)}, prog_.parts(P),
                     patch::on(patch::graph_cache) ? kGraphsBig : kGraphs, s_, [&] { prog_.exec(P); },
                     [&](int q) { prog_.exec(P, q); });
     if (nodes && (graphs_.made() & (graphs_.made() - 1)) == 0)
@@ -1263,6 +1336,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                  c_.rank, graphs_.made(), M, B, R, max_pos, nodes, graphs_.last_ms(), graphs_.all_ms());
   } else {
     prog_.exec(P);
+  }
+  if (tl_ && !tl_->idle()) {  // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h): before anything draws from the rows
+    std::vector<int> rs(static_cast<size_t>(R));  // (logit row r: step row lr[r], of the sequence whose rows hold it)
+    for (int r = 0; r < R; r++)
+      rs[size_t(r)] = slot[size_t(std::upper_bound(ss.begin(), ss.end(), lr[size_t(r)]) - ss.begin() - 1)];
+    tl_->tail(vpart_ ? lgh_ : lg_, vpart_ ? kVocabHalf : kVocab, R, rs.data(), vpart_, s_);  // (P812: lgh_'s halves)
   }
   if (nt) {  // hidden of the tapped rows that got logits
     std::vector<int> hi;

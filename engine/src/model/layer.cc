@@ -744,6 +744,7 @@ void Engine::build_program() {
     o.pdl = pdl();
     o.coll.kind = PColl::kCustom, o.coll.reads = {b.HEAD}, o.coll.writes = {b.HEAD}, o.coll.window = 0;
     o.coll.custom = [this](const PCtx& c, PComm&, bool async) {
+      if (vpart_) return -1;  // P812: the round's accept reads this rank's half (target() part)
       const AgPiece pc{lgh_, lg_, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
                        kVocabHalf * 4};
       if (async) return comm_->all_gather_rows_async(&pc, 1, NR_, c.s);

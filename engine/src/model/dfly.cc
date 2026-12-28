@@ -788,6 +788,20 @@ SpecTarget Engine::target() {
     }
     return dfly_lengths(v, dfl_->rcost, dfl_->rmax, dfl_->gate, kDfQ, &dfl_->cal);
   };
+  if (patch::on(patch::dist_sample)) {  // P812: the accept from this rank's vocabulary half (the head's lgh_)
+    t.part = [this]() {
+      return SpecTarget::Part{lgh_, kVocabHalf, c_.rank * kVocabHalf, kVocabHalf};
+    };
+    t.full = [this]() -> const float* {
+      const AgPiece pc{lgh_, lg_, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
+                       kVocabHalf * 4};
+      comm_->all_gather_rows(&pc, 1, NR_, s_);
+      return lg_;
+    };
+    t.xchg = [this](const void* a, void* b, size_t n) {
+      comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
+    };
+  }
   return t;
 }
 

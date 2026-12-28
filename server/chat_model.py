@@ -38,11 +38,22 @@ Reply flow (vLLM's parsers, the tags on their token ids: a tag the model spells 
   kept, the finish staying "length" (ours, every engine's rule — vLLM would return the cut markup as content); every call closed
   when cut (only the envelope's end missing) → the calls.
 - tool_choice "none": a block the model writes anyway is dropped (the common frame's rule).
-The block is sent when it is complete (streaming too), so a reply that is cut later never has sent half its calls.
+Not streamed (or one call: parallel_tool_calls false / named) the block is sent when it is complete. Streamed with
+tools, the block's first call goes out as it decodes (Mia's DeepSeek-V4.1 0048 and TensorFold's streaming of this
+<arg_key> / <arg_value> form, common proto/stream.LiveCalls): its header once its name is whole (at its first
+<arg_key>; a call without arguments: whole at the block's end), each pair's key at its <arg_value>, a value the typing
+keeps as written (a string-only schema that does not admit null) as JSON-escaped pieces while it decodes, any other
+when it closes (typed as above; a key written twice streams twice, as vLLM's hy_v4 streams it — JSON readers keep the
+later value, as the parse does), the closing brace and the block's later calls at the block's end, where the parse
+checks what went out (the pieces join to its arguments byte for byte; a block it refuses or a reply cut inside it: no
+more pieces, a warning, the parse's events as they are).
 Added tokens marked special (turn markers, …) never show in text. <｜hy_end｜> (generation_config eos 120025) ends the
 reply. Stdlib only."""
-from proto.stream import Detok, add_call, qlog
-from proto.tool_args import _parse_value
+import json
+
+from proto.stream import Detok, LiveCalls, Pairs, add_call, call_id, esc, jkey, qlog
+from proto.tokens import byte_level_vocab
+from proto.tool_args import _allows_null, _get_arg_schema, _get_types, _parse_value
 
 # ---- the template ---------------------------------------------------------------------------------------------------
 HYTK = ":opensource"
@@ -111,6 +122,15 @@ _TAGS = (CALLS, CALLS_END, CALL, CALL_END, KEY, KEY_END, VALUE, VALUE_END)
 _MARK = {t: chr(0xD800 + i) for i, t in enumerate(_TAGS)}
 _UNMARK = {ord(v): k for k, v in _MARK.items()}
 M_CALLS, M_CALLS_END, M_CALL, M_CALL_END, M_KEY, M_KEY_END, M_VALUE, M_VALUE_END = (_MARK[t] for t in _TAGS)
+
+
+def grammar_vocab(chat):
+    """response_format / P808 (common grammar.py; chat.py attaches it to the Chat): xgrammar's raw vocabulary — the
+    byte-level BPE pieces' bytes, every added token (the tags, the end token …) bytes no text has
+    (proto/tokens.byte_level_vocab) — and the end ids"""
+    if getattr(chat, "_gvocab", None) is None:
+        chat._gvocab = byte_level_vocab(chat.model_dir)
+    return chat._gvocab, sorted(chat.eos)
 
 
 class Broken(ValueError):
@@ -185,13 +205,92 @@ def parse_block(block, schemas):
     return calls
 
 
+class _Live:
+    """The first call of a block as it decodes (the module doc; Parser feeds it the block's text and tags in order):
+    the parse's own reading — <tool_call> NAME <arg_key> k </arg_key><arg_value> v </arg_value> … </tool_call>, only
+    blanks between the pairs; anything else or a name over 4096 characters stops the pieces (the parse at the block's
+    end decides). A key written twice streams twice, as vLLM's hy_v4 streams it (hy_v4_tool_parser.py
+    _extract_streaming_incremental: "Preserve duplicate occurrences; JSON consumers use the last value") — the parse
+    keeps the later value at the first place; .streamed() gives the stream's whole arguments."""
+
+    def __init__(self, live, index, schemas, bare):
+        self.live, self.index, self.schemas, self.pairs = live, index, schemas, Pairs(live, index)
+        self.stage = "name" if bare else "lead"
+        self.name, self.key, self.raw, self.string = "", "", [], False
+        self.parts = []  # the closed pairs' JSON text ("key": value), in order (a key twice: twice)
+
+    def text(self, ev, txt):
+        st = self.stage
+        if not txt or st in ("lead", "off", "end"):
+            return  # (text before the first <tool_call> is not read by the parse)
+        if st == "name":
+            self.name += txt
+            if len(self.name) > 4096:
+                self.stage = "off"
+        elif st == "key":
+            self.key += txt
+        elif st == "value":
+            self.raw.append(txt)
+            if self.string:
+                self.pairs.text(ev, txt)
+        elif txt.strip() or st == "keyend":  # (between pairs only blanks; nothing between </arg_key> and <arg_value>)
+            self.stage = "off"
+
+    def tag(self, ev, m):
+        st, nxt = self.stage, "off"
+        if st in ("off", "end"):
+            return
+        if st == "lead" and m == M_CALL:
+            nxt = "name"
+        elif st == "name" and m == M_KEY:
+            self.name = self.name.strip()
+            if self.name:
+                self.live.head(ev, self.index, self.name)
+                nxt, self.key = "key", ""
+        elif st == "key" and m == M_KEY_END:
+            nxt = "keyend"
+        elif st == "keyend" and m == M_VALUE:
+            try:
+                sc = _get_arg_schema(self.name, self.key, self.schemas)
+                self.string = _get_types(sc) == {"string"} and not _allows_null(sc)
+            except Exception:  # noqa: BLE001  (a schema the typing trips on: the parse refuses the block)
+                self.stage = "off"
+                return
+            self.pairs.key(ev, self.key, self.string)
+            nxt, self.raw = "value", []
+        elif st == "value" and m == M_VALUE_END:
+            if self.string:
+                self.pairs.close(ev)
+                self.parts.append(jkey(self.key) + '"' + esc("".join(self.raw)) + '"')
+            else:
+                try:
+                    v = _parse_value("".join(self.raw), self.name, self.key, self.schemas)
+                except Exception:  # noqa: BLE001
+                    self.stage = "off"
+                    return
+                self.parts.append(jkey(self.key) + json.dumps(v, ensure_ascii=False))
+                self.pairs.value(ev, json.dumps(v, ensure_ascii=False))
+            nxt = "between"
+        elif st == "between" and m in (M_KEY, M_CALL_END):
+            nxt, self.key = ("key" if m == M_KEY else "end"), ""
+        self.stage = nxt
+
+
+    def streamed(self):
+        """the stream's whole arguments once its call closed in the parse's form (None: not read to its end)"""
+        return "{" + ", ".join(self.parts) + "}" if self.stage == "end" else None
+
+
 class Parser:
     """Token ids of a reply → events (kind, value): ("reasoning", text), ("content", text), ("tool_delta", chunk),
     ("tool", call). tools: the request's tool list (None: tool tags stay text); suppress: tool_choice "none" (a block the
     model writes anyway is dropped); max_calls: parallel_tool_calls false / named → the first call only."""
 
-    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None):
+    def __init__(self, chat, thinking, tools=None, suppress=False, max_calls=None, stream=False):
         self.c, self.tools, self.suppress = chat, (tools or None), bool(tools) and suppress
+        # a streamed reply's calls as they decode (_Live): its tools offered, not suppressed, more than one call allowed
+        self.live = LiveCalls(stream and self.tools is not None and not self.suppress and max_calls is None)
+        self.lv, self.bdet = None, Detok(chat)
         self.schemas = [t["function"] for t in self.tools] if self.tools else None
         self.names = {t["function"]["name"] for t in self.tools or ()}
         self.state = "reasoning" if thinking else "content"
@@ -233,14 +332,16 @@ class Parser:
         """the block ends: end = "tag" (its </tool_calls>), "stop" (the reply's end token, or the one-call stop),
         "length" (max_tokens) → its calls, or its text as content, or nothing"""
         text = self._block_text()
-        self.block = []
+        self.block, lv = [], self.lv
         if self.suppress:
             self.state = "after"
             return
+        self.lv = None
         if end == "length" and (self._open_call(text) or M_CALL_END not in text):  # cut inside a call (or before the
             # first one): every call of the reply dropped, no block text
             if qlog:
                 qlog.warn("parse", "tool call cut by max_tokens: every call of the reply dropped")
+            self.live.drop("cut by max_tokens")
             self.state = "after"
             return
         one = end == "stop" and self.max_calls is not None and text.endswith(M_CALL_END)
@@ -257,6 +358,7 @@ class Parser:
         if calls is None:
             if qlog:
                 qlog.warn("parse", f"malformed tool block kept as text ({why})")
+            self.live.drop("a block the parse refuses")
             self._text(ev, text.translate(_UNMARK), "content")
             self.state = "raw"
             return
@@ -266,7 +368,17 @@ class Parser:
                           key=("parse", "undeclared"))
             if self.max_calls is not None and self.ncall >= self.max_calls:
                 break
-            add_call(ev, self.ncall, name, args)
+            if self.live.streamed(self.ncall):  # (its header and pieces went out: the rest, then the call — a key
+                # written twice: the stream's own arguments, both occurrences, as vLLM's hy_v4 streams them)
+                call = {"id": call_id(), "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                sa = lv.streamed() if lv is not None else None
+                if sa is not None and sa != call["function"]["arguments"]:
+                    self.live.tool(ev, self.ncall, call, sa)
+                else:
+                    self.live.done(ev, self.ncall, call)
+            else:
+                add_call(ev, self.ncall, name, args)
             self.ncall += 1
         self.state = "after"
 
@@ -284,10 +396,20 @@ class Parser:
                 if self.tools is not None and t in (c.calls, c.call):
                     self._text(ev, self.det.flush())
                     self.state, self.block, self.bare = "block", [t], t == c.call
+                    if self.live.on:  # (the block's first call as it decodes)
+                        self.lv = _Live(self.live, self.ncall, self.schemas, self.bare)
+                        self.bdet = Detok(c)
                 else:
                     self._text(ev, self.det.add([t]))
             elif st == "block":
                 self.block.append(t)
+                if self.lv is not None:
+                    m = self.mark.get(t)
+                    if m is None:
+                        self.lv.text(ev, self.bdet.add([t]))
+                    else:
+                        self.lv.text(ev, self.bdet.flush())
+                        self.lv.tag(ev, m)
                 if t == c.calls_end:
                     self._close(ev, "tag")
             elif st == "raw":  # after a block returned as text: the rest is content too (vLLM's raw output)

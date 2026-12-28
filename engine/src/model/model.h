@@ -18,6 +18,7 @@
 //   Every all-reduce of bf16 partials is bf16(a + b), then the RMSNorm that vLLM fuses with it.
 #pragma once
 #include <array>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -39,6 +40,7 @@
 #include "kernels/indexpool/indexpool.h"
 #include "kernels/linear/linear.h"
 #include "kernels/lp/lp.h"
+#include "kernels/lp/tok_lp.h"
 #include "kernels/moe/moe.h"
 #include "kernels/sample/sample.h"
 #include "model/vision.h"
@@ -148,6 +150,13 @@ class Engine {
   // last step's rows row0 … under the head, as the step's head op runs it (hc_head + model.norm, lm_head BF16 fp32;
   // every prompt step computes every row's head inputs: no prompt_lp_next)
   LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
+  // *opt* logit_bias / tok_lp / tok_lp_out (docs/iface.md §1.2; kernels/lp/tok_lp.h, model/lp.cc): the slots' bias
+  // entries and kept raw rows on every step's logit rows (step(), after the head and its gather — P812's verify halves
+  // when it kept them), the drawn tokens' records over the kept rows of the last step (a collective); spec_obj: the
+  // rounds' Spec (its emit_rows: each emitted token's verify row — null before dfly_init)
+  TokLp& tok_lp();
+  LpOut tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top);
+  const Spec* spec_obj() const { return spec_.get(); }
 
   // ---- P146 prefix_ckpt (needs P125) ---------------------------------------------------------------------------------
   // What a slot holds beyond its positional rows only moves forward: the 30 SWA rings (positions Q − R … Q − 1 by
@@ -171,6 +180,27 @@ class Engine {
   int ckpt_slot(int id) const { return ck_.at(id).slot; }
   size_t ckpt_chunks(int id) const { return ck_.at(id).pos >= 0 ? ckpt_need(ck_[id].pos) : 0; }
   size_t ckpt_held(int slot) const;
+  // [prefix] (tests/bind/disk_bind.h; this engine's own caches): this rank's bytes of a slot's positions [a, b) (a a
+  // multiple of 512, b one too or a checkpoint's q) — each DSA layer's rows and IndexPool pages; a checkpoint at q in
+  // ckpt_move's layout (its offset in the buffer, the slot's range: the SWA rings, the IndexPool tails); a reset slot
+  // taking [0, q) (KvFull before anything changed); its host state after a load (as ckpt_share: the history, the token
+  // history); the net a disk job installs (called before a reset, a restore, a save over or a drop of a buffer)
+  struct DiskRange {
+    uint32_t tag;
+    uint8_t* p;
+    size_t bytes, off;
+  };
+  std::string disk_layout() const;
+  std::vector<DiskRange> disk_rows(int slot, long a, long b) const;
+  std::vector<DiskRange> disk_ck(int slot) const;
+  // tests (disk_hash): the bytes that hold positions below q only — the DSA rows and the IndexPool groups (keys and
+  // scales) below q of this rank's pages (a row or group at q or past it, or q's open group in the tails, left out)
+  std::vector<DiskRange> disk_rows_below(int slot, long q) const;
+  uint8_t* ckpt_buf(int id) const { return ck_.at(id).pos >= 0 ? ck_[id].buf : nullptr; }
+  void disk_reserve(int dst, long q);
+  void disk_placed(int dst, long q, const std::vector<int>& ids);
+  std::function<void(int slot, int id, long keep)> disk_guard;
+  Comm& comm() { return *comm_; }
 
   // ==== DFly section (public; model/dfly.cc — the drafter's owner may append declarations here) =========================
   void dfly_init();
@@ -329,6 +359,7 @@ class Engine {
   int last_rows_ = 0, last_M_ = 0;
   bool r_post_ = false;          // the last step was tapped: its head op applied the last FFN's iHC post to R_ in place
   std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made by kv_pool_init before the pool is sized, else at its first call)
+  std::unique_ptr<TokLp> tl_;   // logit_bias / tok_lp (made at the first call: nothing on the device until a slot asks)
   std::vector<int> last_lrows_;  // the last step's logit rows (step-local)
 
   // DFly sources: per slot the final hidden of the row that produced its last token and the 5 layers' selections
@@ -340,6 +371,7 @@ class Engine {
   int n_st_ = 0;
   bool verify_ = false;     // the step is a verify: all its rows stashed
   bool kt_keep_ = false;    // P168 long copy rounds: the step's raw IndexPool keys kept (kt_st_)
+  bool vpart_ = false;      // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   bf16* kt_st_ = nullptr;   // [12][logit_rows][128]
   void keep_source(int slot, int lrow_index, int stash_index, long pos);
 

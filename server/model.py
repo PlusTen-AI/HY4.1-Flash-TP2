@@ -366,3 +366,7 @@ REUSE_SHORT = 1
 # the tokens a plain answer generates beside its text and its end token (usage counts them): none — the no_think
 # generation prompt opens the answer
 ANSWER_FRAME = 0
+
+# [prefix] (server/diskcache.py): the prefill rate a restore from disk is weighed against before the server measured its
+# own (a cold prompt's tok/s, 128K, README 2.0.9)
+PREFIX_PREFILL_TPS = 4026

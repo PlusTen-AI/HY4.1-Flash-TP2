@@ -36,4 +36,16 @@ LpOut Engine::prompt_lp(int row0, const std::vector<int>& targets, int top) {
   }, row0, targets, top, s_);
 }
 
+// *opt* logit_bias / tok_lp / tok_lp_out (kernels/lp/tok_lp.h): the logit rows step() leaves — lg_'s full rows (the
+// head's halves gathered) or (P812) lgh_'s halves; tail in step(). The DFly drafter's head writes its own rows.
+TokLp& Engine::tok_lp() {
+  if (!tl_) tl_ = std::make_unique<TokLp>(c_.slots, c_.logit_rows, kVocab, kVocabHalf, c_.rank * kVocabHalf);
+  return *tl_;
+}
+
+LpOut Engine::tok_lp_rows(const std::vector<int>& rows, const std::vector<int>& targets, int top) {
+  if (!lp_) lp_ = std::make_unique<Lp>(*comm_, kVocab, kVocabHalf, c_.rank * kVocabHalf);
+  return tok_lp().records(*lp_, rows, targets, top, s_);
+}
+
 }  // namespace hy41

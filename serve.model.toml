@@ -33,6 +33,17 @@ served_name = "tencent/Hy4.1-flash"
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
 
+[prefix]
+# Idle conversations' prefixes on each node's disk, restored instead of prefilled (common serve.toml explains it). On:
+# the 12-28 TP2 check (engine/tests/disk_check.py, A–B) — a 131,071-token point saved in 0.96 s (0.95 GB a rank) and
+# restored in 0.25 s against a 31.6 s prefill, its bytes below the point = the source's = a cold read's on both ranks,
+# the same greedy tokens after it; one rank's damaged part → both read from 0; four slots each saved and restored the same,
+# three decoding beside a restore 74.7 → 76.7 ms a round.
+# (its save / restore times with the earlier 16 × 8 MiB buffers and a 256 MiB RAM tier; the 12-28 arms on DSV4.1 / Flash
+# measured the 8 × 2 MiB buffers within 0.1 s of them.) Fixed cost: 16 MiB of pinned host memory, out of the KV pool;
+# an idle conversation stays in the pool (resident_gib), then the OS page cache, then disk.
+enabled = true
+
 [decode]
 # Copy drafts in rounds of several requests too (common decode.copy_shared, default off; the binding's
 # spec_round_copy): each request whose reply repeats its history verifies its copied tokens in the shared round in
