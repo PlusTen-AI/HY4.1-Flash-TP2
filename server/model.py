@@ -98,7 +98,9 @@ def draft_args(S, calib=None):
         import settings  # (server/settings.py, stdlib only)
         S = settings.defaults()[0]
     slots = int(S["server"]["slots"])
-    rmax = dspark_cost.rmax_of(slots, DRAFTS)
+    dc = S.get("decode", {})  # (decode.copy_shared: a shared round's copies reach the logit rows — max(slots × (drafts
+    # + 1), copy_rows); the table's values for R ≤ slots × (drafts + 1) are the same either way)
+    rmax = dspark_cost.rmax_of(slots, DRAFTS, dc.get("copy_rows", 0) if dc.get("copy") and dc.get("copy_shared") else 0)
     out = {"round_cost": round_cost(slots, rmax), "rmax": rmax}
     if CALIB_ON if calib is None else calib:
         out["calib"] = [v for xy in DRAFT_CALIB for v in xy]

@@ -16,6 +16,10 @@
           rows / widths, a zero row planted
   prep    P3214: attn_prep_q8 == attn_prep then dlin_act of its normed c_q, bitwise (M 7 / 28)
   fuse2   P3216: rmsnorm_pair_q8, rmsnorm2_q8, dhead_lists_all, dhead_gate_add3 == the launches each replaces, bitwise
+  lco     P3217: dhead_lco == the base tail as the two ranks run it (dhead_scale_q8, the out_proj GEMM on each half,
+          dhead_lcadd into that half, dhead_qrows), bitwise (the fp32 rows, low, the drawn rows' q rows), B 1 / 4 / 13,
+          greedy / drawn, plain / PDL; with --time lco: ms (L2-cold and L2-warm) beside one rank's base launches
+  headq   P3218: rmsnorm_head_q8 == rmsnorm + gather_rows + rmsnorm + dlin_act, bitwise (H, zh, codes, scales), M 7 / 28
   chain   one layer's INT4 linears as dfly.cc runs them (act → q_b, input norm → gate, act → o, post norm → MLP gate +
           up, SiLU → down; M 7 / 28): every mode (P3210 dec2, P3211 fused, P3212 PDL) == the decode kind's chain,
           bitwise
@@ -23,7 +27,7 @@
           two-matrix launch) == the decode kind, bitwise, at the drafter's TP2 rank shapes (q_b, gate, o, MLP gate + up,
           down, the head at 7·B rows; eh, the correction's gate + up, down, out at B rows; B 1 and 4) on random codes /
           checkpoint-like scales, and at 13 / 40 rows (two token tiles under splits; two row passes)
-  python3 engine/tests/test_dfly_dhead.py [--build] [--time [all|dec3|chain|graph]]
+  python3 engine/tests/test_dfly_dhead.py [--build] [--only lco,headq] [--time [all|dec3|chain|graph|lco]]
 --build: compile only. --time: the dec2 shapes' ms beside the decode kind's (each call after an L2 flush by a read; the
 correction's also L2-warm, as its 7 steps run back to back) and the byte floor (÷ 237.6 GB/s), summed per drafting."""
 import argparse
@@ -39,10 +43,11 @@ import ext  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--build", action="store_true")
+ap.add_argument("--only", default="", help="comma list: run only these sections (lco, headq), then stop")
 ap.add_argument("--g2x", type=int, default=0, help="DEBUG: only the q_b + gate launch repeat check, this many reps")
 ap.add_argument("--time", nargs="?", const="all", default="",
                 help="all | dec3 (dec3's schedules) | chain (one layer's INT4 linears as dfly.cc runs them, per "
-                "P3210–P3215 mode, eager) | graph (the same chain captured and replayed)")
+                "P3210–P3215 mode, eager) | graph (the same chain captured and replayed) | lco (P3217's tail)")
 a = ap.parse_args()
 m = ext.load("dfly_dhead", ["src/kernels/dhead/dhead.cu", "src/kernels/ihc/norm.cu", "src/kernels/misc/misc.cu",
                             "src/kernels/attn/attn.cu", "src/model/patches.cc"], log="/tmp/build-dfly_dhead.log")
@@ -84,6 +89,70 @@ def rint(lo, hi, shape):
 
 def randn(*shape):
     return torch.randn(*shape, generator=g)
+
+
+def same_bytes(x, y):
+    return x.shape == y.shape and torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+
+
+ONLY = set(x for x in a.only.split(",") if x)
+# ---- lco (P3217) -----------------------------------------------------------------------------------------------------
+if not ONLY or "lco" in ONLY:
+    VL, NDL, NSL = 120832, 7, 4
+    cl = torch.randint(0, 256, (VL, 64), generator=g, dtype=torch.uint8).to(dev)
+    sl_ = b16((torch.rand(VL, 1, generator=g) * 0.02 + 0.002).bfloat16()).to(dev)
+    good, info = True, []
+    for B in (1, 4, 13):
+        lp = (randn(B, 128) * 2).bfloat16()
+        if B > 1:
+            lp[1] = 0  # (a zero row: amax 0)
+        lp, scs = lp.to(dev), (torch.rand(1, generator=g) * 2 + 0.25).bfloat16().to(dev)
+        Lb = (randn(B, VL) * 4).bfloat16().to(dev)
+        slt = torch.randperm(max(B, NSL), generator=g)[:B].int().to(dev)
+        nsl = max(B, NSL)
+        for drawn in (False, True):
+            qs0 = torch.full((nsl * NDL, VL), 7.0, device=dev)
+            r0 = m.lco(cl, sl_, lp, scs, Lb, slt, 3, NDL, qs0, 0, drawn, 1, False)
+            for mode in (2, 3):
+                qs1 = torch.full((nsl * NDL, VL), 7.0, device=dev)
+                r1 = m.lco(cl, sl_, lp, scs, Lb, slt, 3, NDL, qs1, mode, drawn, 1, False)
+                e = same_bytes(r0[0], r1[0]) and same_bytes(r0[1], r1[1]) and same_bytes(qs0, qs1)
+                good &= e
+                if not e:
+                    info.append(f"B {B} drawn {drawn} mode {mode}: rows {int((r0[0] != r1[0]).sum())} differ, low "
+                                f"{same_bytes(r0[1], r1[1])}, qs {same_bytes(qs0, qs1)}")
+    ok("lco dhead_lco == scale_q8 + out_proj halves + lcadd + qrows (B 1 / 4 / 13, greedy / drawn, plain / PDL)", good,
+       "; ".join(info))
+    if a.time == "lco":
+        flo = VL // 32 * 2112 / 237.6e9 * 1e3
+        for B in (1, 4):
+            lp = (randn(B, 128) * 2).bfloat16().to(dev)
+            scs = (torch.rand(1, generator=g) * 2 + 0.25).bfloat16().to(dev)
+            Lb = (randn(B, VL) * 4).bfloat16().to(dev)
+            slt = torch.arange(B, dtype=torch.int32, device=dev)
+            qsx = torch.zeros((NSL * NDL, VL), device=dev)
+            row = []
+            for mode, nm in ((1, "base (one rank: scale_q8 + half GEMM + lcadd half + qrows)"), (2, "dhead_lco"),
+                             (3, "dhead_lco PDL")):
+                cold = float(m.lco(cl, sl_, lp, scs, Lb, slt, 3, NDL, qsx, mode, True, 20, True)[2])
+                warm = float(m.lco(cl, sl_, lp, scs, Lb, slt, 3, NDL, qsx, mode, True, 50, False)[2])
+                row.append(f"{nm} {cold:.4f} / {warm:.4f}")
+            print(f"[dh] tl lco B {B} drawn, ms L2-cold / warm: " + " · ".join(row) +
+                  f" (whole out_proj byte floor {flo:.4f}, half {flo / 2:.4f})", flush=True)
+# ---- headq (P3218) ---------------------------------------------------------------------------------------------------
+if not ONLY or "headq" in ONLY:
+    good = True
+    for M in (7, 28):
+        a0, b0 = (randn(M, 3072) * 3).bfloat16().to(dev), randn(M, 3072).bfloat16().to(dev)
+        w1, w2 = (randn(3072) * 0.3 + 1).bfloat16().to(dev), (randn(3072) * 0.3 + 1).bfloat16().to(dev)
+        B = M // 7
+        hr = torch.tensor([7 * b + s for s in range(7) for b in range(B)], dtype=torch.int32, device=dev)
+        r0, r1 = m.headq(a0, b0, w1, hr, w2, False), m.headq(a0, b0, w1, hr, w2, True)
+        good &= all(same_bytes(u, v) for u, v in zip(r0, r1))
+    ok("headq rmsnorm_head_q8 == rmsnorm + gather_rows + rmsnorm + dlin_act (M 7 / 28)", good)
+if ONLY:
+    print(f"[dh] {'all ok' if not BAD else 'FAILED: ' + ', '.join(BAD)}")
+    sys.exit(1 if BAD else 0)
 
 
 # ---- lists -----------------------------------------------------------------------------------------------------------

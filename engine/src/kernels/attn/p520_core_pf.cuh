@@ -39,7 +39,7 @@ inline void run_pfp(const CoreP& P, int items, cudaStream_t s) {
     CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
     CUDA_CHECK(cudaFuncSetAttribute(latent::k_pfp<LatPol, XP, FR>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   }
-  latent::k_pfp<LatPol, XP, FR><<<std::min(items, nsm), kThr, smem, s>>>(P, items);
+  latent::k_pfp<LatPol, XP, FR><<<std::min(items, pf_sms(nsm, P.M)), kThr, smem, s>>>(P, items);  // (P4800)
 }
 
 // false: not taken (odd head sets, shared memory short): the next path runs

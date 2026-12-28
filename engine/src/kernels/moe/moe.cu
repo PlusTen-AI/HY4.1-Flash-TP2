@@ -37,6 +37,7 @@
 #include "kernels/moe_common/route.cuh"
 #include "kernels/moe_common/sync.cuh"
 #include "model/patches.h"
+#include "model/pf_res.h"  // P4800 pf_res (the persistent prompt grids)
 
 namespace hy41 {
 
@@ -1506,10 +1507,10 @@ void experts_impl(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids,
   if (dec) x4::k_dec<P41, true><<<dim3(P41::kUpPairs / 4, nslots), 128, 0, s>>>(W.experts, pl, ax, sc->w13, 2 * kMoeInterR);
   else if (fuse && pw)
     if (patch::on(kP2732))  // g ‖ u, then h in place, in w13's buffer
-      k_ws<true, true><<<sc->nsm, ws::NTH, ws::kSmem, s>>>(
+      k_ws<true, true><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(
           W.experts, pl, tl, sc->info, ax, sc->ctr, nullptr, sc->hq, sc->hs, nullptr, nullptr, sc->w13);
     else
-      k_ws<true><<<sc->nsm, ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ax, sc->ctr, sc->w13, sc->hq, sc->hs,
+      k_ws<true><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ax, sc->ctr, sc->w13, sc->hq, sc->hs,
                                                      nullptr, nullptr, nullptr);
   else if (fuse)
     k_gu_pf<<<dim3(kGuBy, ntmax), 256, kSmemGu, s>>>(W.experts, pl, tl, sc->info, ax, sc->w13, sc->amx, sc->tick, sc->hq,
@@ -1530,7 +1531,7 @@ void experts_impl(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids,
   bf16* o = sc->w13;  // w13 (P2729: h) consumed: the slot outputs take its place
   if (dec) k_dn_dec<<<dim3(P41::kDnPairs / 4, nslots), 128, 0, s>>>(W.experts, pl, ah, sc->members, w, o);
   else if (pw)
-    k_ws<false><<<sc->nsm, ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ah, sc->ctr + 1, nullptr, nullptr, nullptr,
+    k_ws<false><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ah, sc->ctr + 1, nullptr, nullptr, nullptr,
                                                    sc->members, w, o);
   else
     k_dn_pf<<<dim3(kLatent / x4::pf::kRows, ntmax), 256, kSmemDn, s>>>(W.experts, pl, tl, sc->info, ah, sc->members, w,

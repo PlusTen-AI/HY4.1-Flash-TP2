@@ -431,9 +431,91 @@ std::vector<torch::Tensor> chain(std::vector<torch::Tensor> codes, std::vector<t
   C10_CUDA_CHECK(cudaStreamSynchronize(s));
   return {yq, yg, yo, mg, mu, yd, torch::tensor({tot / iters})};
 }
+// ---- P3217 / P3218 checks -------------------------------------------------------------------------------------------
+// One correction step's tail on B rows: codes / scales of the whole out_proj [V, 128] (dlin layout, cuda), lowp bf16
+// [B, 128] (the all-reduced down output), scale bf16 [1], L bf16 [B, V] (both ranks' head logits), slot int32 [B]; qs
+// fp32 [nslots·nd, V] in/out (drawn: the q rows). mode 0: the base launches as the two ranks run them — dhead_scale_q8,
+// dlin_gemm (dec2) on each half (dlin_rows), dhead_lcadd into that half of out (the all-gather's result), then
+// dhead_qrows — the reference; 1: one rank's base launches (half 0, then dhead_qrows of the full rows; timing only);
+// 2: dhead_lco; 3: dhead_lco as a PDL launch. iters calls (each after a 96 MiB read when flush) → [out fp32 [B, V],
+// low bf16 [B, 128], ms a call (mean, events around the calls only)]
+std::vector<torch::Tensor> lco(torch::Tensor codes, torch::Tensor sc, torch::Tensor lowp, torch::Tensor scale,
+                               torch::Tensor L, torch::Tensor slot, int step, int nd, torch::Tensor qs, int mode,
+                               bool drawn, int iters, bool flush) {
+  cuda_c(codes, "codes"), cuda_c(sc, "sc"), cuda_c(lowp, "lowp"), cuda_c(L, "L"), cuda_c(slot, "slot");
+  cuda_c(qs, "qs");
+  auto s = cur();
+  const int V = int(codes.size(0)), B = int(lowp.size(0)), H = V / 2;
+  PLUS_NS::DLin F = PLUS_NS::dlin_make(p<uint8_t>(codes), p<uint16_t>(sc), V, 128, s);
+  PLUS_NS::DLin hv[2] = {PLUS_NS::dlin_rows(F, 0, H), PLUS_NS::dlin_rows(F, H, H)};
+  auto out = torch::full({B, V}, NAN, L.options().dtype(torch::kFloat32));
+  auto low = torch::empty({B, 128}, L.options());
+  auto q = torch::empty({B, 128}, L.options().dtype(torch::kUInt8));
+  auto q8s = torch::empty({B}, L.options().dtype(torch::kFloat32));
+  auto D = torch::empty({B, H}, L.options());
+  std::vector<torch::Tensor> Lh;
+  for (int h = 0; h < 2; h++) Lh.push_back(L.narrow(1, h * H, H).contiguous());
+  static torch::Tensor fl;
+  if (flush && !fl.defined()) fl = torch::ones({24 << 20}, L.options().dtype(torch::kFloat32));
+  auto one = [&]() {
+    if (mode >= 2) {
+      PLUS_NS::dhead_lco(p<bf16>(lowp), B, p<bf16>(scale), p<bf16>(low), F, p<bf16>(L), V, p<float>(out), V,
+                         p<int>(slot), step, nd, drawn ? p<float>(qs) : nullptr, s, mode == 3);
+      return;
+    }
+    PLUS_NS::dhead_scale_q8(p<bf16>(lowp), B, 128, p<bf16>(scale), p<bf16>(low), p<uint8_t>(q), 128, p<float>(q8s), s);
+    for (int h = 0; h < (mode == 0 ? 2 : 1); h++) {
+      PLUS_NS::dlin_gemm(hv[h], p<uint8_t>(q), p<float>(q8s), 128, B, p<bf16>(D), H, s, true, false);
+      PLUS_NS::dhead_lcadd(p<bf16>(Lh[size_t(h)]), p<bf16>(D), B, H, p<float>(out) + size_t(h) * H, V, s);
+    }
+    if (drawn) PLUS_NS::dhead_qrows(p<float>(out), B, V, p<int>(slot), step, nd, p<float>(qs), s);
+  };
+  std::vector<cudaEvent_t> ev(2 * size_t(iters));
+  for (auto& e : ev) C10_CUDA_CHECK(cudaEventCreate(&e));
+  for (int i = 0; i < iters; i++) {
+    if (flush) (void)fl.sum();
+    C10_CUDA_CHECK(cudaEventRecord(ev[2 * i], s));
+    one();
+    C10_CUDA_CHECK(cudaEventRecord(ev[2 * i + 1], s));
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  double tot = 0;
+  for (int i = 0; i < iters; i++) {
+    float ms = 0;
+    C10_CUDA_CHECK(cudaEventElapsedTime(&ms, ev[2 * i], ev[2 * i + 1]));
+    tot += ms;
+  }
+  for (auto& e : ev) cudaEventDestroy(e);
+  PLUS_NS::dlin_free(F);
+  return {out, low, torch::tensor({tot / iters})};
+}
+// P3218 head front: a [M, 3072] (the last MLP's all-reduced output), b [M, 3072] (the residual), w1 (final_norm), hrow
+// int32 [M] (a permutation), w2 (the LC hidden norm): fused → rmsnorm_head_q8, else rmsnorm(a, b, w1 → H), gather_rows
+// (H by hrow), rmsnorm(·, w2 → zh), dlin_act → [H, zh, q, qs]
+std::vector<torch::Tensor> headq(torch::Tensor a, torch::Tensor b, torch::Tensor w1, torch::Tensor hrow,
+                                 torch::Tensor w2, bool fused) {
+  auto s = cur();
+  const int M = int(a.size(0)), n = int(a.size(1));
+  auto H = torch::empty_like(a), zh = torch::empty_like(a), Hs = torch::empty_like(a);
+  auto q = torch::empty({M, n}, a.options().dtype(torch::kUInt8));
+  auto qs = torch::empty({M}, a.options().dtype(torch::kFloat32));
+  if (fused) {
+    PLUS_NS::rmsnorm_head_q8(p<bf16>(a), p<bf16>(b), p<bf16>(w1), p<int>(hrow), p<bf16>(w2), M, n, 1e-5f, p<bf16>(H),
+                             p<bf16>(zh), p<uint8_t>(q), n, p<float>(qs), s);
+  } else {
+    const long HB = long(n) * 2;
+    PLUS_NS::rmsnorm(p<bf16>(a), p<bf16>(b), p<bf16>(w1), M, n, 1e-5f, p<bf16>(H), nullptr, s);
+    PLUS_NS::gather_rows(p<bf16>(H), HB, p<int>(hrow), M, p<bf16>(Hs), HB, int(HB), s);
+    PLUS_NS::rmsnorm(p<bf16>(Hs), nullptr, p<bf16>(w2), M, n, 1e-5f, p<bf16>(zh), nullptr, s);
+    PLUS_NS::dlin_act(p<bf16>(Hs), n, M, n, p<uint8_t>(q), n, p<float>(qs), s, true);
+  }
+  return {H, zh, q, qs};
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("lco", &lco);
+  m.def("headq", &headq);
   m.def("lists", &lists);
   m.def("scale", &scale);
   m.def("lcadd", &lcadd);

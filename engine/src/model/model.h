@@ -188,6 +188,12 @@ class Engine {
   // P168 copy_draft: one sequence's round verifying `copy` in place of drafts (each row drawn as plain decoding draws
   // it), then the DFly drafts unless every copied token and then `follow` (≥ 0) came out.
   std::vector<int> spec_copy(SpecSeq& q, const std::vector<int>& copy, int follow, bool draft_next);
+  // decode.copy_shared (P168 copies in shared rounds; the binding's spec_round_copy): spec_round with copies[i] (not
+  // empty) verified in place of sequence i's drafts — one-hot drafts under the round's accept (greedy: plain decoding's
+  // tokens; sampled: its distribution), no confidences (model/dfly_len.h takes a copy whole, ≤ cap − 1), a sequence of
+  // more than 13 rows keeping its IndexPool tail rings as a copy round does; every sequence's next drafts as spec_round
+  std::vector<std::vector<int>> spec_round_copy(const std::vector<SpecSeq*>& seqs,
+                                                const std::vector<std::vector<int>>& copies, bool draft_next);
   const float* spec_logits(int* rows) const;   // the last verify step's logits [rows, V]
   const float* draft_logits(int* rows) const;  // the last drafting's logits [drafts][B][V] (tests)
   SpecStats spec_stats(bool reset);
@@ -304,6 +310,12 @@ class Engine {
   uint8_t *gq8_ = nullptr, *gqs8_ = nullptr;
   bf16 *kt_, *hw_, *qi_, *ex_, *ep_, *g1_, *u1_, *a1_, *xl_, *yl_, *zs_;
   float *post_a_, *post_f_, *ihc_ws_, *part_, *recv_, *idx_y_, *wq_, *z32_, *mw_, *ep32_;
+  // P4803 dsa_hsplit (this step: a prompt chunk of one sequence whose DSA cores run head-split): its first position and
+  // slot; attn_core_hs's workspace; the peer's rows before the chunk land in recv_ (free in such a step)
+  bool hs_on_ = false;
+  int hs_p0_ = 0, hs_slot_ = 0, hs_max_p0_ = 0;
+  int* hs_ws_ = nullptr;  // attn_core_hs's union records (lanes side by side)
+  static constexpr int kHsMaxP0 = 131072;  // chunks starting later keep the position split
   uint8_t* q8_ = nullptr;
   IdxCand *cand_, *cand2_;
   int *d_ids_, *d_idx_, *d_hash_, *d_mids_, *d_lrows_, *d_starts_, *d_look_;
@@ -361,7 +373,7 @@ class Engine {
   bool epost_ = false;              // P2802: the Engram layers' iHC post step folded into engram.update
   struct Bufs {
     int R, INP, AOUT, FOUT, ZB, PA, PF, CQ, KROW, Q, Q576, O, G, Y, KT, HW, QI, Q8, WQ, CAND, CAND2, IDX,
-        PART, RECV, HASH, EP, MIDS, MW, XL, YL, Z32, A1, HEAD, MLA, IDXC, SWAN, SWAO, QKV, ZS, GQ, GQS;
+        PART, RECV, HASH, EP, MIDS, MW, XL, YL, Z32, A1, HEAD, MLA, IDXC, SWAN, SWAO, QKV, ZS, GQ, GQS, HSP;
   } b_{};
   void build_program();  // layer.cc
   GemmWs& gws(int sid) { return gws_[sid]; }

@@ -12,7 +12,9 @@
 // PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
 // point before it) is a decode-bits row. Because a row's bits follow
 // the step's rows, server.prefill_pack (rows of several prompts in one step, §1.3) stays off for Hy4, as the optional
-// fill_ckpt / spec_round_copy (server.checkpoint_inside, decode.copy_shared) are not bound here.
+// fill_ckpt (server.checkpoint_inside) is not bound here. A verify step keeps the decode bits at any M (batch-invariant:
+// docs/design.md), so spec_round_copy (decode.copy_shared) is: a copy's rows beside the others' leave their bits as
+// they are.
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -176,6 +178,13 @@ void spec_draft(const std::vector<int>& slots) { g_e->spec_draft(seqs_of(slots))
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
   auto v = hy41::spb::round_seqs(g_sq, slots, caps, hy41::spb::kCapsKeep);
   return g_e->spec_round(v, draft_next);
+}
+// *opt* decode.copy_shared (P168 copy drafts in shared rounds; docs/iface.md): spec_round with copies[i] verified in
+// place of sequence i's drafts (model.h Engine::spec_round_copy)
+std::vector<std::vector<int>> spec_round_copy(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps,
+                                              const std::vector<std::vector<int>>& copies) {
+  auto v = hy41::spb::round_seqs(g_sq, slots, caps, hy41::spb::kCapsKeep);
+  return g_e->spec_round_copy(v, copies, draft_next);
 }
 std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int follow, bool draft_next) {
   auto v = seqs_of({slot});
@@ -367,6 +376,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         nogil());
   m.def("spec_copy", &spec_copy, py::arg("slot"), py::arg("copy"), py::arg("cap") = 0, py::arg("follow") = -1,
         py::arg("draft_next") = true, nogil());
+  m.def("spec_round_copy", &spec_round_copy, py::arg("slots"), py::arg("draft_next"), py::arg("caps"),
+        py::arg("copies"), nogil());  // *opt* decode.copy_shared
   m.def("spec_draft", &spec_draft, nogil());
   // the server put token in place of the last one: no target row produced it — its drafts go, the next round verifies none
   m.def("spec_last", [](int s, int tok) {

@@ -25,6 +25,9 @@ import ext  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--patch", default="", help="variants: ';' between them, ',' between the patches of one")
 ap.add_argument("--diag", action="store_true")
+ap.add_argument("--hs", action="store_true", help="P4803 dsa_hsplit: attn_core_hs (each rank its 16 heads over every "
+                "listed key) against the position split (two ranks' partials + merge2) and an fp32 reference on sampled "
+                "rows, @0 and @8K; ms of each rank's form")
 ap.add_argument("--reps", type=int, default=15)
 ap.add_argument("--log", default="/tmp/build-attn-pf.log")
 ap.add_argument("--only", default="", help="comma list of case-name substrings")
@@ -171,6 +174,98 @@ def case(name, outs, call):
 
 VARIANTS = [v.split(",") for v in a.patch.split(";") if v]
 m.dec_step(False)
+
+
+def hs_test():
+    """P4803: rank r's heads 16r … 16r + 15 by attn_core_hs vs merge2(rank 0's, rank 1's partials) of the position split;
+    both vs fp32 (torch) on 96 sampled rows: max |Δ| over max |o| — the gate judges the model; this shows the forms agree
+    to the bf16-P level and neither is the farther one"""
+    ws2 = torch.zeros(m.ws_bytes(NR, 32, 2304) // 4 + 1, device=dev)
+    for p0 in (0, 8192):
+        tag = f"@{p0 // 1024}K" if p0 else "@0"
+        ctx = p0 + NR
+        q = randn(NR, 32, KR, sc=0.15)
+        q[::7] *= 12
+        kvf = randn(ctx, KR, sc=0.7)  # every position's key row
+        t = torch.arange(ctx, device=dev)
+        crows = (ctx + 511) // 512 * 256
+        caches = []
+        for rk in (0, 1):  # split 2: position t on rank (t >> 8) & 1 at local row (t >> 9)·256 + (t & 255)
+            c = torch.zeros(crows, KR, dtype=BF, device=dev)
+            sel = ((t >> 8) & 1) == rk
+            c[((t[sel] >> 9) << 8) + (t[sel] & 255)] = kvf[sel]
+            caches.append(c)
+        krow = kvf[p0:].contiguous()
+        lst = dsa_lists(p0, NR, 0.9)
+        rows = rows_of(p0, NR)
+        sink = torch.randn(32, device=dev, generator=g)
+        part = [torch.empty(2, NR, SLAB, device=dev) for _ in (0, 1)]
+        call_p = [lambda rk=rk: m.core(P(q), 32, 0, 32, P(sink), P(lst), LD, 0, P(rows), NR, P(caches[rk]), crows, 0, 2,
+                                       rk, 0, 0, P(part[rk]), P(ws2), False) for rk in (0, 1)]
+        for f in call_p:
+            f()
+        oref = [torch.empty(NR, 16, 512, dtype=BF, device=dev) for _ in (0, 1)]
+        call_m = [lambda h=h: m.merge2(P(part[0][h]), P(part[1][h]), P(sink[16 * h:]), NR, P(oref[h]), 0) for h in (0, 1)]
+        for f in call_m:
+            f()
+        cnt = torch.zeros(m.hs_ws(NR) // 4, dtype=torch.int32, device=dev)  # (attn_core_hs's union records)
+        ohs = [torch.empty(NR, 16, 512, dtype=BF, device=dev) for _ in (0, 1)]
+        call_h = [lambda rk=rk: m.core_hs(P(q), 32, 16 * rk, P(sink[16 * rk:]), P(lst), LD, P(krow), p0,
+                                          P(caches[1 - rk]), P(rows), NR, P(caches[rk]), crows, rk, P(ohs[rk]), P(cnt),
+                                          False) for rk in (0, 1)]
+        for f in call_h:
+            f()
+        torch.cuda.synchronize()
+        # fp32 reference rows (keys: the list's valid entries; scores · 1/16, the sink in the denominator)
+        smp = torch.linspace(0, NR - 1, 96).long().tolist()
+        e_hs, e_ps, e_x = 0.0, 0.0, 0.0
+        for i in smp:
+            li = lst[i]
+            li = li[li >= 0].long()
+            k = kvf[li].float()
+            sc = (q[i].float() @ k.T) * 0.0625
+            mx = torch.maximum(sc.max(1).values, sink)
+            e = torch.exp(sc - mx[:, None])
+            den = e.sum(1) + torch.exp(sink - mx)
+            o = (e @ k[:, :512]) / den[:, None]  # [32][512]
+            for rk in (0, 1):
+                ref = o[16 * rk:16 * rk + 16]
+                sc_ = ref.abs().max().item()
+                e_hs = max(e_hs, (ohs[rk][i].float() - ref).abs().max().item() / sc_)
+                e_ps = max(e_ps, (oref[rk][i].float() - ref).abs().max().item() / sc_)
+        for rk in (0, 1):
+            d = (ohs[rk].float() - oref[rk].float()).abs()
+            e_x = max(e_x, (d.max() / oref[rk].float().abs().max()).item())
+            if torch.isnan(ohs[rk].float()).any().item():
+                bad.append(f"hs {tag} rank {rk} NaN")
+        print(f"[attn_pf] hs {tag}: max |Δ| / max |o| — hs vs split {e_x:.2e} · vs fp32 (96 rows): hs {e_hs:.2e}, "
+              f"split {e_ps:.2e}", flush=True)
+        if e_hs > 4 * max(e_ps, 1e-3):
+            bad.append(f"hs {tag}: farther from fp32 than the split ({e_hs:.2e} vs {e_ps:.2e})")
+        # ms (interleaved rounds, median): a rank's position-split work (its core + one merge2) vs its head-split core
+        tp, th = [], []
+        for _ in range(2):
+            call_p[0](), call_m[0](), call_h[0]()
+        torch.cuda.synchronize()
+        for _ in range(a.reps):
+            for arm, out in ((lambda: (call_p[0](), call_m[0]()), tp), (call_h[0], th)):
+                s0, e0 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                s0.record()
+                arm()
+                e0.record()
+                e0.synchronize()
+                out.append(s0.elapsed_time(e0))
+        mp, mh = statistics.median(tp), statistics.median(th)
+        print(f"[attn_pf] hs {tag} rank 0 ms: split core + merge2 {mp:.3f} · hs core {mh:.3f} ({(mh / mp - 1) * 100:+.1f} %)",
+              flush=True)
+        del q, kvf, caches, krow, lst, part, oref, ohs
+        torch.cuda.empty_cache()
+    print(f"[attn_pf] hs {'ok' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+    sys.exit(1 if bad else 0)
+
+
+if a.hs:
+    hs_test()
 ws = torch.zeros(m.ws_bytes(NR, 32, 2304) // 4 + 1, device=dev)
 for p0 in (0, 131072):
     tag = f"@{p0 // 1024}K" if p0 else "@0"

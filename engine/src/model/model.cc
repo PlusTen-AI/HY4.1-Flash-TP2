@@ -413,6 +413,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   post_a_ = dmalloc<float>(size_t(MR) * 4), post_f_ = dmalloc<float>(size_t(MR) * 4);
   ihc_ws_ = dmalloc<float>(ihc_ws_floats(MR));
   part_ = dmalloc<float>(size_t(2) * MR * kSlab), recv_ = dmalloc<float>(size_t(2) * MR * kSlab);
+  hs_ws_ = dmalloc<int>(attn_core_hs_ws(MR + 3 * (kPfMaxLanes + 1)) / 4);  // P4803 (a chunk start p0: p0 · 1152 B of recv_)
+  hs_max_p0_ = int(std::min<size_t>(kHsMaxP0, size_t(2) * MR * kSlab * 4 / (kKvRow * 2)) / 512 * 512);
   idx_y_ = dmalloc<float>(size_t(MR) * kIdxProjN), wq_ = dmalloc<float>(size_t(MR) * kIdxHeads);
   z32_ = dmalloc<float>(size_t(MR) * kHidden), mw_ = dmalloc<float>(size_t(MR) * kTopK);
   cand_ = dmalloc<IdxCand>(size_t(MR) * kIdxList), cand2_ = dmalloc<IdxCand>(size_t(2) * MR * kIdxList);
@@ -1241,6 +1243,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // holds M).
   attn_dec_step(dec_kind);
   gkind_ = dec_kind ? kGemmDec : kGemmPrefill;
+  // P4803 dsa_hsplit: a prompt chunk of one sequence from 65 rows (the prefill rule's calls) starting at a multiple of
+  // 512 positions ≤ kHsMaxP0 — its DSA cores take this rank's 16 heads over every listed key (layer.cc dsa.ctx /
+  // dsa.core); the peer's rows before the chunk (its local rows 0 … p0 / 2 − 1) are gathered into recv_
+  hs_on_ = !dec_kind && B == 1 && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) &&
+           pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ && pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
+  hs_p0_ = pos[0], hs_slot_ = slot[0];
   chk_begin(s_);
   chk_layer(-1);
   const auto& P = prog_.plan(M, pm);

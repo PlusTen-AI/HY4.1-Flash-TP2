@@ -101,6 +101,24 @@ int main(int argc, char** argv) {
       CHECK(sh <= s0 && pre, "B %d: a lower calibration gave more rows (%d vs %d)", B, sh, s0);
     }
   }
+  {  // a copy in a shared round (spec_round_copy): copied tokens, no confidences — whole (≤ cap − 1 at any
+     // temperature, past kmax), its rows counted in the round; past the table's rows (or none) the others by the gate
+    DfLenSeq cp{nullptr, 30, 0, false};
+    cp.copy = true;
+    DfLenSeq cs = cp;
+    cs.cap = 9, cs.prob = true;
+    const auto t = lin(2, 64, 30.f, 1.f);
+    const auto k = dfly_lengths({seq(c1), cp}, t, 64, 0.25f, 7), k1 = dfly_lengths({seq(c1), seq(c1)}, t, 64, 0.25f, 7);
+    CHECK(k[1] == 30, "copy: every copied token (%d)", k[1]);
+    CHECK(k[0] <= k1[0] && 2 + k[0] + k[1] <= 64, "copy rows in the round: %d (without %d)", k[0], k1[0]);
+    CHECK(dfly_lengths({seq(c1), cs}, t, 64, 0.25f, 7)[1] == 8, "sampled copy at cap 9: 8");
+    const auto kn = dfly_lengths({seq(c1), cp}, {}, 0, 0.25f, 7);
+    CHECK(kn[1] == 30 && kn[0] == 4, "no table: copy whole, the other by the gate (%d / %d)", kn[1], kn[0]);
+    DfLenSeq cl = cp;
+    cl.n = 63;
+    const auto kl = dfly_lengths({seq(c1), cl}, t, 64, 0.25f, 7);
+    CHECK(kl[1] == 63 && kl[0] == 4, "rows past the table: the gate (%d / %d)", kl[0], kl[1]);
+  }
   if (argc > 1 && !std::strcmp(argv[1], "-")) {  // the served table and calibration
     int rmax = 0, nt = 0, nc = 0;
     std::vector<float> t, cv;

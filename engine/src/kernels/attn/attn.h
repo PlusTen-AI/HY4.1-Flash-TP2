@@ -126,6 +126,16 @@ void attn_dec_step(bool on);
 void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const int* list, int ld, const bf16* krow,
                const AttnRow* rows, int M, AttnCache c, bf16* o, float* o32, float* part, void* ws, cudaStream_t s,
                bool exact_p = false);
+// P4803 dsa_hsplit — a DSA prompt chunk (the prefill rule, M ≥ 65) head-split: heads h0 … h0 + 15 of q576 [M, H, 576]
+// over every entry of each row's list [M][ld] (global positions ascending, −1 after) in one online softmax (16-key
+// tiles in list order, the sink in the end) → o [M, 16, 512] bf16. Keys: positions ≥ kp0 from krow (row r's key t at
+// krow + (rows[r].r0 + t − rows[r].p0)·576: the call's chunk rows, both ranks), earlier ones this rank's cache rows
+// (c: split 2) or the peer's (peer: its local rows, (t >> 9)·256 + (t & 255)). Three adjacent rows a CTA item share
+// one key stream (the union of their lists, each row's keys masked); ws: attn_core_hs_ws(M) bytes.
+size_t attn_core_hs_ws(int M);
+void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
+                  const bf16* peer, const AttnRow* rows, int M, AttnCache c, bf16* o, int* ws, cudaStream_t s,
+                  bool exact_p = false);
 
 // DSA position split: fold(pa, pb) + sink for one 16-head set → o [M, 16, 512] bf16 (and/or o32). pa / pb: that set's
 // [M][kAttnSlab] partials of the two ranks (either order: the same bits). sink[16].

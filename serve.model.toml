@@ -33,6 +33,14 @@ served_name = "tencent/Hy4.1-flash"
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
 
+[decode]
+# Copy drafts in rounds of several requests too (common decode.copy_shared, default off; the binding's
+# spec_round_copy): each request whose reply repeats its history verifies its copied tokens in the shared round in
+# place of its drafts (at most the logit rows / the round's requests − 1), the others their drafts — under the round's
+# acceptance, so greedy replies keep plain decoding's tokens and sampled ones its distribution. The verify lengths
+# take a copy whole (engine/src/model/dfly_len.h) and count its rows in the round. On here.
+copy_shared = true
+
 [engram]
 # The Engram tables' form in memory (engine/src/kernels/engram):
 #   "fp8"   each 96-value BF16 row converted at load to e4m3 + one bf16 scale (s = bf16(max(amax, 1e-12) / 448), q =

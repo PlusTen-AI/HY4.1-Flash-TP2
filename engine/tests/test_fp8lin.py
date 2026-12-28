@@ -143,13 +143,17 @@ if not a.probe and want("out"):
             y = fl.out(o, uv, gate)
             qr, qsr = gl.act_quant(y, FP8E8)
             fl.set_patch("out_q8", True)
-            q, qs = fl.out_q(o, uv, gate)
-            same = torch.equal(q, qr) and torch.equal(qs, qsr)
-            ok(f"P4780 out_q {H} heads M {M} == act_quant(attn_out)", same,
-               "" if same else f"q differ {int((q != qr).sum())}, qs differ {int((qs != qsr).sum())}")
-            if M in MS:
-                t = fl.bench(2, o, uv, gate, 0.0, 20 if M == 8192 else 50, False)
-                print(f"[fp8lin] attn_out_q {H} heads M {M}: {t:.4f} ms", flush=True)
+            for gp in (False, True):  # P4802 out_gpre: the gate words loaded before the K loop
+                fl.set_patch("out_gpre", gp)
+                q, qs = fl.out_q(o, uv, gate)
+                same = torch.equal(q, qr) and torch.equal(qs, qsr)
+                tag = " +out_gpre" if gp else ""
+                ok(f"P4780 out_q{tag} {H} heads M {M} == act_quant(attn_out)", same,
+                   "" if same else f"q differ {int((q != qr).sum())}, qs differ {int((qs != qsr).sum())}")
+                if M in MS:
+                    t = fl.bench(2, o, uv, gate, 0.0, 20 if M == 8192 else 50, False)
+                    print(f"[fp8lin] attn_out_q{tag} {H} heads M {M}: {t:.4f} ms", flush=True)
+            fl.set_patch("out_gpre", False)
 
 if a.probe and want("dec"):
     # decode / verify (dec kind, cold weights, bf16 activation as aproj passes it): the five FP8 shapes and the absorb at

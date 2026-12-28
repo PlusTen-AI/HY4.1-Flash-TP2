@@ -30,6 +30,15 @@
 // cp.async pieces in ~3,600 cycles and bound the kernel (7.0 ms, +12 %); four warps 5.29 ms; bulk rows 4.92 ms. A turns
 // ring for the three groups (k_pfp's G0 QK, G1 QK, G2 QK, G0 P·V, …) was 15 % slower than k_pfp; every row its own
 // segment (no sharing: 3× the tiles) 6.32 ms = k_pfp — the gain is the shared tiles (key bytes a row-tile 0.35× k_pfp's).
+// SP (P2049 attn_pf_rows_sp): each group's worked tiles software-pipelined — the QK of the group's next worked tile
+// issued inside tile u's softmax (one basic block: the softmax's shuffles / exps and the MMAs fill each other's
+// latency), its scores stored after the group's P barrier (every softmax read of tile u's scores is done by then), then
+// tile u's P·V. The next worked tile is looked for only up to tile u + NB − 1 (skipped tiles released on the way):
+// the producer fills tile u + NB only after this warp releases u, so a group whose next tile is farther (its segment
+// ended before the others') takes tile u alone and looks on after releasing it. The same bits (the same operations on
+// every value). Measured (test_attn_pf, B 12-28, 8192 rows, interleaved): @0 4.965 → 4.850 ms, @128K 5.109 → 4.969,
+// exact_p 6.970 → 6.429 / 6.969 → 6.634 — less than the 6g trace's softmax share suggested: the key rows' bulk copies
+// bind too (probe, consumers only waiting / releasing: 2.88 of 4.88 ms — ~100 cycles a 1,152-byte row an SM).
 #pragma once
 
 namespace p2043 {
@@ -47,6 +56,17 @@ using latent::pdl_launch;
 using latent::pdl_wait;
 using latent::pol_last;
 using latent::rbf;
+
+template <int I>
+using IC = std::integral_constant<int, I>;
+// f(IC<L>{}), f(IC<L + 1>{}), … f(IC<H − 1>{}) (SP's QK steps: compile-time indices into the fragment registers)
+template <int L, int H, class F>
+__device__ __forceinline__ void for_c(F&& f) {
+  if constexpr (L < H) {
+    f(IC<L>{});
+    for_c<L + 1, H>(f);
+  }
+}
 
 constexpr int KT = 16, NB = 4, NG = 3, NC = 4 * NG, kThr = 32 * (NC + 4);  // 3 consumer warpgroups + the producer's
 constexpr int kBlk = 16 * NG;                                               // rows a block: triples (a, a + 16, a + 32)
@@ -71,6 +91,12 @@ struct Smem {
   uint64_t full[NB], empty[NB];
 };
 
+// LIST: the key test of a tile's word n (a mask) — else n is a count
+template <bool LIST>
+__device__ __forceinline__ bool key_in(int n, int i) {
+  if constexpr (LIST) return (n >> i) & 1;
+  else return i < n;
+}
 // item it → its 16-head set and the rows of its three groups (−1: past M)
 __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (&r)[NG]) {
   hs = it % nhs;
@@ -83,7 +109,12 @@ __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (
 }
 
 // grid min(items, SMs), kThr threads, sizeof(Smem<XP>) bytes; items = ⌈M / 48⌉ · 16 · nhs
-template <bool XP, int RC>
+// LIST (P4803 dsa_hsplit, attn_core_hs): a DSA prompt chunk's rows over their whole lists, one 16-head set — an item =
+// three adjacent rows 3·it … 3·it + 2 (neighbouring rows' lists are mostly the same keys) and one stream: the union of
+// their lists (attn.cu k_union: ascending positions, each entry with its rows' mask in bits 29 … 31) in tiles of 16,
+// every tile in shared memory once for the three; a row's keys in a tile are a mask (S.nr: bit i = key i is the row's)
+// instead of a count, the other keys' scores −inf (p = 0: the same as not listed).
+template <bool XP, int RC, bool SP = false, bool LIST = false>
 __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   static_assert(reg_prod<RC>() >= 24 && reg_prod<RC>() % 8 == 0 && RC % 8 == 0, "setmaxnreg values");
   using E = LatPol::Exp;
@@ -111,9 +142,19 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
     for (int it = i0; it < items; it += di) {
       int hs, rr[NG];
       item_rows(it, nhs, M, hs, rr);
+      if constexpr (LIST) {
+        hs = 0;
+#pragma unroll
+        for (int k = 0; k < NG; k++) rr[k] = 3 * it + k < M ? 3 * it + k : -1;
+      }
       if (pw == 0 && it + di < items) {  // the next item's q rows (its three rows × 16 heads) → L2
         int hn, rn[NG];
         item_rows(it + di, nhs, M, hn, rn);
+        if constexpr (LIST) {
+          hn = 0;
+#pragma unroll
+          for (int k = 0; k < NG; k++) rn[k] = 3 * (it + di) + k < M ? 3 * (it + di) + k : -1;
+        }
         constexpr int LPH = kKvRow * 2 / 128;  // 9 lines a head
         for (int x = lane; x < NG * 16 * LPH; x += 32) {
           const int k = x / (16 * LPH), y = x % (16 * LPH);
@@ -130,14 +171,17 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         if (rr[k] >= 0) {
           rw[k] = LatPol::row(P, rr[k]);
           int nk;
-          LatPol::window(P, rw[k], st[k], nk);
+          if constexpr (LIST) st[k] = 0, nk = __ldg(P.list + (size_t)it * kUniRec + kUniLd);  // (the union's length)
+          else LatPol::window(P, rw[k], st[k], nk);
           en[k] = st[k] + nk;
-          cls[k] = k;
+          cls[k] = LIST ? 0 : k;
+          if constexpr (!LIST) {
 #pragma unroll
-          for (int j = 0; j < k; j++)  // the first earlier lead of the same key source with a window start ≡ mod 16
-            if (cls[k] == k && cls[j] == j && rw[j].slot == rw[k].slot && rw[j].r0 == rw[k].r0 &&
-                ((st[k] - st[j]) & 15) == 0)
-              cls[k] = j;
+            for (int j = 0; j < k; j++)  // the first earlier lead of the same key source with a window start ≡ mod 16
+              if (cls[k] == k && cls[j] == j && rw[j].slot == rw[k].slot && rw[j].r0 == rw[k].r0 &&
+                  ((st[k] - st[j]) & 15) == 0)
+                cls[k] = j;
+          }
         }
       }
       int cur[NG], sen[NG];  // segments (one a lead): next tile start, end — streamed round robin, tile by tile
@@ -148,6 +192,9 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         for (int k = j + 1; k < NG; k++)
           if (cls[j] == j && cls[k] == j) sen[j] = max(sen[j], en[k]);
       }
+      const int* ul = P.list + (size_t)it * kUniRec;  // LIST: the item's union
+      int pre = 0;  // LIST: lane l's entry of the next tile (loaded a tile ahead: the read's latency under the copies)
+      if constexpr (LIST) pre = lane < KT && lane < sen[0] ? __ldg(ul + lane) : 0;
       for (;;) {
         bool any = false;
 #pragma unroll
@@ -156,10 +203,27 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
           any = true;
           const int ks = cur[j], b = ti % NB, nu = min(KT, sen[j] - ks);
           cur[j] += KT;
+          int tc = 0;
+          if constexpr (LIST) {
+            tc = pre;
+            pre = lane < KT && cur[j] + lane < sen[j] ? __ldg(ul + cur[j] + lane) : 0;
+          }
           if (ti >= NB) mb_wait(&S.empty[b], ((ti / NB) - 1) & 1);
-          const bf16* mine = lane < nu ? static_cast<const bf16*>(LatPol::key(P, rw[j], ks + lane)) : P.q;
+          const bf16* mine = lane >= nu ? P.q
+                             : LIST       ? hs_ptr(P, rw[0], tc & kUniPos)
+                                          : static_cast<const bf16*>(LatPol::key(P, rw[j], ks + lane));
           const int kk = pw + 4 * (lane & 3), nmine = nu > pw ? (nu - pw + 3) / 4 : 0;
-          if (pw == 0 && lane == 0) {
+          if constexpr (LIST) {  // each row's keys in the tile as a mask (bit i: key i)
+            unsigned mk[NG];
+#pragma unroll
+            for (int k = 0; k < NG; k++)
+              mk[k] = __ballot_sync(0xffffffffu, lane < nu && ((unsigned(tc) >> (29 + k)) & 1)) & 0xffffu;
+            if (pw == 0 && lane == 0) {
+#pragma unroll
+              for (int k = 0; k < NG; k++) S.nr[b][k] = rr[k] >= 0 ? int(mk[k]) : 0;
+              S.nr[b][3] = 0;
+            }
+          } else if (pw == 0 && lane == 0) {
 #pragma unroll
             for (int k = 0; k < NG; k++)
               S.nr[b][k] = cls[k] == j && ks >= st[k] && ks < en[k] ? min(KT, en[k] - ks) : 0;
@@ -204,7 +268,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   int ti = 0;
   for (int it = i0; it < items; it += di) {
     const int hs = it % nhs, hb = 16 * hs;
-    int r = kBlk * (it / nhs / 16) + (it / nhs) % 16 + 16 * grp;  // the group's row (item_rows' row grp)
+    int r = LIST ? 3 * it + grp : kBlk * (it / nhs / 16) + (it / nhs) % 16 + 16 * grp;  // (item_rows' row grp)
     if (r >= M) r = -1;
     uint32_t qb[2][KS][2];
     if (r >= 0) {
@@ -222,6 +286,165 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
     for (int j = 0; j < NJ; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
     float m = -INFINITY, l = 0.f, rp = -INFINITY;
 
+    if constexpr (SP) {
+      const auto rel = [&](int bb) {  // this warp is done with buffer bb
+        __syncwarp();
+        if (lane == 0) mb_arrive(&S.empty[bb]);
+      };
+      // from tile tt, before tile lim: the group's next worked tile or the item's end (skipped tiles released on the
+      // way) — its index (lim: none before lim), n the group's valid keys in it, e 1 at the item's end
+      const auto scan = [&](int tt, int lim, int& n, int& e) {
+        n = 0, e = 0;
+        for (; tt < lim; tt++) {
+          const int bb = tt % NB;
+          mb_wait(&S.full[bb], (tt / NB) & 1);
+          n = S.nr[bb][grp], e = S.nr[bb][3];
+          if (e || n > 0) break;
+          rel(bb);
+        }
+        return tt;
+      };
+      const auto qk = [&](int bb, float (&acc)[2][4]) {  // the base's QK of buffer bb
+        const bf16* kr = &S.k[bb][lane & 15][QQ * kq + (lane >> 4) * 8];
+        uint32_t a[3][4];
+        ldsm_x4(a[0][0], a[0][1], a[0][2], a[0][3], kr);
+        ldsm_x4(a[1][0], a[1][1], a[1][2], a[1][3], kr + 16);
+#pragma unroll
+        for (int i = 0; i < KS; i++) {
+          if (i + 2 < KS) {
+            uint32_t* an = a[(i + 2) % 3];
+            ldsm_x4(an[0], an[1], an[2], an[3], kr + 16 * (i + 2));
+          }
+          const uint32_t* ak = a[i % 3];
+          mma_bf16(acc[0], ak[0], ak[1], ak[2], ak[3], qb[0][i][0], qb[0][i][1]);
+          mma_bf16(acc[1], ak[0], ak[1], ak[2], ak[3], qb[1][i][0], qb[1][i][1]);
+        }
+      };
+      const auto store_s = [&](const float (&acc)[2][4]) {
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+          const int hh = 8 * nt + 2 * t;
+          S.s[grp][kq][hh][g] = acc[nt][0], S.s[grp][kq][hh + 1][g] = acc[nt][1];
+          S.s[grp][kq][hh][g + 8] = acc[nt][2], S.s[grp][kq][hh + 1][g + 8] = acc[nt][3];
+        }
+      };
+      // the base's softmax (the P / f stores before the sum's shuffles), hook(IC<s>{}) at stages 0 … 6
+      const auto softmax_h = [&](int n, auto hook) {
+        float sc[2], p[2];
+        const float2 a0 = *reinterpret_cast<const float2*>(&S.s[grp][0][sh][2 * kg]);
+        const float2 a1 = *reinterpret_cast<const float2*>(&S.s[grp][1][sh][2 * kg]);
+        const float2 a2 = *reinterpret_cast<const float2*>(&S.s[grp][2][sh][2 * kg]);
+        const float2 a3 = *reinterpret_cast<const float2*>(&S.s[grp][3][sh][2 * kg]);
+        hook(IC<0>{});
+        sc[0] = key_in<LIST>(n, 2 * kg) ? __fmul_rn(__fadd_rn(__fadd_rn(a0.x, a1.x), __fadd_rn(a2.x, a3.x)), LatPol::kScale)
+                           : -INFINITY;
+        sc[1] = key_in<LIST>(n, 2 * kg + 1) ? __fmul_rn(__fadd_rn(__fadd_rn(a0.y, a1.y), __fadd_rn(a2.y, a3.y)), LatPol::kScale)
+                               : -INFINITY;
+        float mt = fmaxf(sc[0], sc[1]);
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 1));
+        hook(IC<1>{});
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 2));
+        mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, 4));
+        hook(IC<2>{});
+        const float mn = fmaxf(m, mt), ref = __fsub_rn(m, mt) > 64.f ? mn : mt;
+        p[0] = E::ex(__fsub_rn(sc[0], ref)), p[1] = E::ex(__fsub_rn(sc[1], ref));
+        const float up = E::ex(__fsub_rn(rp, ref));
+        hook(IC<3>{});
+        *reinterpret_cast<uint32_t*>(&S.p[grp][sh][2 * kg]) = pack2(p[0], p[1]);
+        if constexpr (XP)
+          *reinterpret_cast<uint32_t*>(&S.pl[grp][sh][2 * kg]) =
+              pack2(__fsub_rn(p[0], rbf(p[0])), __fsub_rn(p[1], rbf(p[1])));
+        if (kg == 0) S.f[grp][sh] = up;
+        const float dn = E::ex(__fsub_rn(ref, mn)), fac = E::ex(__fsub_rn(m, mn));
+        hook(IC<4>{});
+        float sum = __fadd_rn(p[0], p[1]);
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
+        hook(IC<5>{});
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 4));
+        hook(IC<6>{});
+        l = __fadd_rn(__fmul_rn(l, fac), __fmul_rn(sum, dn));
+        m = mn, rp = ref;
+      };
+      const auto pv = [&](int bb) {  // the base's o = o·f + bf16(P)·V (exact_p: + (p − bf16(p))·V) of buffer bb
+        const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+          o[j][0] = __fmul_rn(o[j][0], f0), o[j][1] = __fmul_rn(o[j][1], f0), o[j][2] = __fmul_rn(o[j][2], f1),
+          o[j][3] = __fmul_rn(o[j][3], f1);
+        uint32_t pa[4], pq[4], v[3][4];
+        ldsm_x4(pa[0], pa[1], pa[2], pa[3], &S.p[grp][lane & 15][(lane >> 4) * 8]);
+        if constexpr (XP) ldsm_x4(pq[0], pq[1], pq[2], pq[3], &S.pl[grp][lane & 15][(lane >> 4) * 8]);
+        const bf16* vr = &S.k[bb][lane & 15][VW * wg + (lane >> 4) * 8];
+        ldsm_x4_t(v[0][0], v[0][1], v[0][2], v[0][3], vr);
+        ldsm_x4_t(v[1][0], v[1][1], v[1][2], v[1][3], vr + 16);
+#pragma unroll
+        for (int i = 0; i < NJJ; i++) {
+          if (i + 2 < NJJ) {
+            uint32_t* vn = v[(i + 2) % 3];
+            ldsm_x4_t(vn[0], vn[1], vn[2], vn[3], vr + 16 * (i + 2));
+          }
+          const uint32_t* vc = v[i % 3];
+          mma_bf16(o[2 * i], pa[0], pa[1], pa[2], pa[3], vc[0], vc[1]);
+          mma_bf16(o[2 * i + 1], pa[0], pa[1], pa[2], pa[3], vc[2], vc[3]);
+          if constexpr (XP) {
+            mma_bf16(o[2 * i], pq[0], pq[1], pq[2], pq[3], vc[0], vc[1]);
+            mma_bf16(o[2 * i + 1], pq[0], pq[1], pq[2], pq[3], vc[2], vc[3]);
+          }
+        }
+      };
+
+      int n, e, u = scan(ti, 1 << 30, n, e);
+      while (!e) {  // u: a worked tile of the group (n > 0)
+        {
+          float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+          qk(u % NB, acc);
+          store_s(acc);
+        }
+        for (;;) {
+          int nn, en;
+          const int w = scan(u + 1, u + NB, nn, en);  // (before the barrier: its waits under the group's)
+          bar_sync(bg, 128);                          // the group's scores of tile u complete
+          float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+          if (nn > 0) {  // tile u's softmax with tile w's QK (the base's steps: K fragments two k16 steps ahead)
+            uint32_t a[3][4];
+            const bf16* kr = &S.k[w % NB][lane & 15][QQ * kq + (lane >> 4) * 8];
+            softmax_h(n, [&](auto st) {
+              constexpr int s = decltype(st)::value;
+              if constexpr (s == 0) {
+                ldsm_x4(a[0][0], a[0][1], a[0][2], a[0][3], kr);
+                ldsm_x4(a[1][0], a[1][1], a[1][2], a[1][3], kr + 16);
+              }
+              for_c<s * KS / 7, (s + 1) * KS / 7>([&](auto ii) {
+                constexpr int i = decltype(ii)::value;
+                if constexpr (i + 2 < KS) {
+                  uint32_t* an = a[(i + 2) % 3];
+                  ldsm_x4(an[0], an[1], an[2], an[3], kr + 16 * (i + 2));
+                }
+                const uint32_t* ak = a[i % 3];
+                mma_bf16(acc[0], ak[0], ak[1], ak[2], ak[3], qb[0][i][0], qb[0][i][1]);
+                mma_bf16(acc[1], ak[0], ak[1], ak[2], ak[3], qb[1][i][0], qb[1][i][1]);
+              });
+            });
+          } else {
+            softmax_h(n, [](auto) {});
+          }
+          bar_sync(bg, 128);  // the group's P complete (and every softmax read of the scores done)
+          if (nn > 0) store_s(acc);
+          pv(u % NB);
+          rel(u % NB);
+          if (nn > 0) {
+            u = w, n = nn;
+            continue;
+          }
+          if (en) u = w, e = 1;
+          else u = scan(w, 1 << 30, n, e);  // none before u + NB: look on (tile u released)
+          break;
+        }
+      }
+      rel(u % NB);  // the item's end
+      ti = u + 1;
+    } else
     for (;; ti++) {
       const int b = ti % NB;
       mb_wait(&S.full[b], (ti / NB) & 1);
@@ -266,9 +489,9 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
             const float2 a1 = *reinterpret_cast<const float2*>(&S.s[grp][1][sh][2 * kg]);
             const float2 a2 = *reinterpret_cast<const float2*>(&S.s[grp][2][sh][2 * kg]);
             const float2 a3 = *reinterpret_cast<const float2*>(&S.s[grp][3][sh][2 * kg]);
-            sc[0] = 2 * kg < n ? __fmul_rn(__fadd_rn(__fadd_rn(a0.x, a1.x), __fadd_rn(a2.x, a3.x)), LatPol::kScale)
+            sc[0] = key_in<LIST>(n, 2 * kg) ? __fmul_rn(__fadd_rn(__fadd_rn(a0.x, a1.x), __fadd_rn(a2.x, a3.x)), LatPol::kScale)
                                : -INFINITY;
-            sc[1] = 2 * kg + 1 < n ? __fmul_rn(__fadd_rn(__fadd_rn(a0.y, a1.y), __fadd_rn(a2.y, a3.y)), LatPol::kScale)
+            sc[1] = key_in<LIST>(n, 2 * kg + 1) ? __fmul_rn(__fadd_rn(__fadd_rn(a0.y, a1.y), __fadd_rn(a2.y, a3.y)), LatPol::kScale)
                                    : -INFINITY;
           }
           float mt = fmaxf(sc[0], sc[1]);
@@ -343,7 +566,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
 }
 
 constexpr int kRC = 152;  // consumer registers (the producer's 56)
-template <bool XP>
+template <bool XP, bool SP, bool LIST = false>
 inline void launch(const CoreP& P, cudaStream_t s) {
   constexpr int smem = int(sizeof(Smem<XP>));
   static int nsm = 0;
@@ -351,10 +574,10 @@ inline void launch(const CoreP& P, cudaStream_t s) {
     int dev;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(k_pfr<XP, kRC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_pfr<XP, kRC, SP, LIST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   }
-  const int items = cdiv(P.M, kBlk) * 16 * P.nhs;
-  k_pfr<XP, kRC><<<std::min(items, nsm), kThr, smem, s>>>(P, items);
+  const int items = LIST ? cdiv(P.M, 3) : cdiv(P.M, kBlk) * 16 * P.nhs;
+  k_pfr<XP, kRC, SP, LIST><<<std::min(items, pf_sms(nsm, P.M)), kThr, smem, s>>>(P, items);  // (P4800)
 }
 
 // false: not taken (listed calls — DSA —, shared memory short): the next path runs
@@ -363,8 +586,20 @@ inline bool run(const CoreP& P, bool exact_p, cudaStream_t s) {
   static int ok = -1;
   if (ok < 0) ok = int(sizeof(Smem<true>)) <= smem_max();
   if (!ok) return false;
-  if (exact_p) launch<true>(P, s);
-  else launch<false>(P, s);
+  const bool sp = patch::on(patch::attn_pf_rows_sp);  // P2049
+  if (exact_p) sp ? launch<true, true>(P, s) : launch<true, false>(P, s);
+  else sp ? launch<false, true>(P, s) : launch<false, false>(P, s);
+  return true;
+}
+
+// P4803 dsa_hsplit (attn_core_hs): a listed call, one head set; false: shared memory short
+inline bool run_hs(const CoreP& P, bool exact_p, cudaStream_t s) {
+  static int ok = -1;
+  if (ok < 0) ok = int(sizeof(Smem<true>)) <= smem_max();
+  if (!ok || !P.list || P.nhs != 1) return false;
+  const bool sp = patch::on(patch::attn_pf_rows_sp);  // P2049
+  if (exact_p) sp ? launch<true, true, true>(P, s) : launch<true, false, true>(P, s);
+  else sp ? launch<false, true, true>(P, s) : launch<false, false, true>(P, s);
   return true;
 }
 

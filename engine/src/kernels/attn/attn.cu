@@ -14,6 +14,7 @@
 #include "kernels/expert/fmt_int4_a8.cuh"  // the INT4 W4A8 per-token act rule (attn_prep_q8: act_tok's ops)
 #include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 #include "model/patches.h"
+#include "model/pf_res.h"  // P4800 pf_res (the persistent prompt grids)
 
 namespace hy41 {
 namespace {
@@ -447,12 +448,30 @@ __global__ void __launch_bounds__(128) k_out_mg(const float* pa, const float* pb
 // gk::act_scale_e8(amax, 1e-10), gk::quant_e4m3) into q [M, ldq] (head h at columns 256h …) and the UE8M0 byte into
 // qs [M, ldq / 128]: the bytes gemm_act_quant(kGemmFp8e8) writes from attn_out's y, without the bf16 y round trip.
 // W_UV must be bf16-exact (no lo half: Hy4.1's BF16 kv_b).
-template <int MT>
+// GPRE (P4802 out_gpre): the thread's gate words loaded before the K loop (under its loads and MMAs) instead of after
+// it, the out step's arithmetic on them unchanged — the same values: same bits (Muse Glimmer P4791's lesson: the out
+// step's DRAM reads were exposed one CTA after another).
+template <int MT, bool GPRE = false>
 __global__ void __launch_bounds__(256) k_out_q(const bf16* __restrict__ x, long xm, const bf16* __restrict__ whi,
                                                int M, const bf16* __restrict__ gate, long gm, uint8_t* __restrict__ q,
                                                int ldq, uint8_t* __restrict__ qs) {
   constexpr int N = kVDim, K = kKvLora, XH = kKvLora, YH = kVDim, NB = 128;
   const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  uint32_t gw[MT / 16][2][2];  // GPRE: [a][half][nb]
+  if constexpr (GPRE) {
+    const int g0 = lane >> 2, t0 = lane & 3;
+#pragma unroll
+    for (int a = 0; a < MT / 16; a++)
+#pragma unroll
+      for (int half = 0; half < 2; half++) {
+        const int m = m0 + 16 * a + g0 + 8 * half;
+#pragma unroll
+        for (int nb = 0; nb < 2; nb++)
+          gw[a][half][nb] = m < M ? __ldg(reinterpret_cast<const unsigned int*>(
+                                        gate + m * gm + h * YH + blockIdx.y * NB + 16 * warp + 8 * nb + 2 * t0))
+                                  : 0u;
+      }
+  }
   __shared__ __align__(16) bf16 sa[MT][72];
   __shared__ __align__(16) bf16 sb[NB][72];
   __shared__ float red[8][MT];
@@ -522,7 +541,7 @@ __global__ void __launch_bounds__(256) k_out_q(const bf16* __restrict__ x, long 
         float& v1 = acc[a][nb][2 * half + 1];
         if (m < M) {
           const int n = n0 + 16 * warp + 8 * nb + 2 * t;
-          const uint32_t gu = *reinterpret_cast<const uint32_t*>(gate + m * gm + h * YH + n);
+          const uint32_t gu = GPRE ? gw[a][half][nb] : *reinterpret_cast<const uint32_t*>(gate + m * gm + h * YH + n);
           const float s0 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_lo(gu))));
           const float s1 = __fdiv_rn(1.f, __fadd_rn(1.f, expf(-bf_hi(gu))));
           v0 = rbf(__fmul_rn(rbf(v0), s0)), v1 = rbf(__fmul_rn(rbf(v1), s1));
@@ -813,7 +832,16 @@ struct CoreP {
   int M;
   float* wsp;  // decode path: chunk partials [row·nhs + hs][nch][kAttnSlab]
   int* ctr;    // decode path: per (row, head set) finished-chunk count
+  // P4803 dsa_hsplit (attn_core_hs: a DSA prompt chunk's own 16 heads over every listed key): positions ≥ kp0 are the
+  // chunk's rows (krow, both ranks), earlier ones this rank's cache rows or the peer's (peer: its local rows 0 …),
+  // cnt [M] the valid entries of each list row (lists ascending, −1 after)
+  int kp0;
+  const bf16* peer;
+  const int* cnt;
 };
+// P4803's union of three adjacent rows' lists (k_union): a record of kUniRec ints an item — ≤ kUniLd entries (global
+// position | the rows' mask << 29, ascending), the count at [kUniLd]
+constexpr int kUniLd = 3 * 2048, kUniRec = kUniLd + 32, kUniPos = (1 << 29) - 1;
 
 struct CoreSmem {
   bf16 k[2][kKT][kRS];
@@ -849,6 +877,15 @@ __device__ __forceinline__ const bf16* key_ptr(const CoreP& P, const AttnRow& rw
   if (P.c.ring == 0) return P.c.kv + ((size_t)rw.slot * P.c.rows + code) * kKvRow;
   if (code >= rw.p0) return P.krow + (size_t)(rw.r0 + code - rw.p0) * kKvRow;
   return P.c.kv + ((size_t)rw.slot * P.c.rows + code % P.c.ring) * kKvRow;
+}
+// P4803: a listed key (global position t) → its key row: the chunk's rows (t ≥ kp0; krow is the call's
+// first row, rw.p0 its position), this rank's cache (split 2: t on rank (t >> 8) & 1 at local row (t >> 9)·256 +
+// (t & 255)), or the peer's rows gathered for this chunk (the same local row)
+__device__ __forceinline__ const bf16* hs_ptr(const CoreP& P, const AttnRow& rw, int t) {
+  if (t >= P.kp0) return P.krow + (long)(rw.r0 + t - rw.p0) * kKvRow;
+  const size_t lr = (size_t)((t >> 9) << 8) + (t & 255);
+  if (((t >> 8) & 1) == P.c.rank) return P.c.kv + ((size_t)rw.slot * P.c.rows + lr) * kKvRow;
+  return P.peer + lr * kKvRow;
 }
 
 // grid: DEC: (row, head set, chunk) row-major; else (row, head set). 256 threads, 8 warps.
@@ -1419,6 +1456,7 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   P.nch = cdiv(P.ld, kAttnChunk), P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = o32, P.part = part, P.M = M;
   P.ctr = static_cast<int*>(ws);
   P.wsp = reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kCtrBytes);
+  P.kp0 = 0, P.peer = nullptr, P.cnt = nullptr;
   const int smem = int(sizeof(CoreSmem));
   static bool attr = false;
   if (!attr) {
@@ -1444,6 +1482,106 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);
     else k_core<false, false><<<rs, kT, smem, s>>>(P);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// P4803 dsa_hsplit: item it = rows 3·it … 3·it + 2 → the union of their lists (each ascending, −1 after): a stable merge
+// (each entry at i + Σ_{j<k} #(L_j ≤ x) + Σ_{j>k} #(L_j < x)), then the first of each run of equal positions kept with
+// the run's masks OR'ed, by an exclusive scan — ascending distinct positions with bit 29 + k = row k lists it
+constexpr int kUniThr = 512, kUniSmem = (3 * 2048 + kUniLd + 64) * 4;
+__global__ void __launch_bounds__(kUniThr) k_union(const int* __restrict__ list, int ld, int M, int* __restrict__ uni) {
+  extern __shared__ int su[];
+  int* L = su;                  // [3][2048]
+  int* mv = su + 3 * 2048;      // [kUniLd] merged entries (position | 1 << (29 + k))
+  int* sc = mv + kUniLd;        // [32] warp totals, [32 + k] the counts
+  const int it = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  for (int k = 0; k < 3; k++) {
+    const int r = 3 * it + k;
+    for (int i = tid; i < 2048; i += kUniThr) L[k * 2048 + i] = r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
+  }
+  __syncthreads();
+  if (tid < 3) {
+    int lo = 0, hi = ld;
+    while (lo < hi) {
+      const int mid = (lo + hi) >> 1;
+      if (L[tid * 2048 + mid] >= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    sc[32 + tid] = lo;
+  }
+  __syncthreads();
+  const int n0 = sc[32], n1 = sc[33], n2 = sc[34], N = n0 + n1 + n2;
+  for (int k = 0; k < 3; k++) {
+    const int nk = k == 0 ? n0 : k == 1 ? n1 : n2;
+    for (int i = tid; i < nk; i += kUniThr) {
+      const int x = L[k * 2048 + i];
+      int pos = i;
+      for (int j = 0; j < 3; j++) {
+        if (j == k) continue;
+        const int* Lj = L + j * 2048;
+        int lo = 0, hi = j == 0 ? n0 : j == 1 ? n1 : n2;
+        while (lo < hi) {
+          const int mid = (lo + hi) >> 1;
+          if (j < k ? Lj[mid] <= x : Lj[mid] < x) lo = mid + 1;
+          else hi = mid;
+        }
+        pos += lo;
+      }
+      mv[pos] = x | int(1u << (29 + k));
+    }
+  }
+  __syncthreads();
+  const int E = (N + kUniThr - 1) / kUniThr, a0 = min(N, tid * E), a1 = min(N, a0 + E);
+  int c = 0;
+  for (int i = a0; i < a1; i++) c += i == 0 || (mv[i] & kUniPos) != (mv[i - 1] & kUniPos);
+  int x = c;  // inclusive warp scan, then the warps' totals
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, x, d);
+    if (lane >= d) x += y;
+  }
+  if (lane == 31) sc[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    int w = lane < kUniThr / 32 ? sc[lane] : 0;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int y = __shfl_up_sync(0xffffffffu, w, d);
+      if (lane >= d) w += y;
+    }
+    if (lane < kUniThr / 32) sc[lane] = w;
+  }
+  __syncthreads();
+  int off = x - c + (warp ? sc[warp - 1] : 0);
+  int* out = uni + (size_t)it * kUniRec;
+  for (int i = a0; i < a1; i++) {
+    const int v = mv[i] & kUniPos;
+    if (i > 0 && (mv[i - 1] & kUniPos) == v) continue;
+    unsigned msk = unsigned(mv[i]) & ~unsigned(kUniPos);
+    if (i + 1 < N && (mv[i + 1] & kUniPos) == v) msk |= unsigned(mv[i + 1]) & ~unsigned(kUniPos);
+    if (i + 2 < N && (mv[i + 2] & kUniPos) == v) msk |= unsigned(mv[i + 2]) & ~unsigned(kUniPos);
+    out[off++] = int(unsigned(v) | msk);
+  }
+  if (tid == kUniThr - 1) out[kUniLd] = sc[kUniThr / 32 - 1];
+}
+size_t attn_core_hs_ws(int M) { return (size_t)cdiv(M, 3) * kUniRec * 4; }
+void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
+                  const bf16* peer, const AttnRow* rows, int M, AttnCache c, bf16* o, int* ws, cudaStream_t s,
+                  bool exact_p) {
+  if (M <= 0) return;
+  if (h0 + kNH > H || !list || ld <= 0 || ld > 2048 || !krow || c.ring || c.split != 2)
+    qlog::fail("attn", "core_hs: heads %d of %d, list width %d, ring %d split %d", h0, H, ld, c.ring, c.split);
+  static bool attr = false;
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(k_union, cudaFuncAttributeMaxDynamicSharedMemorySize, kUniSmem));
+    attr = true;
+  }
+  k_union<<<cdiv(M, 3), kUniThr, kUniSmem, s>>>(list, ld, M, ws);
+  CoreP P;
+  P.q = q576, P.H = H, P.h0 = h0, P.nhs = 1, P.sink = sink, P.list = ws, P.ld = kUniLd, P.nch = 1;
+  P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = nullptr, P.part = nullptr, P.M = M;
+  P.ctr = nullptr, P.wsp = nullptr, P.kp0 = kp0, P.peer = peer, P.cnt = nullptr;
+  if (!p2043::run_hs(P, exact_p, s)) qlog::fail("attn", "core_hs: shared memory short");
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1491,7 +1629,7 @@ void attn_q_fused(const uint8_t* qbw, const uint8_t* qbs, const uint8_t* xq, con
     attr = true;
   }
   const int ntiles = w.heads * cdiv(M, qf::BM);
-  k_q_fused<GW, AW><<<std::min(ntiles, q_fused_sms()), 32 * (GW + AW), qf::SMEM, s>>>(qbw, qbs, xq, xs, ld, M, w.uk_hi, rows,
+  k_q_fused<GW, AW><<<std::min(ntiles, pf_sms(q_fused_sms(), M)), 32 * (GW + AW), qf::SMEM, s>>>(qbw, qbs, xq, xs, ld, M, w.uk_hi, rows,
                                                                                       theta, q576, w.heads);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1502,7 +1640,10 @@ void attn_out_q(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int
   const int H = w.heads;
   if (w.uv_lo || ldq % 128 || ldq < H * kVDim || ldg % 2) qlog::fail("attn", "out_q: W_UV lo half / ldq %d for %d heads", ldq, H);
   const long xm = (long)H * kKvLora;
-  k_out_q<64><<<dim3(H, kVDim / 128, cdiv(M, 64)), 256, 0, s>>>(o, xm, w.uv_hi, M, gate, ldg, q, ldq, qs);
+  if (H >= 32 && patch::on(patch::out_gpre))  // P4802 (the SWA layers' 32-head calls; 16 heads measured slower)
+    k_out_q<64, true><<<dim3(H, kVDim / 128, cdiv(M, 64)), 256, 0, s>>>(o, xm, w.uv_hi, M, gate, ldg, q, ldq, qs);
+  else
+    k_out_q<64><<<dim3(H, kVDim / 128, cdiv(M, 64)), 256, 0, s>>>(o, xm, w.uv_hi, M, gate, ldg, q, ldq, qs);
   CUDA_CHECK(cudaGetLastError());
 }
 

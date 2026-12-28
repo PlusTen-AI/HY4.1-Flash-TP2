@@ -328,6 +328,113 @@ void dlin_gemm2x(const DLin& A, const uint8_t* qa, const float* sa, int ldqa, co
   CUDA_CHECK(cudaGetLastError());
 }
 
+DLin dlin_rows(const DLin& L, int r0, int n) {
+  if (r0 % 32 || n % 32 || r0 < 0 || r0 + n > L.n) qlog::fail("dhead", "rows %d + %d of %d (pairs of 32)", r0, n, L.n);
+  DLin v = L;
+  v.n = n, v.npairs = n / 32, v.w = L.w + size_t(r0 / 32) * L.nsc * x4q::kSuperB;
+  return v;
+}
+
+// ---- P3217 dfly_lclocal: a correction step's tail in one launch (dhead.h) ------------------------------------------
+namespace {
+// k_dec's shape (gemm_i4.cuh: grid ⌈npairs / 4⌉, 128 threads, warp w = pair 4·blockIdx.x + w, every n8 token tile);
+// one 128-k super-chunk a pair (k = kLcRank): pair_chain with nsc 1 = sc_load, ldb, sc_mma — here ldb's words come
+// from the CTA's own quantized rows in shared memory (the same e4m3 words, the same MMA operands)
+template <bool PDL>
+__global__ void __launch_bounds__(128) k_lco(const uint8_t* __restrict__ W, int npairs, const bf16* __restrict__ lowp,
+                                             int B, const bf16* __restrict__ sc, bf16* __restrict__ low,
+                                             const bf16* __restrict__ L, long ldl, float* __restrict__ out, long ldo,
+                                             const int* __restrict__ slot, int step, int nd, float* __restrict__ qs,
+                                             int V) {
+  extern __shared__ __align__(16) uint8_t lsm[];
+  uint8_t* sq = lsm;                                                   // [B][kLcRank] e4m3
+  float* ss = reinterpret_cast<float*>(lsm + size_t(B) * kLcRank);     // [B] token scales
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, pair = blockIdx.x * 4 + warp, g = lane >> 2, t = lane & 3;
+  const bool live = pair < npairs;
+  x4q::Sc c;
+  if (live) x4q::sc_load(c, W + size_t(pair) * x4q::kSuperB, lane);  // (the weights before the dependency)
+  if constexpr (PDL) asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // k_scale_q8's ops a row (a warp a row, n = kLcRank = 128: k = 2·lane, 64 + 2·lane)
+  const float f = __bfloat162float(sc[0]);
+  for (int r = warp; r < B; r += 4) {
+    float v[4];
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int k = 2 * lane + 64 * j;
+#pragma unroll
+      for (int e = 0; e < 2; e++) {
+        const bf16 h = __float2bfloat16_rn(__fmul_rn(__bfloat162float(lowp[size_t(r) * kLcRank + k + e]), f));
+        if (blockIdx.x == 0) low[size_t(r) * kLcRank + k + e] = h;
+        v[2 * j + e] = __bfloat162float(h);
+      }
+      amax = fmaxf(amax, fmaxf(fabsf(v[2 * j]), fabsf(v[2 * j + 1])));
+    }
+    amax = gk::warp_max(amax);
+    const float scl = x4q::tok_scale(amax), m = x4q::tok_mult(scl);
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+      *reinterpret_cast<uint16_t*>(sq + size_t(r) * kLcRank + 2 * lane + 64 * j) =
+          uint16_t(x4q::tok_q2(v[2 * j], v[2 * j + 1], m));
+    if (lane == 0) ss[r] = scl;
+  }
+  __syncthreads();
+  if (!live) return;
+  for (int n0 = 0; n0 < B; n0 += 8) {
+    const int r = n0 + g;
+    x4q::BRow b;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {  // (ldb's words: k 32j + 4t and 32j + 16 + 4t of row g; a row past B: zeros)
+      b.b[j][0] = r < B ? *reinterpret_cast<const uint32_t*>(sq + size_t(r) * kLcRank + 32 * j + 4 * t) : 0u;
+      b.b[j][1] = r < B ? *reinterpret_cast<const uint32_t*>(sq + size_t(r) * kLcRank + 32 * j + 16 + 4 * t) : 0u;
+    }
+    float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    x4q::sc_mma(c, b, acc);
+#pragma unroll
+    for (int cc = 0; cc < 2; cc++) {
+      const int rr = n0 + 2 * t + cc;
+      if (rr >= B) continue;
+      const float s = ss[rr];
+      const bf16* lr = L + size_t(rr) * ldl;
+      float* orow = out + size_t(rr) * ldo;
+      float* qrow = qs ? qs + (size_t(slot[rr]) * nd + step) * V : nullptr;
+#pragma unroll
+      for (int T = 0; T < 2; T++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          const int v = 32 * pair + 16 * T + g + 8 * h;
+          const float d = __bfloat162float(x4q::out_bf16(acc[T][2 * h + cc], s));  // (gemm_i4 put<kBf16>)
+          const float y = __bfloat162float(__float2bfloat16_rn(__fadd_rn(__bfloat162float(lr[v]), d)));
+          orow[v] = y;
+          if (qrow) qrow[v] = y;
+        }
+    }
+  }
+}
+}  // namespace
+
+void dhead_lco(const bf16* lowp, int B, const bf16* scale, bf16* low, const DLin& lco, const bf16* L, long ldl,
+               float* out, long ldo, const int* slot, int step, int nd, float* qs, cudaStream_t s, bool pdl) {
+  if (B <= 0) return;
+  if (lco.k != kLcRank || lco.nsc != 1 || B > 64) qlog::fail("dhead", "lco: k %d (nsc %d), B %d", lco.k, lco.nsc, B);
+  const unsigned grid = unsigned((lco.npairs + 3) / 4);
+  const size_t smem = size_t(B) * (kLcRank + 4);
+  if (pdl) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(grid), cfg.blockDim = dim3(128), cfg.dynamicSmemBytes = smem, cfg.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at, cfg.numAttrs = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_lco<true>, static_cast<const uint8_t*>(lco.w), lco.npairs, lowp, B, scale,
+                                  low, L, ldl, out, ldo, slot, step, nd, qs, lco.n));
+  } else {
+    k_lco<false><<<grid, 128, smem, s>>>(lco.w, lco.npairs, lowp, B, scale, low, L, ldl, out, ldo, slot, step, nd, qs,
+                                         lco.n);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 // ---- load: RTN INT4 g128 (host) -------------------------------------------------------------------------------------
 namespace {
 float bf_f(uint16_t h) {

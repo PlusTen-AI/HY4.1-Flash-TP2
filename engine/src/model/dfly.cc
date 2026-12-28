@@ -42,12 +42,18 @@
 // output rows themselves (the gate's, the MLP's, the downs', out_proj's inputs) — dlin_act's bytes, 29 launches fewer a
 // drafting. P3212 dfly_pdl (with P3210): the INT4 GEMMs as programmatic dependents, their weights requested before
 // griddepcontrol.wait, the activation producers triggering at entry — launches only.
+// P3217 dfly_lclocal (with P3211): each correction's tail on the whole vocabulary on each rank — the head's bf16 logit
+// halves gathered a step ahead, out_proj whole, one kernel (dhead_lco) for scale + out_proj + bf16(L + D) + the q rows,
+// the draw on the local full row: no per-step fp32 row all-gather. P3218 dfly_fuse3 (with P3216): the last layer's
+// final norm + the head front one kernel (rmsnorm_head_q8), merge2 + W_UV one (attn_out_merge, ≤ 16 rows). Same bits.
+// P3219 dfly_l2pf: the weights read next prefetched into L2 on a side stream (core/step.h L2Prefetch) right before each
+// layer's attention core and each all-reduce, joined at the drafting's end. Loads only: same bits.
 // TP2 = vLLM TP2's layout: q_a ‖ kv_a, q_b, eh_proj, the norms, the confidence head replicated; kv_b all heads (W_UK of
 // 32, W_UV of this rank's 16); linear_gate rows of this rank's 16 heads, o_proj their input columns (bf16 partials →
 // all-reduce); MLP gate / up rows 4608 + 4608, down input columns (all-reduce); lm_head and LC out_proj by vocabulary
-// (60,416 a rank; logits all-gathered); LC gate / up rows 1536 + 1536, down input columns (bf16 partials → all-reduce:
-// the down's token scale over the rank's 1536). Every DFly tensor is read whole (Weights::raw) and sliced here: the
-// tensor table only has to list them.
+// (60,416 a rank; logits all-gathered — P3217: the head's, and out_proj whole on each rank); LC gate / up rows 1536 +
+// 1536, down input columns (bf16 partials → all-reduce: the down's token scale over the rank's 1536). Every DFly tensor
+// is read whole (Weights::raw) and sliced here: the tensor table only has to list them.
 //
 // Engine members this file reads (the target's, as HY4's): c_, s_, comm_, w_, hist_, toks_, src_h_ / src_sel_ /
 // src_pos_ (the draft sources), dkv_ / drows_ / dsa_of_ (DSA caches), emb_ (bf16 [kVocab][kHidden]), lg_ / last_rows_,
@@ -91,6 +97,26 @@ float env_gate() {
 }
 
 uint16_t rd16(const uint8_t* p) { return uint16_t(p[0] | p[1] << 8); }
+
+// P3219 dfly_l2pf: a weight's bytes as its decode kernel reads them (layer.cc mat's for a Lin; a DLin's packed
+// super-chunks: npairs · nsc · 2112 B from w; W_UK / W_UV hi and lo)
+void pf_add(std::vector<L2Range>& v, const Lin& l) {
+  if (l.pk) v.push_back(L2Range{l.pk, size_t(l.npad / 16) * (l.k / 32) * 768});
+  else if (l.w) v.push_back(L2Range{l.w, size_t(l.npad) * l.k * 2});
+}
+void pf_add(std::vector<L2Range>& v, const DLin& l) {
+  if (l.w) v.push_back(L2Range{l.w, size_t(l.npairs) * l.nsc * 2112});
+}
+void pf_uk(std::vector<L2Range>& v, const AttnWkvb& u) {
+  const size_t n = size_t(u.heads) * kKvLora * kNope * 2;
+  if (u.uk_hi) v.push_back(L2Range{u.uk_hi, n});
+  if (u.uk_lo) v.push_back(L2Range{u.uk_lo, n});
+}
+void pf_uv(std::vector<L2Range>& v, const AttnWkvb& u) {
+  const size_t n = size_t(u.heads) * kVDim * kKvLora * 2;
+  if (u.uv_hi) v.push_back(L2Range{u.uv_hi, n});
+  if (u.uv_lo) v.push_back(L2Range{u.uv_lo, n});
+}
 }  // namespace
 
 struct DflyLayer {
@@ -104,6 +130,7 @@ struct DflyLayer {
 struct Engine::Dfly {
   DflyLayer L[kDfLayers];
   DLin eh, head, lcg, lcu, lcd, lco;
+  DLin lcoF;  // the LC out_proj whole (every vocabulary row; P3217) — lco is this rank's half of it (dlin_rows: a view)
   bf16 *enorm = nullptr, *hnorm = nullptr, *fnorm = nullptr, *lch = nullptr, *lce = nullptr;
   bf16 *g0 = nullptr, *g1 = nullptr, *g2 = nullptr, *sscale = nullptr, *cw = nullptr, *cb = nullptr;
   std::vector<void*> own;  // device allocations (freed with the drafter)
@@ -111,6 +138,7 @@ struct Engine::Dfly {
   // drafting buffers (MD = kDfQ · slots rows; S = slots)
   bf16 *E, *X1, *X2, *A, *Y, *D, *H, *qkv, *cq, *q, *q576, *o, *g, *y, *zb, *mg, *mu, *ma;
   bf16 *hs, *zt, *z0, *fz, *Hs, *zh, *Lh, *eb, *z, *lg_g, *lg_u, *lg_a, *lowp, *low, *Dd;
+  bf16* Lf;  // P3217: the head's logits of both ranks, [MD][kVocab] (each step's rows gathered from Lh)
   float *part, *recv, *qsc, *qscg, *lgh, *dlg, *prob, *conf;
   uint8_t *q8, *q8g;  // the INT4 linears' e4m3 rows; q8g: the attention gate's (P3211: from the layer's input norm)
   void* aws;
@@ -119,13 +147,19 @@ struct Engine::Dfly {
   float *temp0, *topp1, *p_temp, *p_topp, *p_minp;
   int *topk0, *p_topk;
   uint64_t *seed0, *ctr0, *p_seed, *p_ctr;
-  bf16* tail_snap;  // P168 long copies: the slot's IndexPool tail rings before the step [12][16][128]
+  bf16* tail_snap;  // P168 long copies: each long sequence's IndexPool tail rings before the step [slots][12][16][128]
   int last_B = 0;
   float gate = 0.25f;           // the no-table gate (XX_DFLY_GATE)
   DfCalib cal;                  // spec_calib: the confidence's calibration (empty: the identity)
   std::vector<float> rcost;     // spec_round_cost: [B][rmax + 1] ms (rank 0's on both ranks)
   int rmax = 0;
   GraphCache graphs;            // P751 draft_graph: one graph per (B, drawn rows, patches)
+  // P3219 dfly_l2pf: the side stream (forked from s_ at each window, joined once at the drafting's end) and its windows
+  // (MiB): 0 the attention core, 1 the o_proj all-reduce, 2 the MLP all-reduce, 3 a correction's all-reduce; delay µs,
+  // GB/s (HY41_DFLY_L2PF)
+  Sides sd;
+  cudaStream_t pfs = nullptr;
+  L2Prefetch l2;
 };
 
 void Engine::dfly_delete(Dfly* d) {
@@ -134,9 +168,11 @@ void Engine::dfly_delete(Dfly* d) {
     lin_free(y.qkva);
     for (DLin* m : {&y.qb, &y.gate, &y.o, &y.mg, &y.mu, &y.md}) dlin_free(*m);
   }
-  for (DLin* m : {&d->eh, &d->head, &d->lcg, &d->lcu, &d->lcd, &d->lco}) dlin_free(*m);
+  for (DLin* m : {&d->eh, &d->head, &d->lcg, &d->lcu, &d->lcd, &d->lcoF}) dlin_free(*m);  // (lco: a view of lcoF)
   for (void* p : d->own)
     if (p) cudaFree(p);
+  d->l2.destroy(), d->sd.destroy();
+  if (d->pfs) cudaStreamDestroy(d->pfs);
   delete d;
 }
 
@@ -288,7 +324,8 @@ void Engine::dfly_init() {
   d->lcg = i4_stored(P + "logit_correction.gate_proj", kLcInter, 2 * kHidden, 1);
   d->lcu = i4_stored(P + "logit_correction.up_proj", kLcInter, 2 * kHidden, 1);
   d->lcd = i4_stored(P + "logit_correction.down_proj", kLcRank, kLcInter, 2);
-  d->lco = i4_stored(P + "logit_correction.out_proj", kVocab, kLcRank, 1);
+  d->lcoF = i4_stored(P + "logit_correction.out_proj", kVocab, kLcRank, 0);  // whole (P3217); the base reads its half
+  d->lco = dlin_rows(d->lcoF, rk * kVocabHalf, kVocabHalf);
   d->enorm = vec(P + "mtp_fusion.enorm.weight", kHidden);
   d->hnorm = vec(P + "mtp_fusion.hnorm.weight", kHidden);
   d->fnorm = vec(P + "final_norm.weight", kHidden);
@@ -329,19 +366,23 @@ void Engine::dfly_init() {
   // P2026 attn_mrow keeps its area at that offset whatever the call's list width
   d->aws = dalloc(attn_core_ws_bytes(MD, kHq, std::max(kDfLd, kAttnMaxList)));
   d->lgh = f32(size_t(S) * kVocabHalf), d->dlg = f32(size_t(MD) * kVocab), d->prob = f32(S), d->conf = f32(MD);
+  d->Lf = bfb(size_t(MD) * kVocab);
   d->arow = static_cast<AttnRow*>(dalloc(size_t(MD) * sizeof(AttnRow)));
   d->tok = i32(MD), d->slot = i32(S), d->anchor = i32(S), d->r0 = i32(S), d->hrow = i32(MD);
   d->list = i32(size_t(kDfLayers) * MD * kDfLd), d->bonus = i32(S), d->drafts = i32(MD);
   d->temp0 = f32(S), d->topp1 = f32(S), d->topk0 = i32(S), d->seed0 = u64(S), d->ctr0 = u64(S);
   d->p_temp = f32(S), d->p_topp = f32(S), d->p_minp = f32(S), d->p_topk = i32(S), d->p_seed = u64(S);
   d->p_ctr = u64(MD);
-  d->tail_snap = bfb(size_t(12) * kIdxRing * kIdxDim);
+  d->tail_snap = bfb(size_t(S) * 12 * kIdxRing * kIdxDim);
   {
     const std::vector<float> one(S, 1.f);
     CUDA_CHECK(cudaMemcpy(d->topp1, one.data(), S * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d->p_topp, one.data(), S * 4, cudaMemcpyHostToDevice));
   }
   spec_ = std::make_unique<Spec>(S, LR, kDfQ, kVocab, s_);  // the rounds: verify, accept (core/spec.h)
+  CUDA_CHECK(cudaStreamCreateWithFlags(&d->pfs, cudaStreamNonBlocking));  // P3219 (core/program's prefetch stream form)
+  d->sd.init(s_, 0);
+  d->l2.init(&d->sd, d->pfs, {12, 6, 10, 12, 3, 230});
   CUDA_CHECK(cudaDeviceSynchronize());
   qlog::ok("dfly", "rank%d · DFly2.1 drafter · 5 layers over target layers 25 … 41 · block %d · INT4 W4A8 (RTN of the "
            "FP8 / BF16 linears, LC as stored) · %.0f MB weights", rk, kDfQ, double(d->wbytes) / 1e6);
@@ -400,6 +441,17 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
   const bool pq = patch::on(patch::dfly_prepq);         // P3214: attn_prep quantizes q_b's input rows
   const bool qbg = aq && i4d && patch::on(patch::dfly_qbgate);  // P3215: q_b + the attention gate, one launch
   const bool fu2 = aq && patch::on(patch::dfly_fuse2);  // P3216: fewer launches (fused producers, all layers' lists)
+  const bool lcl = aq && patch::on(patch::dfly_lclocal);  // P3217: each correction's tail on the whole vocabulary here
+  const bool fu3 = fu2 && patch::on(patch::dfly_fuse3);   // P3218: the head front one kernel, merge2 + W_UV one (≤ 16)
+  // P3219 dfly_l2pf (not while stages synchronize): the weights read next prefetched into L2 on the side stream while
+  // DRAM idles — issued on s_ right before the attention core and each all-reduce, in their kernels' order
+  const bool pf = patch::on(patch::dfly_l2pf) && !sync_mode();
+  if (pf) d.l2.configure(std::getenv(PLUS_ENV("DFLY_L2PF")));  // "core,ar1,ar2,lc MiB[,delay µs[,GB/s]]"
+  std::vector<L2Range> pv;
+  auto pf_issue = [&](int w) {
+    if (pf && !pv.empty() && d.l2.budget(w) > 0) d.l2.issue(pv.data(), int(pv.size()), w);
+    pv.clear();
+  };
   auto i4 = [&](const DLin& L, const bf16* x, int ldx, int rows, bf16* out, int ldy) {  // W4A8: activation + GEMM
     dlin_act(x, ldx, rows, L.k, d.q8, L.k, d.qsc, s_, pdl);
     dlin_gemm(L, d.q8, d.qsc, L.k, rows, out, ldy, s_, i4d, pdl);
@@ -459,18 +511,26 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
       attn_q_absorb(d.q, y.uk, d.arow, M, kDsaTheta, d.q576, s_);
       int* lst = fu2 ? d.list + size_t(l) * M * kDfLd : d.list;  // (P3216: every layer's lists made at the start)
       if (!fu2) dhead_lists(src_sel_, kDfLayers, l, d.slot, d.anchor, B, Q, d.list, kDfLd, s_);
+      if (pf) pf_uv(pv, y.uv), pf_add(pv, y.o), pf_add(pv, y.mg), pf_add(pv, y.mu), pf_issue(0);  // P3219: under the core
       attn_core(d.q576, kHq, 0, kHq, y.sink, lst, kDfLd, nullptr, d.arow, M, c, nullptr, nullptr, d.part, d.aws, s_,
                 exact_p());
       CHK("dfly attn core");
       comm_->all_gather_f32(d.part + size_t(1 - rk) * M * kAttnSlab, d.recv, size_t(M) * kAttnSlab, s_);
-      attn_merge2(d.part + size_t(rk) * M * kAttnSlab, d.recv + size_t(1 - rk) * M * kAttnSlab, y.sink + kHo * rk, M,
-                  d.o, nullptr, s_);
+      const bool omg = fu3 && M <= 16;  // P3218: attn_out_merge (P2041's kernel and row rule)
+      if (!omg)
+        attn_merge2(d.part + size_t(rk) * M * kAttnSlab, d.recv + size_t(1 - rk) * M * kAttnSlab, y.sink + kHo * rk, M,
+                    d.o, nullptr, s_);
       if (!qbg) {  // (P3215: computed with q_b)
         if (aq) i4q(y.gate, d.q8g, d.qscg, M, d.g, kHo * kVDim);
         else i4(y.gate, d.A, kHidden, M, d.g, kHo * kVDim);
       }
-      attn_out(d.o, y.uv, d.g, kHo * kVDim, M, d.y, kHo * kVDim, s_);
+      if (omg)
+        attn_out_merge(d.part + size_t(rk) * M * kAttnSlab, d.recv + size_t(1 - rk) * M * kAttnSlab, y.sink + kHo * rk,
+                       y.uv, d.g, kHo * kVDim, M, d.y, kHo * kVDim, s_);
+      else
+        attn_out(d.o, y.uv, d.g, kHo * kVDim, M, d.y, kHo * kVDim, s_);
       i4(y.o, d.y, kHo * kVDim, M, d.zb, kHidden);
+      if (pf) pf_add(pv, y.md), pf_issue(1);  // P3219
       comm_->all_reduce_bf16(d.zb, size_t(M) * kHidden, s_);
       bf16* x2 = xin == d.X1 ? d.X2 : d.X1;
       if (fu2) {  // P3216: post_proj_norm, residual add, post_attention_layernorm and the MLP's FP8 rows: one kernel
@@ -494,12 +554,23 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
         silu_mul(d.mg, d.mu, size_t(M) * kMlpR, d.ma, s_);
         i4(y.md, d.ma, kMlpR, M, d.D, kHidden);
       }
+      if (pf) {  // P3219: the next layer's front (the last layer: the head)
+        if (l + 1 < kDfLayers) {
+          const DflyLayer& n = d.L[l + 1];
+          pf_add(pv, n.qkva), pf_add(pv, n.qb), pf_add(pv, n.gate), pf_uk(pv, n.uk);
+        } else {
+          pf_add(pv, d.head);
+        }
+        pf_issue(2);
+      }
       comm_->all_reduce_bf16(d.D, size_t(M) * kHidden, s_);
       if (l + 1 < kDfLayers) {
         bf16* xn = x2 == d.X1 ? (xin == d.X2 ? d.E : d.X2) : (xin == d.X1 ? d.E : d.X1);
         if (aq) rmsnorm_q8(d.D, x2, d.L[l + 1].in_ln, M, kHidden, kEps, d.A, xn, d.q8g, kHidden, d.qscg, s_);
         else rmsnorm(d.D, x2, d.L[l + 1].in_ln, M, kHidden, kEps, d.A, xn, s_);
         xin = xn;
+      } else if (fu3) {  // P3218: final_norm → H, the step-major rows' RMS_hidden → zh, the head's FP8 rows: one kernel
+        rmsnorm_head_q8(d.D, x2, d.fnorm, d.hrow, d.lch, R, kHidden, kEps, d.H, d.zh, d.q8, kHidden, d.qsc, s_);
       } else {
         rmsnorm(d.D, x2, d.fnorm, M, kHidden, kEps, d.H, nullptr, s_);
       }
@@ -507,10 +578,24 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
     }
 
     // the private head on all 7 · B rows (step-major), then 7 sequential logit corrections + the draft
-    gather_rows(d.H, long(HB), d.hrow, R, d.Hs, long(HB), int(HB), s_);
-    rmsnorm(d.Hs, nullptr, d.lch, R, kHidden, kEps, d.zh, nullptr, s_);
-    i4(d.head, d.Hs, kHidden, R, d.Lh, kVocabHalf);
+    if (fu3) {
+      i4q(d.head, d.q8, d.qsc, R, d.Lh, kVocabHalf);
+    } else {
+      gather_rows(d.H, long(HB), d.hrow, R, d.Hs, long(HB), int(HB), s_);
+      rmsnorm(d.Hs, nullptr, d.lch, R, kHidden, kEps, d.zh, nullptr, s_);
+      i4(d.head, d.Hs, kHidden, R, d.Lh, kVocabHalf);
+    }
     CHK("dfly head");
+    // P3217: step s's head rows of both ranks gathered into Lf (bf16: the values themselves) one step ahead, on the
+    // comm stream (P075 ticket) under the previous step's work; joined before this step's tail reads them (the step's
+    // all-reduce, issued while the ticket is open, runs on the comm stream behind it: joined before the down instead,
+    // the open gather stalled B 4 by 0.08 ms a drafting — results/runs/2026-12-28-hy41-draft t1 / t2-dgraph.log)
+    auto lgather = [&](int s) {
+      const AgPiece pc{d.Lh + size_t(s) * B * kVocabHalf, d.Lf + size_t(s) * B * kVocab, (long long)kVocabHalf * 2,
+                       (long long)kVocab * 2, 0, (long long)kVocabHalf * 2, kVocabHalf * 2};
+      return comm_->all_gather_rows_async(&pc, 1, B, s_);
+    };
+    int ltk = lcl ? lgather(0) : -1;
     for (int s = 0; s < Q; s++) {
       const int* prev = s ? d.drafts + size_t(s - 1) * B : d.bonus;
       if (fu2) {  // P3216: z = [RMS_hidden(H_s) as stored ; RMS_embed(embed(prev))] quantized by one kernel
@@ -533,8 +618,26 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
         silu_mul(d.lg_g, d.lg_u, size_t(B) * kLcR, d.lg_a, s_);
         i4(d.lcd, d.lg_a, kLcR, B, d.lowp, kLcRank);
       }
+      if (pf && s + 1 < Q) pf_add(pv, d.lcg), pf_add(pv, d.lcu), pf_add(pv, d.lcd), pf_add(pv, lcl ? d.lcoF : d.lco),
+                         pf_issue(3);  // P3219: the next correction's weights
       comm_->all_reduce_bf16(d.lowp, size_t(B) * kLcRank, s_);
       bf16* low = d.low + size_t(s) * B * kLcRank;  // (kept: the confidence head reads every step's)
+      if (lcl) {  // P3217: slot scale, out_proj over every vocabulary row, + L, the fp32 row (and q row): one launch
+        const int nxt = s + 1 < Q ? lgather(s + 1) : -1;  // (queued behind this step's all-reduce)
+        comm_->join(ltk, s_);
+        ltk = nxt;
+        float* lg = d.dlg + size_t(s) * B * kVocab;
+        dhead_lco(d.lowp, B, d.sscale + s, low, d.lcoF, d.Lf + size_t(s) * B * kVocab, kVocab, lg, kVocab, d.slot, s,
+                  kDfQ, any ? sp.qs : nullptr, s_, pdl);
+        int* out = d.drafts + size_t(s) * B;
+        if (any)
+          sample_rows(lg, B, kVocab, d.p_temp, d.p_topk, d.p_topp, d.p_minp, d.p_seed, d.p_ctr + size_t(s) * B, out,
+                      d.prob, s_);
+        else
+          sample_rows(lg, B, kVocab, d.temp0, d.topk0, d.topp1, d.seed0, d.ctr0, out, d.prob, s_);  // temp 0: argmax
+        CHK("dfly correction + draft");
+        continue;
+      }
       if (aq) {
         dhead_scale_q8(d.lowp, B, kLcRank, d.sscale + s, low, d.q8, kLcRank, d.qsc, s_);
         i4q(d.lco, d.q8, d.qsc, B, d.Dd, kVocabHalf);
@@ -558,12 +661,13 @@ void Engine::dfly_forward(const std::vector<SpecSeq*>& seqs) {
       CHK("dfly correction + draft");
     }
     dhead_conf(d.H, d.hrow, d.low, d.cw, d.cb, R, d.conf, s_);  // row s·B + b: [H_s ; low_s] of sequence b
+    if (pf) d.l2.join();  // P3219: the side stream back into s_ (a graph's capture ends joined)
   };
   // P751 draft_graph (not while stages synchronize): the work as one CUDA graph per (B, drawn rows, patches) — the
   // first call of a key eagerly, the second captures it (core/step.h GraphCache: the collectives' transport calls
   // counted, P708), later calls replay; the same kernels on the same operands: same bits
   if (patch::on(patch::draft_graph) && !sync_mode()) {
-    const long pid = long(std::hash<std::string>{}(patch::active()));
+    const long pid = long(std::hash<std::string>{}(patch::active() + (pf ? d.l2.env() : std::string())));  // (P3219)
     const size_t nodes = d.graphs.run({B, long(any), pid}, 1, 16, s_, work, [&](int) { work(); });
     if (nodes)
       qlog::info("graph", "rank%d · draft graph (B %d%s): %zu nodes, %.1f ms", rk, B, any ? ", drawn" : "", nodes,
@@ -613,8 +717,9 @@ int Engine::spec_first(SpecSeq& q, int lrow) {
 }
 
 // keep[b] rows of the last verify step's sequences (rows p0[b] … p0[b] + n[b] − 1): the history, the token history,
-// the draft source (row keep − 1) and — a P168 copy round of more than 13 rows that rejected some — the IndexPool tail
-// rings (the step wrote its last 16 raw keys over positions the kept history still needs)
+// the draft source (row keep − 1) and — a sequence of more than 13 rows (a P168 copy: a copy round's, or a copy in a
+// shared round, decode.copy_shared) that rejected some — its IndexPool tail rings (the step wrote its last 16 raw keys
+// over positions the kept history still needs)
 void Engine::spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<int>& p0, const std::vector<int>& n,
                          const std::vector<int>& keep) {
   Dfly& d = *dfl_;
@@ -629,8 +734,8 @@ void Engine::spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<in
       const size_t tb = size_t(kIdxRing) * kIdxDim;
       for (size_t dd = 0; dd < ic_.size(); dd++)
         for (int p = std::max(0, q - kIdxRing); p < q; p++) {
-          const bf16* src = p >= p0[b] ? kt_st_ + (size_t(dd) * c_.logit_rows + (p - p0[b])) * kIdxDim
-                                       : d.tail_snap + dd * tb + size_t(p % kIdxRing) * kIdxDim;
+          const bf16* src = p >= p0[b] ? kt_st_ + (size_t(dd) * c_.logit_rows + (r + p - p0[b])) * kIdxDim
+                                       : d.tail_snap + (size_t(s) * ic_.size() + dd) * tb + size_t(p % kIdxRing) * kIdxDim;
           CUDA_CHECK(cudaMemcpyAsync(ic_[dd].tail + size_t(s) * tb + size_t(p % kIdxRing) * kIdxDim, src, kIdxDim * 2,
                                      cudaMemcpyDeviceToDevice, s_));
         }
@@ -640,19 +745,23 @@ void Engine::spec_commit(const std::vector<SpecSeq*>& seqs, const std::vector<in
   kt_keep_ = false;
 }
 
-// The round loop's target: cache room (P125), the verify step (a copy round of more than 13 rows — P168 — keeps the
-// slot's IndexPool tail rings and the step's raw keys for spec_commit), commit, the DFly drafts, the verify lengths
+// The round loop's target: cache room (P125), the verify step (a sequence of more than 13 rows — a P168 copy — keeps
+// its slot's IndexPool tail rings and the step's raw keys for spec_commit), commit, the DFly drafts, the verify lengths
 SpecTarget Engine::target() {
   SpecTarget t;
   t.reserve = [this](const std::vector<int>& sl, const std::vector<long>& end) { kv_ensure(sl, end); };
   t.verify = [this](const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& sl,
-                    const std::vector<int>& ss, bool copy) -> const float* {
-    const bool longc = copy && int(ids.size()) > kIdxRing - 3;  // (rejected rows could overwrite tail keys still needed)
-    if (longc) {
-      const size_t tb = size_t(kIdxRing) * kIdxDim;
+                    const std::vector<int>& ss, bool) -> const float* {
+    // (rejected rows could overwrite tail keys still needed: a copy round's sequence, or a copy in a shared round —
+    // drafter rounds verify ≤ kDfQ + 1 rows a sequence)
+    bool longc = false;
+    const size_t tb = size_t(kIdxRing) * kIdxDim;
+    for (size_t b = 0; b + 1 < ss.size(); b++) {
+      if (ss[b + 1] - ss[b] <= kIdxRing - 3) continue;
+      longc = true;
       for (size_t dd = 0; dd < ic_.size(); dd++)
-        CUDA_CHECK(cudaMemcpyAsync(dfl_->tail_snap + dd * tb, ic_[dd].tail + size_t(sl[0]) * tb, tb * 2,
-                                   cudaMemcpyDeviceToDevice, s_));
+        CUDA_CHECK(cudaMemcpyAsync(dfl_->tail_snap + (size_t(sl[b]) * ic_.size() + dd) * tb, ic_[dd].tail + size_t(sl[b]) * tb,
+                                   tb * 2, cudaMemcpyDeviceToDevice, s_));
     }
     verify_ = true, kt_keep_ = longc;
     try {
@@ -674,6 +783,8 @@ SpecTarget Engine::target() {
       const Spec::QDraw& w = spec_->qd[s.slot];
       v[b].conf = s.conf.data(), v[b].n = int(std::min(s.drafts.size(), s.conf.size()));
       v[b].cap = s.cap, v[b].prob = w.prob && w.t == s.temp;
+      if (s.conf.empty() && !s.drafts.empty())  // (spec_round_copy: copied tokens — DFly drafts carry conf)
+        v[b].copy = true, v[b].n = int(s.drafts.size());
     }
     return dfly_lengths(v, dfl_->rcost, dfl_->rmax, dfl_->gate, kDfQ, &dfl_->cal);
   };
@@ -693,6 +804,29 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy, int
   if (!patch::on(patch::copy_draft)) qlog::fail("dfly", "spec_copy with P168 copy_draft off");
   if (hist_.at(q.slot) != q.pos) qlog::fail("dfly", "slot %d: last at %d, history %d", q.slot, q.pos, hist_[q.slot]);
   return spec_->copy(target(), q, copy, follow, draft_next);
+}
+
+std::vector<std::vector<int>> Engine::spec_round_copy(const std::vector<SpecSeq*>& seqs,
+                                                      const std::vector<std::vector<int>>& copies, bool draft_next) {
+  if (!dfl_) qlog::fail("dfly", "spec_round_copy before dfly_init");
+  if (!patch::on(patch::copy_draft)) qlog::fail("dfly", "spec_round_copy with P168 copy_draft off");
+  if (copies.size() != seqs.size()) qlog::fail("dfly", "spec_round_copy: %zu copies for %zu sequences", copies.size(), seqs.size());
+  const int vmax = std::min(c_.logit_rows, kPenMaxX + 1);  // (a sequence's verify rows: init's facts)
+  long rows = 0;
+  for (size_t i = 0; i < seqs.size(); i++) {
+    SpecSeq& q = *seqs[i];
+    if (!copies[i].empty()) {
+      const int k = int(copies[i].size());
+      if (k > vmax - 1 || (q.cap > 0 && k > q.cap - 1) || q.pos + k >= c_.ctx)
+        qlog::fail("dfly", "spec_round_copy: slot %d: %d copied tokens (cap %d, ≤ %d, position %d of %d)", q.slot, k,
+                   q.cap, vmax - 1, q.pos, c_.ctx);
+      q.drafts = copies[i], q.conf.clear(), q.qp.clear(), q.src_ok = true;
+      spec_->qd.at(q.slot) = Spec::QDraw{};  // (one-hot q: not drawn)
+    }
+    rows += 1 + long(q.drafts.size());
+  }
+  if (rows > c_.logit_rows) qlog::fail("dfly", "spec_round_copy: %ld rows > logit_rows %d", rows, c_.logit_rows);
+  return spec_round(seqs, draft_next);
 }
 
 // The round cost table of the verify lengths (rule ③): ms of a round of B = 1 … nb sequences and R = 0 … rmax verify

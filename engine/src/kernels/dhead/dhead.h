@@ -87,6 +87,20 @@ void dlin_gemm2x(const DLin& A, const uint8_t* qa, const float* sa, int ldqa, co
 // NT token tiles a CTA (gemm_i4 Dec2; 0: the rule's)
 void dlin_gemm_at(const DLin& A, const DLin* B, const uint8_t* q, const float* sc, int ldq, int M, bf16* ya, int lda,
                   bf16* yb, int ldb, int S, int D, int NT, cudaStream_t s, bool pdl = false);
+// rows [r0, r0 + n) of L (pairs of 32 rows: r0, n multiples of 32) as a DLin of its own — the same packed bytes (a
+// view: never dlin_free'd)
+DLin dlin_rows(const DLin& L, int r0, int n);
+
+// P3217 dfly_lclocal — one logit-correction step's tail over the whole vocabulary on one rank, in one launch: low =
+// bf16(lowp · scale[0]) of B rows of kLcRank (k_scale_q8's op; stored to low by CTA 0: the confidence head's input),
+// its per-token FP8 rows (dlin_act's rule, in each CTA's shared memory), D = out_proj(low) — lco's W4A8 decode chain
+// (fmt_int4_a8 pair_chain's operations: the bits of every gemm_i4 schedule), bf16 — then out[b·ldo + v] =
+// fp32(bf16(L[b·ldl + v] + D)) (dhead_lcadd's op) for v < lco.n, and (qs non-null) the same value at qs[(slot[b]·nd +
+// step)·lco.n + v] (dhead_qrows' copy). The bytes of dhead_scale_q8 + dlin_gemm + dhead_lcadd + dhead_qrows on full
+// rows; pdl: a programmatic dependent (each CTA's weights requested before griddepcontrol.wait). lco.k == kLcRank,
+// B ≤ 64
+void dhead_lco(const bf16* lowp, int B, const bf16* scale, bf16* low, const DLin& lco, const bf16* L, long ldl,
+               float* out, long ldo, const int* slot, int step, int nd, float* qs, cudaStream_t s, bool pdl = false);
 
 // ---- load: RTN INT4 g128 symmetric of the drafter's linears (host; our 4-bit drafter rule — drafts never change the
 // output). Per row, per 128-k group of the source values w (exact in fp32): s = bf16_rn(amax / 7.5) (compressed-tensors'

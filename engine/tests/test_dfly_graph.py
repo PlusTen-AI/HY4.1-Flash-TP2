@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""test_dfly_graph.py — the DFly2.1 drafting's graph / fusion check (TP2, both ranks): the drafting as a CUDA graph
-(P751) and with P3216's fused launches == the 6c defaults' drafting (P3216 off, as a graph), bitwise (the draft
-logits, drafts and confidences of every drafted row), and the drafting ms of three arms — 6c (P3216 off, graph),
-eager (P751 off), graph (the defaults) — at B 1 and B 4, greedy and drawn rows (temperature 0.9, P3201). Four slots,
-each prefilled to --ctx tokens (the --ids prompt repeated, rotated per slot: the draft attention reads full key
-lists), then for each case: the 6c arm's drafting (the reference), the eager arm's once, the graph arm's three times
-(the key's eager call, the capture + launch, a replay), each compared to the reference; then --reps timed draftings
-per arm (host wall of spec_draft, which ends synchronized; median). The drafts are made again from the same state
-every time (the same inputs, the same draws). --det N first: B 4 greedy, the defaults' draftings eager and as a graph
-(2N each) — distinct results and graph == eager are failures.
+"""test_dfly_graph.py — the DFly2.1 drafting's graph / patch check (TP2, both ranks): the drafting of each arm in ARMS
+== the base arm's (the defaults with P3219 dfly_l2pf off, as a graph), bitwise (the draft logits, drafts and
+confidences of every drafted row), and the drafting ms of the TIMED arms — at B 1 and B 4, greedy and drawn rows
+(temperature 0.9, P3201). The arms: P3219's L2 prefetch windows (HY41_DFLY_L2PF budgets, set per arm; the graph key
+holds them) eager once and as graphs. (12-28 before: P3217 / P3218 against their base, results/runs/2026-12-28-hy41-draft.)
+Four slots, each prefilled to --ctx tokens (the --ids prompt repeated, rotated per slot: the draft attention reads full
+key lists), then for each case: the base arm's drafting (the reference), the eager arm's once, each graph arm's three
+times (the key's eager call, the capture + launch, a replay), each compared to the reference; then --reps timed
+draftings per timed arm in 3 interleaved turns (host wall of spec_draft, which ends synchronized; median of all). The
+drafts are made again from the same state every time (the same inputs, the same draws). --det N first: B 4 greedy, the
+defaults' draftings eager and as a graph (2N each) — distinct results and graph == eager are failures.
   HY41_TREE=<name> tools/tp2.sh dfly-graph python3 engine/tests/test_dfly_graph.py --model /models \\
       --ids /work/cache/smoke_ids.json
 """
@@ -47,9 +48,14 @@ os.environ[names.env("ENGRAM_FORM")] = "fp8"
 E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + 64, 4096, 64, True, False))
 E.engram_init()
 E.draft_init(M.DRAFTER, M.draft_args(None))
-ARMS = {"6c": {"draft_graph": True, "dfly_fuse2": False},  # (the 6c defaults: the reference)
-        "eager": {"draft_graph": False, "dfly_fuse2": True},
-        "graph": {"draft_graph": True, "dfly_fuse2": True}}
+PF = names.env("DFLY_L2PF")
+ARMS = {"base": ({"draft_graph": True, "dfly_l2pf": False}, None),  # (the reference)
+        "eager": ({"draft_graph": False, "dfly_l2pf": True}, "12,6,10,12,3,230"),
+        "pf": ({"draft_graph": True, "dfly_l2pf": True}, "12,6,10,12,3,230"),    # (the patch's defaults)
+        "pfbig": ({"draft_graph": True, "dfly_l2pf": True}, "16,8,14,12,3,230"),
+        "pfsm": ({"draft_graph": True, "dfly_l2pf": True}, "8,4,6,0,3,230")}    # (no correction window)
+GRAPH = ("pf", "pfbig", "pfsm")
+TIMED = ("base", "pf", "pfbig", "pfsm")
 bad = 0
 
 
@@ -59,8 +65,13 @@ def say(s):
 
 
 def arm(name):
-    for k, v in ARMS[name].items():
+    sw, env = ARMS[name]
+    for k, v in sw.items():
         E.patch(k, v)
+    if env is None:
+        os.environ.pop(PF, None)
+    else:
+        os.environ[PF] = env
 
 
 def setup(temp):  # every slot prefilled to ctx and its first token drawn (no drafting yet)
@@ -83,13 +94,13 @@ def same(x, y):
     return torch.equal(x[0], y[0]) and x[1] == y[1] and x[2] == y[2]
 
 
-def timed(sl, n):
+def timed(sl, n):  # the n host walls (ms)
     t = []
     for _ in range(n):
         t0 = time.perf_counter()
         E.spec_draft(sl)
         t.append((time.perf_counter() - t0) * 1e3)
-    return statistics.median(t)
+    return t
 
 
 def diff(x, y):  # where two snaps differ: logits rows (step s · B + b), drafts, confidences
@@ -137,29 +148,40 @@ for temp in (0.0, 0.9):
     kind = "greedy" if temp == 0 else "drawn (T 0.9)"
     for B in (1, 4):
         sl = list(range(B))
-        arm("6c")
+        arm("base")
         E.spec_draft(sl)
-        E.spec_draft(sl)  # (the 6c graph: its key captured on the second call)
+        E.spec_draft(sl)  # (the base graph: its key captured on the second call)
         ref = snap(sl)
         arm("eager")
         E.spec_draft(sl)
         ok_e = same(snap(sl), ref)
-        arm("graph")
-        ok_g = []
-        for _ in range(3):  # the key's eager call, its capture + launch, a replay
-            E.spec_draft(sl)
-            ok_g.append(same(snap(sl), ref))
-        good = ok_e and all(ok_g)
+        why = [] if ok_e else ["eager: " + diff(snap(sl), ref)]
+        ok_g = {}
+        for nm in GRAPH:
+            arm(nm)
+            ok_g[nm] = []
+            for _ in range(3):  # the key's eager call, its capture + launch, a replay
+                E.spec_draft(sl)
+                x = snap(sl)
+                ok_g[nm].append(same(x, ref))
+                if not ok_g[nm][-1]:
+                    why.append(f"{nm} call {len(ok_g[nm])}: {diff(x, ref)}")
+        good = ok_e and all(all(v) for v in ok_g.values())
         bad += not good
-        say(f"B {B} {kind}: eager (P3216) == 6c {ok_e} · graph calls 1 / 2 / 3 == 6c "
-            f"{' / '.join(str(x) for x in ok_g)} · {'ok' if good else 'FAIL'} · drafts {ref[1][0]}")
-        ms = {}
-        for nm in ("6c", "eager", "graph"):
+        say(f"B {B} {kind}: eager (P3219) == base {ok_e} · " +
+            " · ".join(f"{nm} calls 1 / 2 / 3 == base {' / '.join(str(x) for x in v)}" for nm, v in ok_g.items()) +
+            f" · {'ok' if good else 'FAIL: ' + '; '.join(why)} · drafts {ref[1][0]}")
+        ms = {nm: [] for nm in TIMED}
+        for nm in TIMED:
             arm(nm)
             timed(sl, 3)  # (warm: the graph key captured)
-            ms[nm] = timed(sl, a.reps)
-        say(f"B {B} {kind}: drafting ms (median of {a.reps}, host wall of spec_draft) — 6c {ms['6c']:.3f} · eager "
-            f"{ms['eager']:.3f} · graph {ms['graph']:.3f}")
+        for turn in range(3):  # interleaved turns: drift spread over the arms
+            for nm in TIMED:
+                arm(nm)
+                ms[nm] += timed(sl, (a.reps + 2) // 3)
+        ms = {nm: statistics.median(v) for nm, v in ms.items()}
+        say(f"B {B} {kind}: drafting ms (median of {3 * ((a.reps + 2) // 3)}, 3 turns, host wall of spec_draft) — " +
+            " · ".join(f"{nm} {ms[nm]:.3f}" for nm in TIMED))
 E.close()
 print(f"[dgraph] rank{a.rank} {'OK' if not bad else 'FAILED'}", flush=True)
 sys.exit(1 if bad else 0)

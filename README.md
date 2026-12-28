@@ -24,9 +24,11 @@ whole model and a 1M-token KV pool fit in the two Sparks' memory.
 > This repository served the earlier Hy4 flash engine until Hy4.1: that engine lives on the branch
 > [`HY4`](https://github.com/PlusTen-AI/HY4.1-Flash-TP2/tree/HY4); `main` is Hy4.1.
 
-<!-- NUMBERS: server/bench_lite.py --std, served defaults (thinking max, T 0.9), the same run for every cell, one pair
-     alone on its machines. A new version adds a table and keeps the earlier ones. -->
-**Engine 2.0.0**
+<!-- NUMBERS: server/bench_lite.py, served defaults (thinking max, T 0.9), one pair alone on its machines. Prefill:
+     engine 2.0.9, 2026-12-28, --std's prefill cells (2.0.0's in its own column); decode: engine 2.0.0, 2026-12-26, --std
+     (2.0.9 decodes the same tokens; its drafting is a little faster, rounds within ~1 %). A new version adds its numbers
+     and keeps the earlier ones. -->
+**Engine 2.0.9** (faster prompt reading; decode gives the same tokens with rounds within ~1 %, so the decode numbers are 2.0.0's)
 
 | Decode (8K context · thinking max · T 0.9 · 2,048 tokens) | 1 agent | 4 at once (total) |
 | :--- | ---: | ---: |
@@ -34,12 +36,12 @@ whole model and a 1M-token KV pool fit in the two Sparks' memory.
 | JSON | **61.1 tok/s** | **141.6 tok/s** |
 | prose | 53.1 tok/s | 112.8 tok/s |
 
-| Prefill (a cold prompt · one request) | tok/s | first token |
-| :--- | ---: | ---: |
-| 16K | 3,732 | 5.6 s |
-| 32K | 3,841 | 10.9 s |
-| 64K | **3,889** | 16.8 s |
-| 128K | 3,845 | 34.0 s |
+| Prefill (a cold prompt · one request) | tok/s | first token | 2.0.0 · tok/s |
+| :--- | ---: | ---: | ---: |
+| 16K | 3,973 | 5.2 s | 3,732 |
+| 32K | **4,078** | 10.3 s | 3,841 |
+| 64K | 4,063 | 16.1 s | 3,889 |
+| 128K | 4,026 | 32.5 s | 3,845 |
 
 **1M context per request · 4 requests at once from a shared KV pool of ≈ 3.6M tokens.**
 
@@ -51,7 +53,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 ./stop.sh          # drains, stops both, reports that nothing is left behind
 ```
 
-**Engine: Plus 2.0.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -65,7 +67,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
   a node instead of 59. `engram.form = "bf16"` runs the rows as stored (a short context only).
 - **DFly2.1, Tencent's own drafter.** The block drafter in the checkpoint writes up to 7 drafts a round, as many as
   its confidence and the load are worth, by one rule at every temperature; replies that repeat earlier text get copy
-  drafts. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
+  drafts, also while other requests decode beside them. The target checks every token: greedy requests get plain decoding's tokens, sampled ones the same
   distribution.
 - **Built for GB10.** The official attention, INT4 expert and FP8 block kernels need datacenter GPUs; here every
   kernel is written for the Spark, and the two Sparks share each layer over their ConnectX-7 cable with two-rail RDMA.
@@ -114,9 +116,10 @@ The DFly2.1 drafter and the vision tower are in the checkpoint.
 
 ## Performance
 
-<!-- NUMBERS (continued): server/bench_lite.py --std, the same run as the tables at the top. -->
+<!-- NUMBERS (continued): server/bench_lite.py --std, the same run as the decode table at the top (engine 2.0.0). -->
 The tables at the top: `server/bench_lite.py --std` on one pair, served defaults — answers of 2,048 tokens after an
-8K-token context with thinking max, then cold prompts of 16K to 128K read alone (16K: the median of three).
+8K-token context with thinking max (engine 2.0.0), and cold prompts of 16K to 128K read alone (16K: the median of
+three; engine 2.0.9).
 
 | Tokens a round · drafts accepted (DFly2.1) · 2.0.0 | 1 agent | 4 at once |
 | :--- | ---: | ---: |
@@ -124,7 +127,7 @@ The tables at the top: `server/bench_lite.py --std` on one pair, served defaults
 | JSON | 3.01 · 43 % | 2.85 · 52 % |
 | prose | 2.36 · 42 % | 1.96 · 43 % |
 
-A prompt near the 1M limit (998,919 tokens) is read and answered in 288 s on two Sparks, with three facts placed at
+A prompt near the 1M limit (998,919 tokens) is read and answered in 288 s on two Sparks (engine 2.0.0), with three facts placed at
 10 / 50 / 90 % of it all found.
 
 ## Requirements
@@ -154,6 +157,7 @@ only what differs in `serve.local.toml` ([serve.local.toml.example](serve.local.
 | `engram.form` | `fp8` | The Engram tables in memory: `fp8` (30 GiB a node) or `bf16` (as stored, 59 GiB: a short context only) |
 | `decode.draft` | `true` | Speculative decoding with DFly2.1 (`false`: plain decoding, the drafter not loaded) |
 | `decode.copy` | `true` | Copy drafts for a request decoding alone |
+| `decode.copy_shared` | `true` | Copy drafts in rounds of several requests too: a copying request's copy beside the others' drafts (`false`: copies only while one request decodes) |
 | `thinking.budget_low` / `_medium` / `_high` | `0` | Thinking-token budget per effort level (0 = none); a request's `thinking_budget` wins |
 
 `./start.sh --ablit` serves the [uncensored variant](#weights): `paths.weights` + `-ablit` (the folder

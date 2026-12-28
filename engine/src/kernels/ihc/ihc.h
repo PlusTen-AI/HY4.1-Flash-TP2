@@ -58,5 +58,11 @@ void rmsnorm_pair_q8(const bf16* L, long ldl, const int* lrow, const bf16* lw, c
                      const bf16* rw, int T, int n, float eps, uint8_t* q, int ldq, float* qs, cudaStream_t s);
 void rmsnorm2_q8(const bf16* a, const bf16* w1, bf16* y, const bf16* b, const bf16* w2, int T, int n, float eps,
                  bf16* out, bf16* sum_out, uint8_t* q, int ldq, float* qs, cudaStream_t s);
+// P3218 dfly_fuse3 (the drafter's head front): row t of T, block row hr = hrow[t] — H row hr = rmsnorm(a, b, w1) of row
+// hr (stored), zh row t = rmsnorm(that stored row, w2), and its codes q [t][ldq] / qs[t] = dlin_act(the stored row) —
+// rmsnorm, gather_rows by hrow, rmsnorm and dlin_act in one launch (their bits / bytes); hrow a permutation of the
+// rows; a PDL trigger at entry. ldq % 8 == 0
+void rmsnorm_head_q8(const bf16* a, const bf16* b, const bf16* w1, const int* hrow, const bf16* w2, int T, int n,
+                     float eps, bf16* H, bf16* zh, uint8_t* q, int ldq, float* qs, cudaStream_t s);
 
 }  // namespace hy41

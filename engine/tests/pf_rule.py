@@ -5,13 +5,15 @@ kind (model.cc step: dec_kind), never by M. Not bitwise the base, so gate.py --p
 noise floor: the engine's bitwise path against tools/ref/hy41_ref.py) and on, and passes on when it stays at that floor.
 A new prefill-rule patch: its name goes into PF_RULE and its patches.def line says "prefill rule" (names() checks both
 ways). It must be switchable at run time (E.patch), chosen at dispatch, with no load-time layout of its own.
-Hy4.1 (from HY4): P2025 attn_pf3, the one-pass prefill attention core (HY4's prefill rule 11-28). None changes the
+Hy4.1 (from HY4): P2025 attn_pf3, the one-pass prefill attention core (HY4's prefill rule 11-28); P4803 dsa_hsplit (12-28),
+the DSA prompt cores head-split (no partials' merge: one pass over every listed key, under P2025). None changes the
 reference (REF_CHANGE empty): the off arm is always the floor."""
 import os
 import re
 
 PF_RULE = (
     "attn_pf3",  # P2025: prefill attn_core, one online softmax over 16-key tiles (kernels/attn p520_core_pf.cuh)
+    "dsa_hsplit",  # P4803: DSA prompt cores head-split, each rank's 16 heads over every listed key in one pass
 )
 REF_CHANGE = ()
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -205,7 +205,55 @@ __global__ void k_norm2_q8(const bf16* __restrict__ a, const bf16* __restrict__ 
   if (tid == 0) qs[t] = sc;
 }
 
+// rmsnorm_head_q8 (P3218): row t (block row hr = hrow[t]): x = bf16(a + b) of row hr, h = RMS_w1(x) → H row hr; then
+// from h as stored: z = RMS_w2(h) → zh row t, and h's codes → q row t (k_rmsnorm with b, then k_rmsnorm, then act_tok)
+__global__ void k_head_q8(const bf16* __restrict__ a, const bf16* __restrict__ b, const bf16* __restrict__ w1,
+                          const int* __restrict__ hrow, const bf16* __restrict__ w2, int n, float eps,
+                          bf16* __restrict__ H, bf16* __restrict__ zh, uint8_t* __restrict__ q, int ldq,
+                          float* __restrict__ qs) {
+  asm volatile("griddepcontrol.launch_dependents;\n" :::);
+  __shared__ float red[3][32];
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const bool on = tid * 8 < n;
+  const size_t o = size_t(hrow[t]) * n + tid * 8, oz = size_t(t) * n + tid * 8;
+  float x[8], z[8];
+  if (on) {
+    float y[8];
+    unpack8(*reinterpret_cast<const uint4*>(a + o), x);
+    unpack8(*reinterpret_cast<const uint4*>(b + o), y);
+#pragma unroll
+    for (int v = 0; v < 8; v++) x[v] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(x[v], y[v])));
+  }
+  norm8(x, on, w1, n, eps, red[0]);
+  if (on) {
+    const uint4 hv = pack8(x);
+    *reinterpret_cast<uint4*>(H + o) = hv;
+    unpack8(hv, x);  // (h as stored)
+#pragma unroll
+    for (int v = 0; v < 8; v++) z[v] = x[v];
+  }
+  norm8(z, on, w2, n, eps, red[1]);
+  float am = 0.f;
+  if (on) {
+    *reinterpret_cast<uint4*>(zh + oz) = pack8(z);
+    am = round8(x);  // (h's stored values: already bf16)
+  }
+  const float m = block_max(am, red[2]);
+  namespace x4 = expert::int4a8;
+  const float sc = x4::tok_scale(m), mu = x4::tok_mult(sc);
+  if (on) *reinterpret_cast<uint2*>(q + size_t(t) * ldq + tid * 8) = q8x8(x, mu);
+  if (tid == 0) qs[t] = sc;
+}
+
 }  // namespace
+
+void rmsnorm_head_q8(const bf16* a, const bf16* b, const bf16* w1, const int* hrow, const bf16* w2, int T, int n,
+                     float eps, bf16* H, bf16* zh, uint8_t* q, int ldq, float* qs, cudaStream_t s) {
+  if (T <= 0) return;
+  if (n % 8 || n > 8192 || ldq % 8) qlog::fail("norm", "head_q8: width %d, ldq %d", n, ldq);
+  k_head_q8<<<T, cdiv(n / 8, 32) * 32, 0, s>>>(a, b, w1, hrow, w2, n, eps, H, zh, q, ldq, qs);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void rmsnorm_pair_q8(const bf16* L, long ldl, const int* lrow, const bf16* lw, const bf16* R, long ldr, const int* rrow,
                      const bf16* rw, int T, int n, float eps, uint8_t* q, int ldq, float* qs, cudaStream_t s) {

@@ -109,7 +109,7 @@ inline int sms() {
 template <class WT>
 inline void launch(const bf16* x, const WT* wr, int T, float* logits, cudaStream_t s) {
   const int ntiles = (kExperts / kTE) * cdiv(T, C::TT);
-  k_logits<WT><<<std::min(ntiles, sms()), NW * 32, C::SMEM, s>>>(x, wr, T, logits, ntiles);
+  k_logits<WT><<<std::min(ntiles, pf_sms(sms(), T)), NW * 32, C::SMEM, s>>>(x, wr, T, logits, ntiles);
 }
 
 }  // namespace p2610
