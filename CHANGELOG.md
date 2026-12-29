@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.12 — 2026-12-30
+- common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
+- image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.11 — 2026-12-29
 - common: /v1/messages (Anthropic Messages API); decode/prefill speed patches (all bit-identical); bench_lite --std cap 8192
 - image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
