@@ -110,7 +110,7 @@ __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (
 
 // grid min(items, SMs), kThr threads, sizeof(Smem<XP>) bytes; items = ⌈M / 48⌉ · 16 · nhs
 // LIST (P4803 dsa_hsplit, attn_core_hs): a DSA prompt chunk's rows over their whole lists, one 16-head set — an item =
-// three adjacent rows 3·it … 3·it + 2. k_hs_tiles interleaves their independent 16-key tiles. Membership in bits
+// three adjacent rows 3·it … 3·it + 2. k_hs_tiles shares identical 16-key tiles. Membership in bits
 // 29 … 31 gives each row exactly its own list-order tiles, including its last partial tile.
 // S.nr is a mask (bit i = key i belongs to this row). An empty mask skips the tile.
 template <bool XP, int RC, bool SP = false, bool LIST = false>
@@ -212,15 +212,15 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
                              : LIST       ? hs_ptr(P, rw[0], tc & kUniPos)
                                           : static_cast<const bf16*>(LatPol::key(P, rw[j], ks + lane));
           const int kk = pw + 4 * (lane & 3), nmine = nu > pw ? (nu - pw + 3) / 4 : 0;
-          if constexpr (LIST) {  // each row's keys in the tile as a mask (bit i: key i)
-            unsigned mk[NG];
+          if constexpr (LIST) {  // shared tiles have identical valid keys for every owner
+            if (pw == 0) {
+              const unsigned owners = unsigned(tc) >> 29;
+              const unsigned mask = __ballot_sync(0xffffffffu, lane < nu && owners);
+              if (lane == 0) {
 #pragma unroll
-            for (int k = 0; k < NG; k++)
-              mk[k] = __ballot_sync(0xffffffffu, lane < nu && ((unsigned(tc) >> (29 + k)) & 1)) & 0xffffu;
-            if (pw == 0 && lane == 0) {
-#pragma unroll
-              for (int k = 0; k < NG; k++) S.nr[b][k] = rr[k] >= 0 ? int(mk[k]) : 0;
-              S.nr[b][3] = 0;
+                for (int k = 0; k < NG; k++) S.nr[b][k] = (owners >> k) & 1 ? int(mask) : 0;
+                S.nr[b][3] = 0;
+              }
             }
           } else if (pw == 0 && lane == 0) {
 #pragma unroll

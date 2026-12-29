@@ -1520,39 +1520,79 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   CUDA_CHECK(cudaGetLastError());
 }
 
-// P4803: form each query's 16-key tiles before combining the three streams. Interleaving
-// whole tiles preserves the online softmax updates even when a lane ends mid-triple.
+// P4803: tile each query's sorted list independently. Merge the three tile streams by
+// (first key, row), sharing a load only when all 16 positions (including -1 tails)
+// agree. Filtering by one row's mask must recover its original tiles in order.
 constexpr int kHsTile = p2043::KT, kHsTiles = 2048 / kHsTile, kHsThreads = 3 * kHsTiles;
-static_assert(kHsThreads * kHsTile == kUniLd);
+static_assert(kHsThreads * kHsTile == kUniLd && kHsThreads % 32 == 0);
 __global__ void __launch_bounds__(kHsThreads) k_hs_tiles(const int* __restrict__ list, int ld, int M,
                                                        int* __restrict__ packed) {
-  __shared__ int keys[3][2048], nt[3];
-  const int it = blockIdx.x, tid = threadIdx.x;
-  for (int k = 0; k < 3; k++) {
-    const int r = 3 * it + k;
-    for (int i = tid; i < 2048; i += kHsThreads)
-      keys[k][i] = r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
+  // One thread per possible tile. Pad the shared stride for parallel tile comparisons.
+  __shared__ int keys[kHsThreads][kHsTile + 1], nt[3];
+  __shared__ unsigned sorted[kHsThreads], unique[kHsThreads];
+  __shared__ int counts[kHsThreads / 32], len;
+  const int it = blockIdx.x, tid = threadIdx.x, row = tid / kHsTiles, t = tid % kHsTiles;
+  for (int i = tid; i < kUniLd; i += kHsThreads) {
+    const int r = 3 * it + i / 2048, j = i % 2048;
+    keys[i / kHsTile][i % kHsTile] = r < M && j < ld ? __ldg(list + (size_t)r * ld + j) : -1;
   }
   __syncthreads();
-  const int row = tid / kHsTiles, t = tid % kHsTiles;
-  const int* src = keys[row] + t * kHsTile;
-  if (src[0] < 0) {
+  const int x = keys[tid][0];
+  if (x < 0) {
     if (t == 0) nt[row] = 0;
-  } else if (t + 1 == kHsTiles || src[kHsTile] < 0) {
+  } else if (t + 1 == kHsTiles || keys[tid + 1][0] < 0) {
     nt[row] = t + 1;
   }
   __syncthreads();
-  int* out = packed + (size_t)it * kUniRec;
-  if (tid == 0) out[kUniLd] = (nt[0] + nt[1] + nt[2]) * kHsTile;
-  for (int i = tid; i < kUniLd; i += kHsThreads) {
-    const int k = i / 2048, j = (i % 2048) / kHsTile;
-    if (j >= nt[k]) continue;
-    int dst = 0;
+  if (x >= 0) {
+    int rank = t;
+    unsigned owners = 1u << row;
 #pragma unroll
-    for (int h = 0; h < 3; h++) dst += min(nt[h], j + (h < k));
-    const int pos = keys[k][i % 2048];
+    for (int k = 0; k < 3; k++) {
+      if (k == row) continue;
+      // First keys are strictly increasing within a row, so there is at most
+      // one candidate in each other row, possibly at a different tile offset.
+      int lo = 0, hi = nt[k];
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (keys[k * kHsTiles + mid][0] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      rank += lo;
+      const int other = k * kHsTiles + lo;
+      if (lo < nt[k] && keys[other][0] == x) {
+        rank += k < row;
+        bool same = true;
+#pragma unroll
+        for (int j = 1; j < kHsTile; j++) same &= keys[tid][j] == keys[other][j];
+        if (same) owners |= 1u << k;
+      }
+    }
+    // Only the first owner emits. Equal first keys need not imply equal tiles.
+    sorted[rank] = __ffs(owners) == row + 1 ? (owners << 29) | unsigned(tid) : 0;
+  }
+  __syncthreads();
+
+  // Compact whole tiles, keeping the sorted order. The low bits name the source tile.
+  const int warp = tid >> 5, lane = tid & 31;
+  const unsigned entry = tid < nt[0] + nt[1] + nt[2] ? sorted[tid] : 0;
+  const unsigned keep = __ballot_sync(0xffffffffu, entry != 0);
+  if (lane == 0) counts[warp] = __popc(keep);
+  __syncthreads();
+  int off = __popc(keep & ((1u << lane) - 1));
+  for (int w = 0; w < warp; w++) off += counts[w];
+  if (entry) unique[off] = entry;
+  if (tid == kHsThreads - 1) len = (off + (entry != 0)) * kHsTile;
+  __syncthreads();
+
+  int* out = packed + (size_t)it * kUniRec;
+  if (tid == 0) out[kUniLd] = len;
+  for (int i = tid; i < len; i += kHsThreads) {
+    const unsigned desc = unique[i / kHsTile];
+    const int* src = keys[desc & kUniPos];
+    const int pos = src[i % kHsTile];
     // hs_ptr fetches even masked keys. Pad with a valid position and no owner bits.
-    out[dst * kHsTile + i % kHsTile] = pos < 0 ? keys[k][j * kHsTile] : pos | int(1u << (29 + k));
+    out[i] = pos < 0 ? src[0] : int(unsigned(pos) | (desc & ~unsigned(kUniPos)));
   }
 }
 size_t attn_core_hs_ws(int M) { return (size_t)cdiv(M, 3) * kUniRec * 4; }

@@ -219,6 +219,38 @@ def hs_grouping():
                     bad.append(tag)
     m.patch("attn_pf_rows_sp", True)
 
+    # Inspect whole tiles as well as results. A correct but unshared packer has
+    # the same BF16 outputs. Equal first keys alone do not identify a tile.
+    def check_tiles(inputs, ld):
+        data = torch.full((3, ld), -1, device=dev, dtype=torch.int32)
+        expected = []
+        for i, keys in enumerate(inputs):
+            data[i, :len(keys)] = torch.tensor(keys, device=dev)
+            expected.append([tuple(keys[j:j + 16]) for j in range(0, len(keys), 16)])
+        m.core_hs(P(q), 32, 0, P(sink), P(data), ld, P(kv[p0:]), p0, P(caches[1]), P(rows),
+                  3, P(caches[0]), p0 // 2, 0, P(out), P(ws), False)
+        # The packed record ends with the padded length at 3 * LD. The
+        # low 29 bits give the key, the upper three bits give its owners.
+        count = int(ws[3 * LD].item())
+        distinct = set().union(*expected)
+        if count != 16 * len(distinct):
+            raise AssertionError(f"hs packed {count} keys for {len(distinct)} distinct tiles")
+        recovered = [[], [], []]
+        for tile in ws[:count].view(-1, 16).tolist():
+            for i in range(3):
+                keys = tuple(v & ((1 << 29) - 1) for v in tile if v & (1 << (29 + i)))
+                if keys:
+                    recovered[i].append(keys)
+        if recovered != expected:
+            raise AssertionError("hs tile sharing changed a row's keys or tile boundaries")
+
+    # Repeated tiles at different offsets, equal starts with differing interiors
+    # and lengths, then the smallest and largest possible nonempty records.
+    check_tiles([list(range(16, 49)), list(range(49)), list(range(16, 31)) + list(range(32, 49))], 49)
+    check_tiles([list(range(15)), list(range(16)), list(range(15))], 16)
+    check_tiles([[0], [0], [0]], 1)
+    check_tiles([list(range(i * LD, (i + 1) * LD)) for i in range(3)], LD)
+
 
 def hs_test():
     """P4803: rank r's heads 16r … 16r + 15 by attn_core_hs vs merge2(rank 0's, rank 1's partials) of the position split;
