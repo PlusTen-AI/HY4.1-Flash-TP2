@@ -110,10 +110,9 @@ __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (
 
 // grid min(items, SMs), kThr threads, sizeof(Smem<XP>) bytes; items = ⌈M / 48⌉ · 16 · nhs
 // LIST (P4803 dsa_hsplit, attn_core_hs): a DSA prompt chunk's rows over their whole lists, one 16-head set — an item =
-// three adjacent rows 3·it … 3·it + 2 (neighbouring rows' lists are mostly the same keys) and one stream: the union of
-// their lists (attn.cu k_union: ascending positions, each entry with its rows' mask in bits 29 … 31) in tiles of 16,
-// every tile in shared memory once for the three; a row's keys in a tile are a mask (S.nr: bit i = key i is the row's)
-// instead of a count, the other keys' scores −inf (p = 0: the same as not listed).
+// three adjacent rows 3·it … 3·it + 2. k_hs_tiles interleaves their independent 16-key tiles. Membership in bits
+// 29 … 31 gives each row exactly its own list-order tiles, including its last partial tile.
+// S.nr is a mask (bit i = key i belongs to this row). An empty mask skips the tile.
 template <bool XP, int RC, bool SP = false, bool LIST = false>
 __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   static_assert(reg_prod<RC>() >= 24 && reg_prod<RC>() % 8 == 0 && RC % 8 == 0, "setmaxnreg values");
@@ -171,7 +170,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         if (rr[k] >= 0) {
           rw[k] = LatPol::row(P, rr[k]);
           int nk;
-          if constexpr (LIST) st[k] = 0, nk = __ldg(P.list + (size_t)it * kUniRec + kUniLd);  // (the union's length)
+          if constexpr (LIST) st[k] = 0, nk = __ldg(P.list + (size_t)it * kUniRec + kUniLd);  // (packed length)
           else LatPol::window(P, rw[k], st[k], nk);
           en[k] = st[k] + nk;
           cls[k] = LIST ? 0 : k;
@@ -192,7 +191,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         for (int k = j + 1; k < NG; k++)
           if (cls[j] == j && cls[k] == j) sen[j] = max(sen[j], en[k]);
       }
-      const int* ul = P.list + (size_t)it * kUniRec;  // LIST: the item's union
+      const int* ul = P.list + (size_t)it * kUniRec;  // LIST: the item's packed tiles
       int pre = 0;  // LIST: lane l's entry of the next tile (loaded a tile ahead: the read's latency under the copies)
       if constexpr (LIST) pre = lane < KT && lane < sen[0] ? __ldg(ul + lane) : 0;
       for (;;) {

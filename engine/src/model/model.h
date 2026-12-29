@@ -349,7 +349,7 @@ class Engine {
   bool hs_plan_ = false;  // the plan may need dsa.ctx
   bool hs_on_ = false;    // this step uses head-split attention
   int hs_p0_ = 0, hs_slot_ = 0, hs_max_p0_ = 0;
-  int* hs_ws_ = nullptr;  // attn_core_hs's union records (lanes side by side)
+  int* hs_ws_ = nullptr;  // attn_core_hs's tile records (lanes side by side)
   static constexpr int kHsMaxP0 = 131072;  // chunks starting later keep the position split
   uint8_t* q8_ = nullptr;
   IdxCand *cand_, *cand2_;

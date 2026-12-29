@@ -176,6 +176,50 @@ VARIANTS = [v.split(",") for v in a.patch.split(";") if v]
 m.dec_step(False)
 
 
+def hs_grouping():
+    """Keep row 2 and its chunk base fixed. Vary only the other rows in its CTA."""
+    p0 = 8192
+    q = randn(5, 32, KR, sc=0.3)
+    kv = randn(p0 + 5, KR, sc=0.7)
+    # A high score just before a tile boundary. Inserting four masked keys before
+    # this tile used to move the high score into the next softmax update.
+    q[2, :, -1] = 16
+    kv[:, -1] = 0
+    kv[31, -1] = 4
+    caches = kv[:p0].view(-1, 2, 256, KR).transpose(0, 1).contiguous().view(2, -1, KR)
+    rows = rows_of(p0, 5)
+    sink = torch.randn(32, device=dev, generator=g)
+    ws = torch.empty(m.hs_ws(3) // 4, dtype=torch.int32, device=dev)
+    out = torch.empty(3, 16, 512, dtype=BF, device=dev)
+    # Include local, peer and current-chunk keys, a partial final tile and a
+    # second full tile occurring at different list offsets in the neighbors.
+    lists = torch.full((5, LD), -1, device=dev, dtype=torch.int32)
+    for i in range(5):
+        keys = list(range(16, 48)) + list(range(256, 272)) + [p0 + i]
+        if i != 2:
+            keys = list(range(4 if i % 2 else 16)) + keys
+        lists[i, :len(keys)] = torch.tensor(keys, device=dev)
+
+    def run(start, n):
+        m.core_hs(P(q[start:]), 32, 16 * rk, P(sink[16 * rk:]), P(lists[start:]), LD, P(kv[p0:]), p0,
+                  P(caches[1 - rk]), P(rows[start:]), n, P(caches[rk]), p0 // 2, rk, P(out), P(ws), xp)
+        return out[2 - start].clone()
+
+    for sp in (False, True):
+        m.patch("attn_pf_rows_sp", sp)
+        for xp in (False, True):
+            for rk in (0, 1):
+                ref = run(2, 1)
+                got = torch.stack([run(2 - i, 3) for i in range(3)] + [run(1, 2)])
+                same = torch.equal(got.view(torch.int16), ref.view(torch.int16).expand_as(got))
+                same = same and torch.isfinite(ref).all().item()
+                tag = f"hs grouping rank={rk} sp={int(sp)} exact_p={int(xp)}"
+                print(f"[attn_pf] {tag} bitwise={same} max_abs={(got.float() - ref).abs().max().item():.6g}")
+                if not same:
+                    bad.append(tag)
+    m.patch("attn_pf_rows_sp", True)
+
+
 def hs_test():
     """P4803: rank r's heads 16r … 16r + 15 by attn_core_hs vs merge2(rank 0's, rank 1's partials) of the position split;
     both vs fp32 (torch) on 96 sampled rows: max |Δ| over max |o| — the gate judges the model; this shows the forms agree
@@ -208,7 +252,7 @@ def hs_test():
         call_m = [lambda h=h: m.merge2(P(part[0][h]), P(part[1][h]), P(sink[16 * h:]), NR, P(oref[h]), 0) for h in (0, 1)]
         for f in call_m:
             f()
-        cnt = torch.zeros(m.hs_ws(NR) // 4, dtype=torch.int32, device=dev)  # (attn_core_hs's union records)
+        cnt = torch.zeros(m.hs_ws(NR) // 4, dtype=torch.int32, device=dev)  # attn_core_hs tile records
         ohs = [torch.empty(NR, 16, 512, dtype=BF, device=dev) for _ in (0, 1)]
         call_h = [lambda rk=rk: m.core_hs(P(q), 32, 16 * rk, P(sink[16 * rk:]), P(lst), LD, P(krow), p0,
                                           P(caches[1 - rk]), P(rows), NR, P(caches[rk]), crows, rk, P(ohs[rk]), P(cnt),
@@ -260,6 +304,7 @@ def hs_test():
               flush=True)
         del q, kvf, caches, krow, lst, part, oref, ohs
         torch.cuda.empty_cache()
+    hs_grouping()
     print(f"[attn_pf] hs {'ok' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
     sys.exit(1 if bad else 0)
 

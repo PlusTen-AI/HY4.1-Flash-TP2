@@ -145,7 +145,7 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
 // tiles in list order, the sink in the end) → o [M, 16, 512] bf16. Keys: positions ≥ kp0 from krow (row r's key t at
 // krow + (rows[r].r0 + t − rows[r].p0)·576: the call's chunk rows, both ranks), earlier ones this rank's cache rows
 // (c: split 2) or the peer's (peer: its local rows, (t >> 9)·256 + (t & 255)). Three adjacent rows a CTA item share
-// one key stream (the union of their lists, each row's keys masked); ws: attn_core_hs_ws(M) bytes.
+// one key stream (whole list-order tiles with per-row masks); ws: attn_core_hs_ws(M) bytes.
 size_t attn_core_hs_ws(int M);
 void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
                   const bf16* peer, const AttnRow* rows, int M, AttnCache c, bf16* o, int* ws, cudaStream_t s,

@@ -839,8 +839,8 @@ struct CoreP {
   const bf16* peer;
   const int* cnt;
 };
-// P4803's union of three adjacent rows' lists (k_union): a record of kUniRec ints an item — ≤ kUniLd entries (global
-// position | the rows' mask << 29, ascending), the count at [kUniLd]
+// P4803: one record per triple, ≤ kUniLd entries (position | row mask << 29) in whole tiles.
+// [kUniLd] counts entries including masked padding. Each row sees its own ascending list.
 constexpr int kUniLd = 3 * 2048, kUniRec = kUniLd + 32, kUniPos = (1 << 29) - 1;
 
 struct CoreSmem {
@@ -1520,84 +1520,40 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   CUDA_CHECK(cudaGetLastError());
 }
 
-// P4803 dsa_hsplit: item it = rows 3·it … 3·it + 2 → the union of their lists (each ascending, −1 after): a stable merge
-// (each entry at i + Σ_{j<k} #(L_j ≤ x) + Σ_{j>k} #(L_j < x)), then the first of each run of equal positions kept with
-// the run's masks OR'ed, by an exclusive scan — ascending distinct positions with bit 29 + k = row k lists it
-constexpr int kUniThr = 512, kUniSmem = (3 * 2048 + kUniLd + 64) * 4;
-__global__ void __launch_bounds__(kUniThr) k_union(const int* __restrict__ list, int ld, int M, int* __restrict__ uni) {
-  extern __shared__ int su[];
-  int* L = su;                  // [3][2048]
-  int* mv = su + 3 * 2048;      // [kUniLd] merged entries (position | 1 << (29 + k))
-  int* sc = mv + kUniLd;        // [32] warp totals, [32 + k] the counts
-  const int it = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+// P4803: form each query's 16-key tiles before combining the three streams. Interleaving
+// whole tiles preserves the online softmax updates even when a lane ends mid-triple.
+constexpr int kHsTile = p2043::KT, kHsTiles = 2048 / kHsTile, kHsThreads = 3 * kHsTiles;
+static_assert(kHsThreads * kHsTile == kUniLd);
+__global__ void __launch_bounds__(kHsThreads) k_hs_tiles(const int* __restrict__ list, int ld, int M,
+                                                       int* __restrict__ packed) {
+  __shared__ int keys[3][2048], nt[3];
+  const int it = blockIdx.x, tid = threadIdx.x;
   for (int k = 0; k < 3; k++) {
     const int r = 3 * it + k;
-    for (int i = tid; i < 2048; i += kUniThr) L[k * 2048 + i] = r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
+    for (int i = tid; i < 2048; i += kHsThreads)
+      keys[k][i] = r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
   }
   __syncthreads();
-  if (tid < 3) {
-    int lo = 0, hi = ld;
-    while (lo < hi) {
-      const int mid = (lo + hi) >> 1;
-      if (L[tid * 2048 + mid] >= 0) lo = mid + 1;
-      else hi = mid;
-    }
-    sc[32 + tid] = lo;
+  const int row = tid / kHsTiles, t = tid % kHsTiles;
+  const int* src = keys[row] + t * kHsTile;
+  if (src[0] < 0) {
+    if (t == 0) nt[row] = 0;
+  } else if (t + 1 == kHsTiles || src[kHsTile] < 0) {
+    nt[row] = t + 1;
   }
   __syncthreads();
-  const int n0 = sc[32], n1 = sc[33], n2 = sc[34], N = n0 + n1 + n2;
-  for (int k = 0; k < 3; k++) {
-    const int nk = k == 0 ? n0 : k == 1 ? n1 : n2;
-    for (int i = tid; i < nk; i += kUniThr) {
-      const int x = L[k * 2048 + i];
-      int pos = i;
-      for (int j = 0; j < 3; j++) {
-        if (j == k) continue;
-        const int* Lj = L + j * 2048;
-        int lo = 0, hi = j == 0 ? n0 : j == 1 ? n1 : n2;
-        while (lo < hi) {
-          const int mid = (lo + hi) >> 1;
-          if (j < k ? Lj[mid] <= x : Lj[mid] < x) lo = mid + 1;
-          else hi = mid;
-        }
-        pos += lo;
-      }
-      mv[pos] = x | int(1u << (29 + k));
-    }
-  }
-  __syncthreads();
-  const int E = (N + kUniThr - 1) / kUniThr, a0 = min(N, tid * E), a1 = min(N, a0 + E);
-  int c = 0;
-  for (int i = a0; i < a1; i++) c += i == 0 || (mv[i] & kUniPos) != (mv[i - 1] & kUniPos);
-  int x = c;  // inclusive warp scan, then the warps' totals
+  int* out = packed + (size_t)it * kUniRec;
+  if (tid == 0) out[kUniLd] = (nt[0] + nt[1] + nt[2]) * kHsTile;
+  for (int i = tid; i < kUniLd; i += kHsThreads) {
+    const int k = i / 2048, j = (i % 2048) / kHsTile;
+    if (j >= nt[k]) continue;
+    int dst = 0;
 #pragma unroll
-  for (int d = 1; d < 32; d <<= 1) {
-    const int y = __shfl_up_sync(0xffffffffu, x, d);
-    if (lane >= d) x += y;
+    for (int h = 0; h < 3; h++) dst += min(nt[h], j + (h < k));
+    const int pos = keys[k][i % 2048];
+    // hs_ptr fetches even masked keys. Pad with a valid position and no owner bits.
+    out[dst * kHsTile + i % kHsTile] = pos < 0 ? keys[k][j * kHsTile] : pos | int(1u << (29 + k));
   }
-  if (lane == 31) sc[warp] = x;
-  __syncthreads();
-  if (warp == 0) {
-    int w = lane < kUniThr / 32 ? sc[lane] : 0;
-#pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-      const int y = __shfl_up_sync(0xffffffffu, w, d);
-      if (lane >= d) w += y;
-    }
-    if (lane < kUniThr / 32) sc[lane] = w;
-  }
-  __syncthreads();
-  int off = x - c + (warp ? sc[warp - 1] : 0);
-  int* out = uni + (size_t)it * kUniRec;
-  for (int i = a0; i < a1; i++) {
-    const int v = mv[i] & kUniPos;
-    if (i > 0 && (mv[i - 1] & kUniPos) == v) continue;
-    unsigned msk = unsigned(mv[i]) & ~unsigned(kUniPos);
-    if (i + 1 < N && (mv[i + 1] & kUniPos) == v) msk |= unsigned(mv[i + 1]) & ~unsigned(kUniPos);
-    if (i + 2 < N && (mv[i + 2] & kUniPos) == v) msk |= unsigned(mv[i + 2]) & ~unsigned(kUniPos);
-    out[off++] = int(unsigned(v) | msk);
-  }
-  if (tid == kUniThr - 1) out[kUniLd] = sc[kUniThr / 32 - 1];
 }
 size_t attn_core_hs_ws(int M) { return (size_t)cdiv(M, 3) * kUniRec * 4; }
 void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
@@ -1606,12 +1562,7 @@ void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int*
   if (M <= 0) return;
   if (h0 + kNH > H || !list || ld <= 0 || ld > 2048 || !krow || c.ring || c.split != 2)
     qlog::fail("attn", "core_hs: heads %d of %d, list width %d, ring %d split %d", h0, H, ld, c.ring, c.split);
-  static bool attr = false;
-  if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_union, cudaFuncAttributeMaxDynamicSharedMemorySize, kUniSmem));
-    attr = true;
-  }
-  k_union<<<cdiv(M, 3), kUniThr, kUniSmem, s>>>(list, ld, M, ws);
+  k_hs_tiles<<<cdiv(M, 3), kHsThreads, 0, s>>>(list, ld, M, ws);
   CoreP P;
   P.q = q576, P.H = H, P.h0 = h0, P.nhs = 1, P.sink = sink, P.list = ws, P.ld = kUniLd, P.nch = 1;
   P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = nullptr, P.part = nullptr, P.M = M;

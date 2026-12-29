@@ -138,7 +138,7 @@ void Engine::build_program() {
     return !hs_on_ && is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) &&
            !(!taps_.empty() && c.layer == dbg_layer);
   };
-  // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
+  // P4803: a lane's tile records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
   auto hs_lane_off = [](const PCtx& c) { return size_t(c.r0 / 3 + std::max(c.lane, 0)) * (attn_core_hs_ws(3) / 4); };
   auto yq = [this](const PCtx& c, int h) { return reinterpret_cast<uint8_t*>(y_) + size_t(c.r0) * h * kVDim; };
   auto yqs = [this](const PCtx& c, int h) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TP2 regression for the P4803 peer gather and the P2041 short-lane guard.
+"""TP2 regression for P4803 peer gathers, query grouping and the P2041 short-lane guard.
 
 Run from engine/tests in a patched checkout. Keep the same prefill path for
 the prefix, even when forcing eager execution of the final chunk.
@@ -25,16 +25,20 @@ def check(engine, trace, rank):
     def report(label, msg):
         print(f"[hs] rank {rank} {label} {msg}", flush=True)
 
-    def logits(start, n, rows, *, force_eager=False):
+    def logits(start, n, rows, *, force_eager=False, change_after=None):
         engine.reset(0)
         if start:
             engine.fill(iface.PROMPT, ids[:start], list(range(start)), [0], [0, start], [ids[start]])
         end = start + n
+        chunk = ids[start:end]
+        if change_after is not None:
+            assert max(rows) <= change_after
+            chunk[change_after + 1:] = [token + 1 for token in chunk[change_after + 1:]]
         trace.seek(0, os.SEEK_END)
         if force_eager:
             engine.patch("pf_lanes", False)
         try:
-            result = engine.step(iface.LAST, ids[start:end], list(range(start, end)), [0], [0, n], False, rows).cpu()
+            result = engine.step(iface.LAST, chunk, list(range(start, end)), [0], [0, n], False, rows).cpu()
         finally:
             if force_eager:
                 engine.patch("pf_lanes", True)
@@ -68,14 +72,22 @@ def check(engine, trace, rank):
     for i, n in enumerate(sizes, 1):
         compare(f"dense M={n}", logits(1024, n, [0, n - 1]), dense[[0, i]])
 
-    # Sparse attention tiles the union of three lists at a time. Changing a query's
-    # neighbors can change BF16 rounding. Compare complete triples in the first
-    # 1024-row lane and check each actual last row against a same-shape replay.
+    # The split at 512 regroups sparse queries, including rows 639 and 1022.
+    # Truncating at 65 and 640 also changes the neighbors in the final triple.
+    sample = [0, 64, 510, 511, 512, 513, 639, 1022, 1023]
+    ref = logits(8192, 1024, sample)
+    compare("regrouped M=1024", logits(8192, 1024, sample, force_eager=True), ref)
+    for last in (64, 639):
+        changed = logits(8192, 1024, [last], change_after=last)
+        compare(f"changed suffix after row {last}", changed, ref[[sample.index(last)]])
+
+    # Keep the complete-triple control and same-shape replay as independent checks.
     ends = [n - n % 3 - 1 for n in sizes]
     sparse = logits(8192, 2048, [0] + ends)
     for i, (n, last) in enumerate(zip(sizes, ends), 1):
         rows = sorted({0, last, n - 1})
         got = logits(8192, n, rows)
+        compare(f"sparse M={n} first and last vs M=1024", got[[0, -1]], ref[[0, sample.index(n - 1)]])
         compare(f"sparse M={n} rows=0,{last}", got[:2], sparse[[0, i]])
         # A position-split step overwrites recv_ with unrelated partials before reuse.
         logits(1, 256, [255])
@@ -86,14 +98,6 @@ def check(engine, trace, rank):
     rows = [0, 64, 639, 767, 768, 1022, 1535]
     ref = logits(8192, 1536, rows)
     compare("aligned M=1536", logits(8192, 1536, rows, force_eager=True), ref)
-
-    # Show the original discrepancy per row. The two lanes at M=1024 split
-    # a triple at 512. Only the first two sampled rows retain their grouping.
-    rows = [0, 64, 639, 1022]
-    ref = logits(8192, 1024, rows)
-    got = logits(8192, 1024, rows, force_eager=True)
-    compare("M=1024 rows=0,64", got[:2], ref[:2])
-    report("M=1024 regrouped rows=639,1022", f"diagnostic max_abs={(got[2:] - ref[2:]).abs().amax(1).tolist()}")
 
     # M=1025 gives lanes of 512, 512, 1. P2041 must never merge partials after attn_core_hs.
     for start in (0, 8192):
