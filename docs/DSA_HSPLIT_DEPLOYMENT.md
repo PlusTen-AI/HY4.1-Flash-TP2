@@ -1,10 +1,10 @@
 # P4803 combined fix — deployment and hardware validation (2026-12-29)
 
-**Both GB10 ranks passed the [revised regression](#revised-hardware-regression) on 2.0.10.** The revision changes the test only. The server is back on the same ablit weights and default patches. A separate sensitivity to sparse query grouping remains reproducible.
+The first deployment fixed the peer gather and short-lane merge. See [the tile implementation](DSA_HSPLIT_LOGIT_OPTIONS.md#gb10-kernel-measurements) and [the latest two-rank test](#independent-tiles-and-identical-tile-sharing) for the subsequent kernel change.
 
 Deployed the improved combined patch from `patches/alternative-hy41-dsa_hsplit-gather-and-merge.patch` (the fix recommended in `docs/DSA_HSPLIT_REVIEW.md`) to the live server checkout at `72df92d` (engine 2.0.10).
 
-## Deployment
+## Original gather and merge deployment
 
 - `git apply` applied cleanly on head; `./start.sh restart --ablit` copied the tree to the worker and rebuilt the engine on both nodes (build 15 s).
 - Server started with **default patches** (`./start.sh restart --ablit`, no `--set`): startup line includes `P4803 dsa_hsplit`, model `/models/Hy4.1-flash-INT4-ablit`, `/health` 200, 8 slots, context 1,048,576. The runtime workaround `--set patches.dsa_hsplit=false` is no longer needed.
@@ -65,13 +65,13 @@ eager M=65/640/1023, hs-on vs hs-off (same M): maxdiff 1.27-1.33, meandiff 0.15-
 
 Turning off P4803 changed the attention implementation. That comparison alone could not explain why two runs with P4803 **on** differed. The first test assumed that matching the causal prefix kept the arithmetic identical.
 
-Within each lane, [`k_union`](../engine/src/kernels/attn/attn.cu#L1488) merges the sparse key lists of three consecutive queries. [The attention kernel](../engine/src/kernels/attn/p2043_core_pfr.cuh#L112) takes 16 keys at a time from that union. It masks other queries' keys, but those keys can still move the current query's keys across tile boundaries. This can change [the softmax scaling and BF16 rounding](../engine/src/kernels/attn/p2043_core_pfr.cuh#L339).
+In the original kernel, `k_union` merged three consecutive queries' sparse key lists inside each lane. The attention kernel took 16 keys at a time from that union. Masked keys could still move the current query's keys across tile boundaries, changing [softmax scaling and BF16 rounding](../engine/src/kernels/attn/p2043_core_pfr.cuh#L339).
 
 At M=65 and 640 the last groups contain two and one queries respectively. Extending the chunk can complete those groups. Also, the old M=1024 reference split at 512, shifting the groups for the second lane, including row 1022. The revised test keeps the prefix computation fixed and varies scheduling only for the final chunk.
 
 ## Revised hardware regression
 
-On 2026-12-29 at 17:08 UTC the pair ran the [test](../engine/tests/check_dsa_hsplit.py) from the [combined patch](../patches/alternative-hy41-dsa_hsplit-gather-and-merge.patch). Both ranks passed at 17:09:46 UTC. See [rank 0](../evidence/hs-regression-rank0-20261229-170825.log) and [rank 1](../evidence/hs-regression-rank1-20261229-170825.log).
+On 2026-12-29 at 17:08 UTC the pair ran the test from the [combined patch](../patches/alternative-hy41-dsa_hsplit-gather-and-merge.patch). Both ranks passed at 17:09:46 UTC. See [rank 0](../evidence/hs-regression-rank0-20261229-170825.log) and [rank 1](../evidence/hs-regression-rank1-20261229-170825.log).
 
 | Check on each rank | Result |
 |---|---|
@@ -85,11 +85,11 @@ On 2026-12-29 at 17:08 UTC the pair ran the [test](../engine/tests/check_dsa_hsp
 
 The trace counts `X` calls of the peer KV payload size, `(start / 2) × 576 × 2` bytes per rank, only after the prefix. Each checked shape has a distinct peer payload size from its other gathers. All sampled logits must be finite. The test uses exact comparisons with no tolerance and reports the two regrouped rows separately. A same-shape replay checks repeatability after buffer reuse. It cannot establish that regrouping preserves logits.
 
-**Open issue.** The M=1024 differences with P4803 enabled on both paths conflict with the chunk-invariance expectation in [design.md](../docs/design.md#L22) and [pf_rule.py](../engine/tests/pf_rule.py#L3). This run covers the gather and merge fixes. It does not settle the significance of the remaining differences for model quality or run the full `gate.py --pf` reference comparison.
+**Issue observed at 17:08 UTC.** The M=1024 differences with P4803 enabled on both paths conflict with the chunk-invariance expectation in [design.md](../docs/design.md#L22) and [pf_rule.py](../engine/tests/pf_rule.py#L3). This run covers the gather and merge fixes. It does not settle the significance of the remaining differences for model quality or run the full `gate.py --pf` reference comparison.
 
-## Reproduction
+## Reproduction of the 17:08 run
 
-On a fresh checkout apply the combined patch once. On a checkout with the earlier combined patch, replace only `engine/tests/check_dsa_hsplit.py` with [this copy](../engine/tests/check_dsa_hsplit.py) (Git blob `455276047cc067b663408328e732fcede886c186`). The pair needs both GPUs free. From the head checkout with this host's ablit model and table, the test command was
+Commit `5edd3d6` contains the original gather and merge patch with the test blob `4552760`. The pair needs both GPUs free. The head ran
 
 ```sh
 python3 server/control.py pair hsreg4552760 --ablit --timeout 240 -- \
@@ -98,8 +98,42 @@ python3 server/control.py pair hsreg4552760 --ablit --timeout 240 -- \
   --table /work/results/tables/Hy4.1-flash-INT4-ablit.tsv
 ```
 
-## Final server state
+## Service after the 17:08 run
 
 After the test, `./start.sh start --ablit` restored `hy41-tp2-plus` on both nodes. The head started at 17:09:52 UTC. Both containers had zero restarts. Both checkouts matched the patch's three C++ files and test. The head served `home-spark1` with P4803 enabled and returned HTTP 200 on `/health`. For future restarts use `./start.sh restart --ablit`.
 
 [Post-restart probes](../evidence/hs-regression-probes-20261229-171056.txt) used a fresh nonce, `/tokenize` to hit exact lengths, greedy sampling and high reasoning effort. Three responses hit the initial 128-token limit. With a 512-token budget all four fresh requests returned exactly `OK` and stopped normally at prompt lengths 8,258, 8,833, 9,216 and 9,218 (tail M=65, 640, 1023 and 1025). All eight server log entries showed `reused 0`.
+
+## Independent tiles and identical-tile sharing
+
+At 18:22 UTC the two GB10s tested commit `31fdbe0` on top of `bf425cc` and the existing gather and merge fix. The [kernel results](DSA_HSPLIT_LOGIT_OPTIONS.md#gb10-kernel-measurements) compare the three implementations. Use the branch directly. The archived patch in `patches/` stops at the earlier test revision.
+
+With both GPUs free, the head ran
+
+```sh
+python3 server/control.py pair tiles31fdbe0 --ablit --timeout 330 -- \
+  python3 -u engine/tests/check_dsa_hsplit.py \
+  --model /models/Hy4.1-flash-INT4-ablit \
+  --table /work/results/tables/Hy4.1-flash-INT4-ablit.tsv
+```
+
+[Both ranks passed](../evidence/hs-tiles-tp2-20261229-182258.log) at 18:24:40 UTC. Each rank passed 18 bitwise comparisons and observed all 12 peer gathers on all 11 eligible eager calls. At an 8,192-token prefix the M=1024 eager and two-lane outputs matched exactly at rows 0, 64, 510, 511, 512, 513, 639, 1022 and 1023. The maximum differences on rows 639 and 1022 fell from 1.162668 and 0.786069 to zero.
+
+The original first and last rows of M=65, 640 and 1023 matched M=1024 exactly. Changing all subsequent token IDs left the logit vectors at rows 64 and 639 unchanged. The tests also retained the dense and complete-group controls, the buffer reuse checks, M=1536 and the P2041 one-row lane at both starts.
+
+The ablit reference dumps and noise-floor files were absent from the test environment. The full `gate.py --pf both` reference quality check remains unrun. Exact repeatability within P4803 does not establish model-wide KL divergence, top-1 agreement or negative log likelihood.
+
+## Service on the optimized kernel
+
+The service restarted with `./start.sh start --ablit` and became ready at 18:25:30 UTC. Both nodes ran the same kernel and TP2 test sources from `31fdbe0`. The `home-spark1` endpoint kept the existing model, default patches including P4803, eight slots and 8,192-row chunks. Health returned HTTP 200.
+
+[Request measurements](../evidence/hs-tiles-api-20261229.log) used identical prompt text before and after, distinct cache salts for cold requests, greedy sampling and no thinking. Each build returned exactly `OK` on eight cold requests and three immediate repeats. Repeats at 8,833, 9,216 and 9,218 tokens restored all but one prompt token via checkpoint. Each matched its corresponding cold answer and the returned log probabilities for the generated tokens.
+
+| Prompt tokens | Cold runs per build | Median before | Median after | Change |
+|---:|---:|---:|---:|---:|
+| 8,258 | 3 | 2.0484 s | 2.2489 s | +9.8% |
+| 9,216 | 3 | 2.1355 s | 2.3822 s | +11.6% |
+
+These short probes measure end-to-end loopback request latency, including two output tokens. The optimized kernel restores consistent results in the tested cases and recovers some of the independent version's cost. Cold requests remained slower than with the original grouping. The sample is too small to estimate throughput under load.
+
+Four additional cold prompts with high reasoning effort and a 512-token limit returned exactly `OK` at 8,258, 8,833, 9,216 and 9,218 tokens. All stopped normally with zero cached prompt tokens.

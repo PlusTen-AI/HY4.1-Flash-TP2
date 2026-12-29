@@ -1,5 +1,7 @@
 # P4803 fix review
 
+This review covers the earlier gather and merge patch. The branch also implements [query-independent tiles](DSA_HSPLIT_LOGIT_OPTIONS.md#gb10-kernel-measurements) and [strict TP2 comparisons](DSA_HSPLIT_DEPLOYMENT.md#independent-tiles-and-identical-tile-sharing). The archived patches predate the tile changes.
+
 The [one-line deletion](../patches/0001-hy41-dsa_hsplit-eager-dsa-ctx-gather.patch) restores the missing eager gather. I recommend the [combined patch](../patches/alternative-hy41-dsa_hsplit-gather-and-merge.patch) for 2.0.10 and 2.0.11. Apply it directly to an unmodified checkout. The two patches overlap.
 
 ## What the deletion misses
@@ -20,6 +22,6 @@ The [43-case table](../evidence/dsa_hsplit_dispatch.tsv) records host dispatch. 
 | Invalid partial merge | 7 | 7 | 0 |
 | Extra prefetch points at dsa.ctx | 0 | 6 | 0 |
 
-Both versions passed patch application checks and host C++ syntax checks with stub headers. The [revised test](../engine/tests/check_dsa_hsplit.py) detected simulated missing gathers, incorrect merges, sparse logit changes and nonfinite outputs. On two GB10s running 2.0.10, both ranks passed all 13 bitwise checks and observed 12 peer gathers on each of 11 eligible eager calls. Only patch application was rechecked on 2.0.11 in this round.
+Both versions passed patch application checks and host C++ syntax checks with stub headers. The 17:08 test (blob `4552760`) detected simulated missing gathers, incorrect merges, sparse logit changes and nonfinite outputs. On two GB10s running 2.0.10, both ranks passed all 13 bitwise checks and observed 12 peer gathers on each of 11 eligible eager calls. Only patch application was rechecked on 2.0.11 in this round.
 
-The first test assumed that enabling P4803 on both paths kept the summation order fixed. Lane boundaries can change the three-query groups used to tile sparse attention. The revised test compares exact results with matching groups and reports the remaining discrepancies separately. See the [hardware results and command](DSA_HSPLIT_DEPLOYMENT.md#revised-hardware-regression).
+The first test assumed that enabling P4803 on both paths kept the summation order fixed. Lane boundaries can change the three-query groups used to tile sparse attention. The 17:08 test compared exact results with matching groups and reported the remaining discrepancies separately. See the [hardware results and command](DSA_HSPLIT_DEPLOYMENT.md#revised-hardware-regression).

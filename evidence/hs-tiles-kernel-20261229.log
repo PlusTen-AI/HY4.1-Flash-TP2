@@ -1,0 +1,68 @@
+[before]
+[attn_pf] hs @0: max |Δ| / max |o| — hs vs split 1.62e-03 · vs fp32 (96 rows): hs 4.26e-03, split 4.37e-03
+[attn_pf] hs @0 rank 0 ms: split core + merge2 11.950 · hs core 9.259 (-22.5 %)
+[attn_pf] hs @8K: max |Δ| / max |o| — hs vs split 2.21e-03 · vs fp32 (96 rows): hs 3.73e-03, split 4.22e-03
+[attn_pf] hs @8K rank 0 ms: split core + merge2 13.017 · hs core 11.165 (-14.2 %)
+[attn_pf] hs grouping rank=0 sp=0 exact_p=0 bitwise=False max_abs=0.00390625
+[attn_pf] hs grouping rank=1 sp=0 exact_p=0 bitwise=False max_abs=0.0078125
+[attn_pf] hs grouping rank=0 sp=0 exact_p=1 bitwise=False max_abs=0.000244141
+[attn_pf] hs grouping rank=1 sp=0 exact_p=1 bitwise=False max_abs=0.000488281
+[attn_pf] hs grouping rank=0 sp=1 exact_p=0 bitwise=False max_abs=0.00390625
+[attn_pf] hs grouping rank=1 sp=1 exact_p=0 bitwise=False max_abs=0.0078125
+[attn_pf] hs grouping rank=0 sp=1 exact_p=1 bitwise=False max_abs=0.000244141
+[attn_pf] hs grouping rank=1 sp=1 exact_p=1 bitwise=False max_abs=0.000488281
+[attn_pf] hs FAIL: hs grouping rank=0 sp=0 exact_p=0, hs grouping rank=1 sp=0 exact_p=0, hs grouping rank=0 sp=0 exact_p=1, hs grouping rank=1 sp=0 exact_p=1, hs grouping rank=0 sp=1 exact_p=0, hs grouping rank=1 sp=1 exact_p=0, hs grouping rank=0 sp=1 exact_p=1, hs grouping rank=1 sp=1 exact_p=1
+[ref1]
+bf16 0 0 7aaf02ad249cb64e33afa08cf2d41b752afa5a9999912283f2c7a379db30edb1
+bf16 0 1 981e173170035709b79b1aa93ef640e50aa1dad179529dab66bfab45f08b96dc
+packed entries 0 14696448
+[attn_pf] hs @0: max |Δ| / max |o| — hs vs split 1.62e-03 · vs fp32 (96 rows): hs 4.26e-03, split 4.37e-03
+[attn_pf] hs @0 rank 0 ms: split core + merge2 11.654 · hs core 26.922 (+131.0 %)
+bf16 8192 0 16815b81e35e0929720569f669b3f8117afbf097da1ef9725073c32642c25eaf
+bf16 8192 1 bc2f6c607e0644b1583f74591380e1d189f47ef646c562bdc7b8ebbc70d28c4d
+packed entries 8192 16777216
+[attn_pf] hs @8K: max |Δ| / max |o| — hs vs split 2.21e-03 · vs fp32 (96 rows): hs 3.94e-03, split 4.22e-03
+[attn_pf] hs @8K rank 0 ms: split core + merge2 12.414 · hs core 31.539 (+154.1 %)
+[attn_pf] hs grouping rank=0 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs ok
+[shared2]
+bf16 0 0 7aaf02ad249cb64e33afa08cf2d41b752afa5a9999912283f2c7a379db30edb1
+bf16 0 1 981e173170035709b79b1aa93ef640e50aa1dad179529dab66bfab45f08b96dc
+packed entries 0 11828464
+[attn_pf] hs @0: max |Δ| / max |o| — hs vs split 1.62e-03 · vs fp32 (96 rows): hs 4.26e-03, split 4.37e-03
+[attn_pf] hs @0 rank 0 ms: split core + merge2 11.671 · hs core 19.405 (+66.3 %)
+bf16 8192 0 16815b81e35e0929720569f669b3f8117afbf097da1ef9725073c32642c25eaf
+bf16 8192 1 bc2f6c607e0644b1583f74591380e1d189f47ef646c562bdc7b8ebbc70d28c4d
+packed entries 8192 14974544
+[attn_pf] hs @8K: max |Δ| / max |o| — hs vs split 2.21e-03 · vs fp32 (96 rows): hs 3.94e-03, split 4.22e-03
+[attn_pf] hs @8K rank 0 ms: split core + merge2 12.501 · hs core 25.643 (+105.1 %)
+[attn_pf] hs grouping rank=0 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs ok
+[final]
+[attn_pf] hs @0: max |Δ| / max |o| — hs vs split 1.62e-03 · vs fp32 (96 rows): hs 4.26e-03, split 4.37e-03
+[attn_pf] hs @0 rank 0 ms: split core + merge2 11.830 · hs core 19.613 (+65.8 %)
+[attn_pf] hs @8K: max |Δ| / max |o| — hs vs split 2.21e-03 · vs fp32 (96 rows): hs 3.94e-03, split 4.22e-03
+[attn_pf] hs @8K rank 0 ms: split core + merge2 12.846 · hs core 25.522 (+98.7 %)
+[attn_pf] hs grouping rank=0 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=0 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=0 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=0 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs grouping rank=1 sp=1 exact_p=1 bitwise=True max_abs=0
+[attn_pf] hs ok

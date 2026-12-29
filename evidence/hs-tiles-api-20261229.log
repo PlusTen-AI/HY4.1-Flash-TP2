@@ -1,0 +1,53 @@
+[before 5edd3d6]
+2026-12-29T18:21:51.642796+00:00 home-spark1 greedy, no thinking, max_tokens=16, alternating lengths, fresh cold cache_salt
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.0409
+cold prompt=8833 cached=0 content='OK' finish=stop tokens=2 elapsed=2.3377
+repeat prompt=8833 cached=8832 content='OK' finish=stop tokens=2 elapsed=0.0846
+same answer True same logprobs True
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.1234
+repeat prompt=9216 cached=9215 content='OK' finish=stop tokens=2 elapsed=0.0875
+same answer True same logprobs True
+cold prompt=9218 cached=0 content='OK' finish=stop tokens=2 elapsed=2.1851
+repeat prompt=9218 cached=9217 content='OK' finish=stop tokens=2 elapsed=0.0867
+same answer True same logprobs True
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.0484
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.1366
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.0546
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.1355
+[after 31fdbe0]
+2026-12-29T18:25:32.057456+00:00 home-spark1 greedy, no thinking, max_tokens=16, alternating lengths, fresh cold cache_salt
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.2090
+cold prompt=8833 cached=0 content='OK' finish=stop tokens=2 elapsed=2.5403
+repeat prompt=8833 cached=8832 content='OK' finish=stop tokens=2 elapsed=0.0821
+same answer True same logprobs True
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.2880
+repeat prompt=9216 cached=9215 content='OK' finish=stop tokens=2 elapsed=0.0860
+same answer True same logprobs True
+cold prompt=9218 cached=0 content='OK' finish=stop tokens=2 elapsed=2.3471
+repeat prompt=9218 cached=9217 content='OK' finish=stop tokens=2 elapsed=0.0841
+same answer True same logprobs True
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.2489
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.3918
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=2 elapsed=2.2834
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=2 elapsed=2.3822
+2026-12-29T18:25:57.855107+00:00 home-spark1 greedy, high reasoning, max_tokens=512, alternating lengths, fresh cold cache_salt
+cold prompt=8258 cached=0 content='OK' finish=stop tokens=123 elapsed=4.2253
+cold prompt=8833 cached=0 content='OK' finish=stop tokens=105 elapsed=4.2965
+cold prompt=9216 cached=0 content='OK' finish=stop tokens=108 elapsed=4.0644
+cold prompt=9218 cached=0 content='OK' finish=stop tokens=102 elapsed=4.0172
+[after 31fdbe0 request lines]
+[req] #1 chat · prompt 8,258 (reused 0) · first token 2.17 s · output 2 · 29.7 tok/s · stop
+[req] #2 chat · prompt 8,833 (reused 0) · first token 2.50 s · output 2 · 30.0 tok/s · stop
+[req] #3 chat · prompt 8,833 (reused 8,832 via checkpoint) · first token 0.04 s · output 2 · 31.1 tok/s · stop
+[req] #4 chat · prompt 9,216 (reused 0) · first token 2.24 s · output 2 · 29.5 tok/s · stop
+[req] #5 chat · prompt 9,216 (reused 9,215 via checkpoint) · first token 0.04 s · output 2 · 30.6 tok/s · stop
+[req] #6 chat · prompt 9,218 (reused 0) · first token 2.30 s · output 2 · 29.4 tok/s · stop
+[req] #7 chat · prompt 9,218 (reused 9,217 via checkpoint) · first token 0.04 s · output 2 · 30.7 tok/s · stop
+[req] #8 chat · prompt 8,258 (reused 0) · first token 2.20 s · output 2 · 27.1 tok/s · stop
+[req] #9 chat · prompt 9,216 (reused 0) · first token 2.34 s · output 2 · 28.8 tok/s · stop
+[req] #10 chat · prompt 8,258 (reused 0) · first token 2.23 s · output 2 · 27.0 tok/s · stop
+[req] #11 chat · prompt 9,216 (reused 0) · first token 2.33 s · output 2 · 27.6 tok/s · stop
+[req] #12 chat · prompt 8,258 (reused 0) · first token 2.09 s · output 123 · 58.5 tok/s · stop
+[req] #13 chat · prompt 8,833 (reused 0) · first token 2.40 s · output 105 · 55.2 tok/s · stop
+[req] #14 chat · prompt 9,216 (reused 0) · first token 2.20 s · output 108 · 57.8 tok/s · stop
+[req] #15 chat · prompt 9,218 (reused 0) · first token 2.26 s · output 102 · 57.9 tok/s · stop

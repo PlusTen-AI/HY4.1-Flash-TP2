@@ -1,14 +1,29 @@
 # Making P4803 prefill independent of query grouping
 
-**Recommendation.** Keep the deployed gather and merge guards. Give each query a fixed sequence of 16-key tiles from its own sorted list. Start with a simple implementation as a reference, then recover sharing where it preserves each query's tile boundaries and order.
+**Implemented in two commits.** `bf425cc` gives each query its own 16-key tiles. `31fdbe0` shares loads across queries whose tiles match exactly. Both retain the gather and merge guards. See [kernel measurements](#gb10-kernel-measurements) and [the deployment record](DSA_HSPLIT_DEPLOYMENT.md).
 
 ## What to isolate first
 
 The [GB10 run](DSA_HSPLIT_DEPLOYMENT.md#revised-hardware-regression) kept P4803 on. At M=1024, the eager and 512/512 schedules agreed on rows 0 and 64. Maximum absolute logit differences were 1.162668 on row 639 and 0.786069 on row 1022. At M=1536, 768/768 preserved the triples and all sampled rows matched. These are observations on one input. They do not establish the effect on predicted tokens.
 
-[`k_union`](../engine/src/kernels/attn/attn.cu#L1488) sorts a triple's combined keys before [the kernel](../engine/src/kernels/attn/p2043_core_pfr.cuh#L112) cuts them into tiles. A masked key can move another key across a tile boundary. Each tile has its own [softmax reference and BF16 rounding](../engine/src/kernels/attn/p2043_core_pfr.cuh#L339). For example, 16 consecutive selected keys fit in one tile. Four extra keys from a neighbor inserted before them split the same 16 keys into 12 and 4. Masking preserves which keys contribute, but the reduction can change.
+In `5edd3d6`, `k_union` sorted a triple's combined keys before the kernel cut them into tiles. A masked key can move another key across a tile boundary. Each tile has its own [softmax reference and BF16 rounding](../engine/src/kernels/attn/p2043_core_pfr.cuh#L339). For example, 16 consecutive selected keys fit in one tile. Four extra keys from a neighbor inserted before them split the same 16 keys into 12 and 4. Masking preserves which keys contribute, but the reduction can change.
 
-First extend [`test_attn_pf.py --hs`](../engine/tests/test_attn_pf.py#L179) on a development GPU. Use [`m.core_hs`](../engine/tests/bind/latent.cpp#L130) to compare a query alone (M=1 at the kernel entry) with that query in each slot of a triple. Keep its Q, list, row metadata, sink, KV and peer data identical. Keep the original chunk's `krow` base and `kp0`. Change only the neighboring lists, including an insertion that moves a high-scoring key across a tile boundary. Compare the BF16 attention output directly on both rank views. This isolates the mechanism from scheduling, model weights and later layers. If it does not reproduce, check the first differing layer's selected keys and inputs before pursuing a kernel change.
+[`test_attn_pf.py --hs`](../engine/tests/test_attn_pf.py#L179) compares a query alone with the same query in each slot of a triple and in a pair. It holds Q, list, row metadata, sink, KV, peer data and chunk base fixed. Inserting four masked keys moves a high-scoring key across a tile boundary in the old implementation. This isolates the mechanism from scheduling, model weights and later layers.
+
+## GB10 kernel measurements
+
+[`k_hs_tiles`](../engine/src/kernels/attn/attn.cu#L1488) merges by first position, breaking ties by row. First positions strictly increase within a row. This gives at most one candidate per other row. Checking all remaining entries, including padding, handles identical first positions with different interiors or lengths. Each matching tile's earliest owner emits it once. The [consumer](../engine/src/kernels/attn/p2043_core_pfr.cuh#L215) uses one validity mask for those owners.
+
+On one GB10 the old kernel failed every grouping comparison (both rank views × P2049 on/off × exact P on/off). Both new versions passed all eight with zero difference. The optimized test also checks the number of distinct tiles and reconstructs each query's list, including shifted matches, partial tiles and the 6,144-entry maximum.
+
+| Prefix | Original | Independent | Shared | Shared vs independent | Producer tiles, independent → shared |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 9.259 ms | 26.922 ms | 19.405 ms | −27.9% | 918,528 → 739,279 |
+| 8,192 | 11.165 ms | 31.539 ms | 25.643 ms | −18.7% | 1,048,576 → 935,909 |
+
+[Kernel log](../evidence/hs-tiles-kernel-20261229.log) from `python3 engine/tests/test_attn_pf.py --hs` on 8,192 synthetic queries. Medians cover one rank's head-split core with the packer, using 9 rounds for the original and 15 for each new version. Runs were separate, with an idle server resident. The original was faster but changed results with grouping. The FP32 reference check passed on 96 sampled rows per prefix.
+
+The `ref1` and `shared2` runs also recorded SHA-256 of the contiguous BF16 output bytes per rank view and the sum of padded record lengths before timing. The four pairs of digests matched across all output rows. The synthetic generator advances between prefixes in this test, unlike the separate CPU estimate below. The `final` run used the checked-in test without the extra logging.
 
 ## Implementation choices
 

@@ -1,0 +1,60 @@
+[hs] rank 0 start=1024 M=65 eager peer gathers=12/12
+[hs] rank 0 dense M=65 bitwise=True max_abs=0
+[hs] rank 0 start=1024 M=640 eager peer gathers=12/12
+[hs] rank 0 dense M=640 bitwise=True max_abs=0
+[hs] rank 0 start=1024 M=1023 eager peer gathers=12/12
+[hs] rank 0 dense M=1023 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=1024 eager peer gathers=12/12
+[hs] rank 0 regrouped M=1024 bitwise=True max_abs=0
+[hs] rank 0 changed suffix after row 64 bitwise=True max_abs=0
+[hs] rank 0 changed suffix after row 639 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=65 eager peer gathers=12/12
+[hs] rank 0 sparse M=65 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 0 sparse M=65 rows=0,62 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=65 eager peer gathers=12/12
+[hs] rank 0 sparse M=65 replay through row 64 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=640 eager peer gathers=12/12
+[hs] rank 0 sparse M=640 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 0 sparse M=640 rows=0,638 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=640 eager peer gathers=12/12
+[hs] rank 0 sparse M=640 replay through row 639 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=1023 eager peer gathers=12/12
+[hs] rank 0 sparse M=1023 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 0 sparse M=1023 rows=0,1022 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=1023 eager peer gathers=12/12
+[hs] rank 0 sparse M=1023 replay through row 1022 bitwise=True max_abs=0
+[hs] rank 0 start=8192 M=1536 eager peer gathers=12/12
+[hs] rank 0 aligned M=1536 bitwise=True max_abs=0
+[hs] rank 0 one-row lane start=0 bitwise=True max_abs=0
+[hs] rank 0 one-row lane start=8192 bitwise=True max_abs=0
+rank 0 passed DSA eager and short-lane checks
+[hs] rank 1 start=1024 M=65 eager peer gathers=12/12
+[hs] rank 1 dense M=65 bitwise=True max_abs=0
+[hs] rank 1 start=1024 M=640 eager peer gathers=12/12
+[hs] rank 1 dense M=640 bitwise=True max_abs=0
+[hs] rank 1 start=1024 M=1023 eager peer gathers=12/12
+[hs] rank 1 dense M=1023 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=1024 eager peer gathers=12/12
+[hs] rank 1 regrouped M=1024 bitwise=True max_abs=0
+[hs] rank 1 changed suffix after row 64 bitwise=True max_abs=0
+[hs] rank 1 changed suffix after row 639 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=65 eager peer gathers=12/12
+[hs] rank 1 sparse M=65 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 1 sparse M=65 rows=0,62 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=65 eager peer gathers=12/12
+[hs] rank 1 sparse M=65 replay through row 64 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=640 eager peer gathers=12/12
+[hs] rank 1 sparse M=640 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 1 sparse M=640 rows=0,638 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=640 eager peer gathers=12/12
+[hs] rank 1 sparse M=640 replay through row 639 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=1023 eager peer gathers=12/12
+[hs] rank 1 sparse M=1023 first and last vs M=1024 bitwise=True max_abs=0
+[hs] rank 1 sparse M=1023 rows=0,1022 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=1023 eager peer gathers=12/12
+[hs] rank 1 sparse M=1023 replay through row 1022 bitwise=True max_abs=0
+[hs] rank 1 start=8192 M=1536 eager peer gathers=12/12
+[hs] rank 1 aligned M=1536 bitwise=True max_abs=0
+[hs] rank 1 one-row lane start=0 bitwise=True max_abs=0
+[hs] rank 1 one-row lane start=8192 bitwise=True max_abs=0
+rank 1 passed DSA eager and short-lane checks
