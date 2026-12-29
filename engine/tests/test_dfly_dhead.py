@@ -27,7 +27,16 @@
           two-matrix launch) == the decode kind, bitwise, at the drafter's TP2 rank shapes (q_b, gate, o, MLP gate + up,
           down, the head at 7·B rows; eh, the correction's gate + up, down, out at B rows; B 1 and 4) on random codes /
           checkpoint-like scales, and at 13 / 40 rows (two token tiles under splits; two row passes)
-  python3 engine/tests/test_dfly_dhead.py [--build] [--only lco,headq] [--time [all|dec3|chain|graph|lco]]
+  split   P3243 / P3244: q_a ‖ kv_a's row halves (own Lins, the whole's K split) == the whole's columns; q_b + W_UK
+          absorb of each 16 heads == the 32 heads' q576 (M 7 / 28)
+  mlp     P3246: dhead_mlppk == rmsnorm2_q8 + dlin_gemm2 + dhead_silu_q8 + dlin_gemm (M 7 / 28, eager and graph);
+          with lcloop also both forms' ms (graph, L2 flushed)
+  lcmid   P3240: dhead_silu_down == dhead_silu_q8 + dlin_gemm (B 1 / 4 / 13, a zero row)
+  lcfront P3241: dhead_pair_gu == rmsnorm_pair_q8 + dlin_gemm2 (B 1 / 2 / 4, zero rows)
+  lcloop  (--only lcloop) the correction loop's 7 steps as dfly.cc's P3217 path runs them (one GPU: no all-reduce, the
+          logit rows whole): each form == base bitwise and its graph ms (L2 flushed before each); --time lcsplit also
+          the base loop with each launch kind left out and eager per launch
+  python3 engine/tests/test_dfly_dhead.py [--build] [--only lco,headq,lcloop] [--time [all|dec3|chain|graph|lco]]
 --build: compile only. --time: the dec2 shapes' ms beside the decode kind's (each call after an L2 flush by a read; the
 correction's also L2-warm, as its 7 steps run back to back) and the byte floor (÷ 237.6 GB/s), summed per drafting."""
 import argparse
@@ -50,7 +59,9 @@ ap.add_argument("--time", nargs="?", const="all", default="",
                 "P3210–P3215 mode, eager) | graph (the same chain captured and replayed) | lco (P3217's tail)")
 a = ap.parse_args()
 m = ext.load("dfly_dhead", ["src/kernels/dhead/dhead.cu", "src/kernels/ihc/norm.cu", "src/kernels/misc/misc.cu",
-                            "src/kernels/attn/attn.cu", "src/model/patches.cc"], log="/tmp/build-dfly_dhead.log")
+                            "src/kernels/attn/attn.cu", "src/kernels/sample/sample.cu", "src/kernels/linear/linear.cu",
+                            "src/core/weights.cc", "src/model/patches.cc"],
+           log="/tmp/build-dfly_dhead.log")
 if a.build:
     print("[dh] built")
     sys.exit(0)
@@ -150,6 +161,148 @@ if not ONLY or "headq" in ONLY:
         r0, r1 = m.headq(a0, b0, w1, hr, w2, False), m.headq(a0, b0, w1, hr, w2, True)
         good &= all(same_bytes(u, v) for u, v in zip(r0, r1))
     ok("headq rmsnorm_head_q8 == rmsnorm + gather_rows + rmsnorm + dlin_act (M 7 / 28)", good)
+# ---- lcloop: the correction loop as dfly.cc's P3217 path runs it (one GPU: no all-reduce, Lf whole) -------------------
+LCW = None
+
+
+def lc_inputs(B, seed):
+    global LCW
+    gw_ = torch.Generator(device="cpu").manual_seed(4242)  # (the weights: their own generator — every call's inputs alike)
+    gl = torch.Generator(device="cpu").manual_seed(seed)
+
+    def mt(n, k):
+        c = torch.randint(0, 256, (n, k // 2), generator=gw_, dtype=torch.uint8)
+        sc = (torch.rand(n, k // 128, generator=gw_) * 0.01 + 0.001).bfloat16()
+        return [c.to(dev), b16(sc).to(dev)]
+    if LCW is None:  # (lcg / lcu rows 1536 × 6144, lcd 128 × 1536, out_proj whole 120832 × 128)
+        LCW = mt(1536, 6144) + mt(1536, 6144) + mt(128, 1536) + mt(120832, 128)
+        LCW.append((torch.randn(120832, 3072, generator=gw_) * 0.05).bfloat16().to(dev))  # (the embedding table)
+    zh = (torch.randn(7 * B, 3072, generator=gl)).bfloat16().to(dev)
+    lce = (torch.randn(3072, generator=gl) * 0.3 + 1).bfloat16().to(dev)
+    Lf = (torch.randn(7 * B, 120832, generator=gl) * 3).bfloat16().to(dev)
+    ssc = (torch.rand(7, generator=gl) + 0.5).bfloat16().to(dev)
+    bon = torch.randint(0, 120832, (B,), generator=gl).int().to(dev)
+    slt = torch.arange(B, dtype=torch.int32, device=dev)
+    sd = torch.randint(0, 2 ** 62, (B,), generator=gl, dtype=torch.int64).to(dev)
+    ct = torch.randint(0, 2 ** 62, (7 * B,), generator=gl, dtype=torch.int64).to(dev)
+    return zh, lce, Lf, ssc, bon, slt, sd, ct
+
+
+def lc_run(B, drawn, skip=0, iters=1, flush=False, graph=False, ev=False, seed=77, form=0):
+    zh, lce, Lf, ssc, bon, slt, sd, ct = lc_inputs(B, seed)
+    tp = torch.full((B,), 0.9 if drawn else 0.0, device=dev)
+    qsx = torch.zeros((max(B, 4) * 7, 120832), device=dev)
+    r = m.lcloop(LCW[:8], zh, LCW[8], lce, Lf, ssc, bon, slt, tp, sd, ct, qsx, skip, iters, flush, graph, ev, form)
+    return r + [qsx]
+
+
+# ---- split (P3243 / P3244) ------------------------------------------------------------------------------------------
+if not ONLY or "split" in ONLY:
+    wq = (torch.randn(1600, 3072, generator=g) * 0.02).bfloat16()
+    for M in (7, 28):
+        xx = randn(M, 3072).bfloat16().to(dev)
+        yf, y0, y1 = m.lsplit(wq.view(torch.int16), xx)
+        ok(f"split P3243 q_a ‖ kv_a halves == the whole's columns (M {M})",
+           same_bytes(yf[:, :800], y0) and same_bytes(yf[:, 800:], y1))
+    cq_, sq_ = torch.randint(0, 256, (8192, 512), generator=g, dtype=torch.uint8).to(dev), \
+        b16((torch.rand(8192, 8, generator=g) * 0.01 + 0.001).bfloat16()).to(dev)
+    ukw = (randn(32, 512, 192) * 0.05).bfloat16().to(dev)
+    for M in (7, 28):
+        q8_, qs_ = m.act(randn(M, 1024).bfloat16().to(dev))
+        qf, q0, q1 = m.qsplit(cq_, sq_, q8_, qs_, ukw)
+        ok(f"split P3244 q_b + absorb of each 16 heads == the 32 heads' (M {M})",
+           same_bytes(qf[:, :16], q0) and same_bytes(qf[:, 16:], q1))
+
+# ---- mlp (P3246) ----------------------------------------------------------------------------------------------------
+def mlp_w():
+    gm = torch.Generator(device="cpu").manual_seed(31)
+    out = []
+    for n, k in ((4608, 3072), (4608, 3072), (3072, 4608)):
+        c = torch.randint(0, 256, (n, k // 2), generator=gm, dtype=torch.uint8)
+        sc = (torch.rand(n, k // 128, generator=gm) * 0.01 + 0.001).bfloat16()
+        out.append((c.to(dev), b16(sc).to(dev)))
+    return out
+
+
+if not ONLY or "mlp" in ONLY:
+    MW = mlp_w()
+    for M in (7, 28):
+        a0, b0 = (randn(M, 3072) * 3).bfloat16().to(dev), randn(M, 3072).bfloat16().to(dev)
+        w1, w2 = (randn(3072) * 0.3 + 1).bfloat16().to(dev), (randn(3072) * 0.3 + 1).bfloat16().to(dev)
+        args = ([c for c, _ in MW], [x for _, x in MW], a0, b0, w1, w2)
+        r0 = m.mlp(*args, 0, 1, False, False)
+        r1 = m.mlp(*args, 1, 1, False, False)
+        r1g = m.mlp(*args, 1, 1, False, True)
+        ok(f"mlp P3246 dhead_mlppk == rmsnorm2_q8 + gate / up + silu_q8 + down (M {M}, eager and graph)",
+           all(same_bytes(x, y) for x, y in zip(r0[:5], r1[:5])) and all(same_bytes(x, y) for x, y in zip(r0[:5], r1g[:5])))
+        if "lcloop" in ONLY:  # (the timed round)
+            t0 = float(m.mlp(*args, 0, 30, True, True)[5])
+            t1 = float(m.mlp(*args, 1, 30, True, True)[5])
+            print(f"[dh] tmlp M {M} (graph, L2 flushed before each): base {t0:.4f} · P3246 {t1:.4f} ms", flush=True)
+
+# ---- lcmid (P3240) ---------------------------------------------------------------------------------------------------
+if not ONLY or "lcmid" in ONLY:
+    good = True
+    cd_ = torch.randint(0, 256, (128, 768), generator=g, dtype=torch.uint8).to(dev)
+    sd_ = b16((torch.rand(128, 12, generator=g) * 0.01 + 0.001).bfloat16()).to(dev)
+    for B in (1, 4, 13):
+        gg, uu = (randn(B, 1536) * 4).bfloat16(), (randn(B, 1536) * 2).bfloat16()
+        if B > 1:
+            gg[1], uu[1] = 0, 0  # (a zero row: amax 0)
+        gg, uu = gg.to(dev), uu.to(dev)
+        r0 = m.sdn(gg, uu, cd_, sd_, False, False)
+        good &= all(same_bytes(r0, m.sdn(gg, uu, cd_, sd_, True, pd)) for pd in (False, True))
+    ok("lcmid dhead_silu_down == dhead_silu_q8 + dlin_gemm (B 1 / 4 / 13, plain / PDL)", good)
+
+# ---- lcfront (P3241) -------------------------------------------------------------------------------------------------
+if not ONLY or "lcfront" in ONLY:
+    good = True
+    ca_, cb_ = (torch.randint(0, 256, (1536, 3072), generator=g, dtype=torch.uint8).to(dev) for _ in range(2))
+    sa_, sb_ = (b16((torch.rand(1536, 48, generator=g) * 0.01 + 0.001).bfloat16()).to(dev) for _ in range(2))
+    tabR = (randn(64, 3072) * 0.05).bfloat16()
+    tabR[5] = 0  # (a zero embedding row)
+    tabR = tabR.to(dev)
+    rwv = (randn(3072) * 0.3 + 1).bfloat16().to(dev)
+    for B in (1, 2, 4):
+        Lr = (randn(B, 3072) * 2).bfloat16()
+        if B > 1:
+            Lr[1] = 0  # (a zero left half)
+        Lr = Lr.to(dev)
+        rr_ = torch.tensor([5, 9, 33, 63][:B], dtype=torch.int32, device=dev)
+        r0 = m.pgu(Lr, tabR, rr_, rwv, ca_, sa_, cb_, sb_, False, False)
+        for pd in (False, True):
+            r1 = m.pgu(Lr, tabR, rr_, rwv, ca_, sa_, cb_, sb_, True, pd)
+            good &= same_bytes(r0[0], r1[0]) and same_bytes(r0[1], r1[1])
+    ok("lcfront dhead_pair_gu == rmsnorm_pair_q8 + dlin_gemm2 (B 1 / 2 / 4, plain / PDL)", good)
+
+# (12-29 U2: P3240 / P3240+P3241 / P3240–P3242 measured — u2-lcforms.log — not again)
+FORMS = ((0, "base"), (4, "P3242"), (6, "P3241+P3242"), (8, "P3247"), (10, "P3241+P3247"))
+if "lcloop" in ONLY:
+    for B in (1, 4):  # every form's loop == the base loop, bitwise (drafts, draft logits, low, q rows)
+        for drawn in (False, True):
+            r0 = lc_run(B, drawn, graph=True)
+            for fm, nm in FORMS[1:]:
+                r1 = lc_run(B, drawn, graph=True, form=fm)
+                ok(f"lcloop B {B} {'drawn' if drawn else 'greedy'} {nm} == base (graph)",
+                   all(same_bytes(x, y) for x, y in zip(r0[:3] + r0[5:], r1[:3] + r1[5:])))
+    LCK = ("pair_q8", "gate+up", "silu_q8", "down", "lco", "sample")
+    for B in (1, 4):
+        for drawn in (False, True):
+            fm = {nm: float(lc_run(B, drawn, 0, 30, True, True, form=f)[3]) for f, nm in FORMS
+                  if f or a.time == "lcsplit"}  # (the base loop's ms: U1 / U2 have it — the defaults' forms are here)
+            full = fm.get("base", 0.0)
+            print(f"[dh] tlf B {B} {'drawn' if drawn else 'greedy'} forms (graph loop ms): " +
+                  " · ".join(f"{k} {v:.4f}" for k, v in fm.items()), flush=True)
+            if a.time != "lcsplit":  # (the split: once, 12-29 U1 — results/runs/2026-12-29-hy41-spd/dfl/u1-lcsplit.log)
+                continue
+            ko = [float(lc_run(B, drawn, 1 << i, 30, True, True)[3]) for i in range(6)]
+            evm = lc_run(B, drawn, 0, 10, True, False, True)
+            print(f"[dh] tlc B {B} {'drawn' if drawn else 'greedy'}: graph loop (7 steps, L2 flushed before) {full:.4f} ms"
+                  f" · without each launch: " + " · ".join(f"{n} −{full - k:.4f}" for n, k in zip(LCK, ko)) +
+                  f" · eager per launch (7 steps, ms): " + " · ".join(f"{n} {float(v):.4f}" for n, v in
+                                                                      zip(LCK, evm[4])) +
+                  f" (eager loop {float(evm[3]):.4f})", flush=True)
+
 if ONLY:
     print(f"[dh] {'all ok' if not BAD else 'FAILED: ' + ', '.join(BAD)}")
     sys.exit(1 if BAD else 0)

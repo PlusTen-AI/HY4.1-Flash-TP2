@@ -297,11 +297,25 @@ void Engine::build_program() {
       v.push_back(o);
     }
   };
+  // P4871 dsa_qsplit: a decode-path step's DSA FP8 layer computes q_b + absorb for this rank's 16 heads only (views:
+  // q_b's 4096 rows, W_UK of those heads) into q576h_, all-gathered into q576_ with the candidates (idx.select's call,
+  // a second piece) — the core reads every head's query, the same values
+  qs_built_ = patch::on(patch::dsa_qsplit) && q576h_;
+  auto qsplit = [this, qf8](const PCtx& c) {
+    return qs_built_ && patch::on(patch::dsa_qsplit) && is_dsa(c.layer) && c.lane < 0 && c.n <= c_.logit_rows &&
+           L_[c.layer]->a.gqb_h.n > 0 && taps_.empty() && !hs_on_ && !qf8(c);
+  };
   // q_b + the absorption of W_UK: the query in the latent space
   auto q_op = [&](const char* n) {
     POp o = op(n, {b.CQ}, {b.Q, b.Q576}, Rows::kHeads);
     o.run = [=](const PCtx& c) {
       AttnW& a = W(c).a;
+      if (qsplit(c)) {  // P4871: this rank's 16 heads (q_ holds their q_b rows)
+        bf16* q = q_ + size_t(c.r0) * 16 * kQkDim;
+        aproj(a.lqb, a.gqb_h, cq_ + size_t(c.r0) * kQLora, kQLora, c.n, q, c.sid, c.s);
+        attn_q_absorb(q, a.uk_h, d_arow_ + c.r0, c.n, kDsaTheta, q576h_ + size_t(c.r0) * 16 * kKvRow, c.s);
+        return;
+      }
       if (qf8(c)) {  // P4781: c_q's e8b bytes from attn.prep; q_b + absorb + RoPE in one kernel (q not stored)
         attn_q_fused(a.gqb.w, a.gqb.s, cq8_ + size_t(c.r0) * kQLora, cqs_ + size_t(c.r0) * (kQLora / 128), kQLora, c.n,
                      a.uk, d_arow_ + c.r0, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s);
@@ -311,7 +325,10 @@ void Engine::build_program() {
       aproj(a.lqb, a.gqb, cq_ + size_t(c.r0) * kQLora, kQLora, c.n, q, c.sid, c.s);
       attn_q_absorb(q, a.uk, d_arow_ + c.r0, c.n, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s);
     };
-    o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->a.lqb, v), mat(L_[L]->a.gqb, v); };
+    o.weights = [this](int L, std::vector<L2Range>& v) {
+      if (qs_built_ && L_[L]->a.gqb_h.n) mat(L_[L]->a.gqb_h, v);  // (P4871: the half read)
+      else mat(L_[L]->a.lqb, v), mat(L_[L]->a.gqb, v);
+    };
     o.pdl = pdl();
     return o;
   };
@@ -352,6 +369,10 @@ void Engine::build_program() {
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
         const AttnWkvb& u = L_[L]->a.uv;
+        if (u.uv12.lo && patch::on(patch::attn_uv12)) {  // P2060: the 12-bit copy the decode kernel reads
+          v.push_back(L2Range{u.uv12.lo, size_t(u.heads) * (kVDim / 64) * (kKvLora / 64) * 6144});
+          return;
+        }
         const size_t n = size_t(u.heads) * kVDim * kKvLora * 2;
         v.push_back(L2Range{u.uv_hi, n});
         if (u.uv_lo) v.push_back(L2Range{u.uv_lo, n});
@@ -435,6 +456,8 @@ void Engine::build_program() {
       v.push_back(o);
     }
     front_ops(v, true);
+    // P4871: dsa.q before the selection in program order, so idx.select's call (which carries its queries) follows it
+    if (qs_built_) v.push_back(side(q_op("dsa.q"), 1, patch::attn_side));
     {  // P759: the IndexPool token keys + head weights (the layer input only) and the pool, beside q_a … the prep
       POp o = op("idx.proj", {b.INP, b.IDXC}, {b.KT, b.HW, b.IDXC}, Rows::kRep);
       o.causal = true;
@@ -481,8 +504,18 @@ void Engine::build_program() {
       };
       o.pdl = pdl();
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.CAND}, o.coll.writes = {b.CAND2}, o.coll.window = 2;
-      o.coll.custom = [this](const PCtx& c, PComm&, bool async) {
+      if (qs_built_) o.coll.reads.push_back(b.Q576), o.coll.writes.push_back(b.Q576);  // P4871: dsa.q joined first
+      o.coll.custom = [this, qsplit](const PCtx& c, PComm&, bool async) {
         IdxCand *s = cand_ + size_t(c.r0) * kIdxList, *r = cand2_ + size_t(2) * c.r0 * kIdxList;
+        if (qsplit(c)) {  // P4871: the candidates (flat layout: rank r's rows at r · n rows) + the 16 heads' queries
+          const long long cb = kIdxList * (long long)sizeof(IdxCand), qb = 16LL * kKvRow * 2;
+          const AgPiece pc[2] = {{s, r, cb, cb, 0, cb * c.n, int(cb)},
+                                 {q576h_ + size_t(c.r0) * 16 * kKvRow, q576_ + size_t(c.r0) * 32 * kKvRow, qb, 2 * qb, 0,
+                                  qb, int(qb)}};
+          if (async) return comm_->all_gather_rows_async(pc, 2, c.n, c.s);
+          comm_->all_gather_rows(pc, 2, c.n, c.s);
+          return -1;
+        }
         if (async) return flat_gather_async(*comm_, s, r, size_t(c.n) * kIdxList * sizeof(IdxCand), c.s);
         comm_->all_gather_f32(reinterpret_cast<float*>(s), reinterpret_cast<float*>(r), size_t(c.n) * kIdxList * 2, c.s);
         return -1;
@@ -502,7 +535,7 @@ void Engine::build_program() {
       o.pdl = pdl();
       v.push_back(o);
     }
-    v.push_back(side(q_op("dsa.q"), 1, patch::attn_side));
+    if (!qs_built_) v.push_back(side(q_op("dsa.q"), 1, patch::attn_side));
     {  // all 32 heads over this rank's positions → fp32 partials; the peer's 16 heads' half goes to it
       POp o = op("dsa.core", {b.Q576, b.IDX, b.MLA, b.KROW, b.HSP}, {b.PART, b.O}, Rows::kHeads);
       o.causal = true;
@@ -594,16 +627,28 @@ void Engine::build_program() {
       v.push_back(o);
     }
   };
+  // P4870 moe_in_split: a decode-path step (≤ logit_rows rows, not a prompt lane) runs the router and the latent down on
+  // this rank's rows (views of their 12-bit copies: 256 of the 512 experts' logits, 768 of the 1536 latent columns —
+  // each output whole-K, as the replicated Lins compute it), one all-gather of both halves (moe.in_ag), the selection in
+  // moe.experts (moe_topk: the same top-k on the same logits) — every value the replicated path's
+  auto insplit = [this](const PCtx& c) {
+    return patch::on(patch::moe_in_split) && c.lane < 0 && c.n <= c_.logit_rows && xlh_ && L_[c.layer]->f.ldown_h.n > 0;
+  };
   auto moe_ops = [&](std::vector<POp>& v) {
     {
       POp o = op("moe.route", {b.INP}, {b.MIDS, b.MW}, Rows::kRep);
       o.sp = true;
       o.run = [=](const PCtx& c) {
+        if (insplit(c)) {  // P4870: this rank's 256 experts' logits (the selection after moe.in_ag)
+          lin_forward_f32(W(c).f.router_h, inp_ + size_t(c.r0) * kHidden, rlg_ + size_t(c.r0) * (kExperts / 2), c.n, c.s);
+          return;
+        }
         moe_route(W(c).f.moe, moe_, inp_ + size_t(c.r0) * kHidden, c.n, d_mids_ + size_t(c.r0) * kTopK,
                   mw_ + size_t(c.r0) * kTopK, c.s);
       };
       o.weights = [this](int L, std::vector<L2Range>& v) {
         if (L_[L]->f.moe.router) v.push_back(L2Range{L_[L]->f.moe.router, size_t(kExperts) * kHidden * 2});
+        else if (patch::on(patch::moe_in_split) && L_[L]->f.router_h.n) mat(L_[L]->f.router_h, v);  // (P4870)
         else mat(L_[L]->f.router, v);  // P2616: the router Lin's copy
       };
       v.push_back(side(o, 2, patch::route_side));
@@ -612,9 +657,34 @@ void Engine::build_program() {
       POp o = op("moe.ldown", {b.INP}, {b.XL}, Rows::kRep);
       o.sp = true;
       o.run = [=](const PCtx& c) {
+        if (insplit(c)) {  // P4870: this rank's 768 latent columns
+          lin_forward(W(c).f.ldown_h, inp_ + size_t(c.r0) * kHidden, xlh_ + size_t(c.r0) * (kLatent / 2), c.n, c.s);
+          return;
+        }
         lin_forward(W(c).f.ldown, inp_ + size_t(c.r0) * kHidden, xl_ + size_t(c.r0) * kLatent, c.n, c.s);
       };
-      o.weights = [this](int L, std::vector<L2Range>& v) { mat(L_[L]->f.ldown, v); };
+      o.weights = [this](int L, std::vector<L2Range>& v) {
+        if (patch::on(patch::moe_in_split) && L_[L]->f.ldown_h.n) mat(L_[L]->f.ldown_h, v);  // (P4870: the half read)
+        else mat(L_[L]->f.ldown, v);
+      };
+      o.pdl = pdl();
+      v.push_back(o);
+    }
+    {  // P4870: both halves (latent rows, router logits) all-gathered in one call; nothing elsewhere (the collective only
+       // with the patch on; its run lambda returns −1 outside decode-path steps)
+      POp o = op("moe.in_ag", {b.XL, b.MIDS, b.MW}, {b.XL, b.MIDS, b.MW}, Rows::kRep);
+      o.coll.kind = PColl::kCustom, o.coll.reads = {b.XL, b.MIDS, b.MW}, o.coll.writes = {b.XL, b.MIDS, b.MW};
+      o.coll.window = 0, o.coll.need = patch::moe_in_split;
+      o.coll.custom = [this, insplit](const PCtx& c, PComm&, bool async) -> int {
+        if (!insplit(c)) return -1;
+        const AgPiece pc[2] = {
+            {xlh_ + size_t(c.r0) * (kLatent / 2), xl_ + size_t(c.r0) * kLatent, kLatent, kLatent * 2, 0, kLatent, kLatent},
+            {rlg_ + size_t(c.r0) * (kExperts / 2), moe_logits_rw(moe_) + size_t(c.r0) * kExperts, kExperts * 2,
+             kExperts * 4, 0, kExperts * 2, kExperts * 2}};
+        if (async) return comm_->all_gather_rows_async(pc, 2, c.n, c.s);
+        comm_->all_gather_rows(pc, 2, c.n, c.s);
+        return -1;
+      };
       o.pdl = pdl();
       v.push_back(o);
     }
@@ -648,7 +718,10 @@ void Engine::build_program() {
     }
     {  // every routed expert's rank half on the latent rows (lanes: all rows, the weights read once a chunk)
       POp o = op("moe.experts", {b.XL, b.MIDS, b.MW}, {b.YL}, Rows::kWhole);
-      o.run = [=](const PCtx& c) { moe_experts(W(c).f.moe, moe_, xl_, d_mids_, mw_, c.n, yl_, c.s); };
+      o.run = [=](const PCtx& c) {
+        if (insplit(c)) moe_topk(W(c).f.moe, moe_, c.n, d_mids_, mw_, c.s);  // P4870: on the gathered logits
+        moe_experts(W(c).f.moe, moe_, xl_, d_mids_, mw_, c.n, yl_, c.s);
+      };
       v.push_back(o);
     }
     {  // z = bf16(fp32(bf16 shared) + yl · latent_upᵀ): vLLM's addmm, one rounding

@@ -339,6 +339,10 @@ class Engine {
   static constexpr int kGqLd = 4096;
   uint8_t *gq8_ = nullptr, *gqs8_ = nullptr;
   bf16 *kt_, *hw_, *qi_, *ex_, *ep_, *g1_, *u1_, *a1_, *xl_, *yl_, *zs_;
+  bf16* xlh_ = nullptr;   // P4870: this rank's latent-down half [max_rows][768]
+  float* rlg_ = nullptr;  // P4870: this rank's router logit half [max_rows][256]
+  bf16* q576h_ = nullptr; // P4871: this rank's 16 DSA heads' absorbed queries [max_rows][16][576]
+  bool qs_built_ = false; // P4871: on when the program was built (the candidates' gather then waits for dsa.q)
   float *post_a_, *post_f_, *ihc_ws_, *part_, *recv_, *idx_y_, *wq_, *z32_, *mw_, *ep32_;
   // P4803 dsa_hsplit (this step: a prompt chunk of one sequence whose DSA cores run head-split): its first position and
   // slot; attn_core_hs's workspace; the peer's rows before the chunk land in recv_ (free in such a step)

@@ -30,11 +30,20 @@ struct Smem {
   int key[kAttnChunk];
   int wcnt[8];
   int n;
+  alignas(8) uint64_t full[2];  // P2076: the tiles' TMA completion
 };
 
 // grid: (row, head set, chunk) row-major, 256 threads (the base's grid). Writes the chunk partial to P.wsp
 // [(row · nhs + hs)][nch][kAttnSlab] (an empty chunk: m = −inf only).
-template <bool XP, bool PDL = false>  // (PDL: P380 dec_pdl — launched as a programmatic dependent)
+// TMA (P2076 attn_dec_tma22): each tile's key rows by warp 0, one bulk copy a row (1152 B, a lane a row; rows past the
+// chunk's keys zero), completion on the buffer's full mbarrier — instead of 256 threads' cp.async pieces; same bytes,
+// same buffers, same bits
+__device__ __forceinline__ void bulk_row1152(void* dst, const void* src, uint64_t* bar) {
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], 1152, [%2];\n"
+               ::"r"(sm(dst)), "l"(src), "r"(sm(bar))
+               : "memory");
+}
+template <bool XP, bool PDL = false, bool TMA = false>  // (PDL: P380 dec_pdl — launched as a programmatic dependent)
 __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   extern __shared__ __align__(16) uint8_t smraw[];
   Smem& S = *reinterpret_cast<Smem*>(smraw);
@@ -47,6 +56,7 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   const int hs = b % P.nhs, r = b / P.nhs;
   const AttnRow rw = P.rows[r];
   const int wlen = P.list ? P.ld : kWindow;
+  if (TMA && tid == 0) latent::mb_init(&S.full[0], 1), latent::mb_init(&S.full[1], 1), latent::mb_fence_init();
 
   {  // compaction of entries [c·C, min(wlen, (c+1)·C)) in list order (C = 128 < 256 threads: one pass)
     const int e0 = c * kAttnChunk, e1 = min(wlen, e0 + kAttnChunk), i = e0 + tid;
@@ -70,6 +80,21 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   }
   auto issue = [&](int ti, int buf) {
     const int o = ti * kKT, n = min(kKT, nk - o);
+    if constexpr (TMA) {
+      if (warp == 0) {
+        if (lane >= n) {
+          uint4* d = reinterpret_cast<uint4*>(&S.k[buf][lane][0]);
+#pragma unroll 8
+          for (int j = 0; j < kKvRow / 8; j++) d[j] = make_uint4(0u, 0u, 0u, 0u);
+          latent::fence_async_smem();
+        }
+        __syncwarp();
+        if (lane == 0) latent::mb_expect(&S.full[buf], uint32_t(n) * (kKvRow * 2));
+        __syncwarp();
+        if (lane < n) bulk_row1152(&S.k[buf][lane][0], key_ptr(P, rw, S.key[o + lane]), &S.full[buf]);
+      }
+      return;
+    }
     for (int i = tid; i < kKT * 72; i += kT) {
       const int kk = i / 72, part = i - kk * 72;
       bf16* dst = &S.k[buf][kk][part * 8];
@@ -98,7 +123,8 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
 
   for (int ti = 0; ti < ntile; ti++) {
     const int buf = ti & 1, n = min(kKT, nk - ti * kKT);
-    if (ti + 1 < ntile) cp_wait1();
+    if constexpr (TMA) latent::mb_wait(&S.full[buf], (ti >> 1) & 1);
+    else if (ti + 1 < ntile) cp_wait1();
     else cp_wait0();
     __syncthreads();  // (A) tile ti visible
     {  // Sᵀ partial (k-half kh) of keys 16mt … × heads 8nt …: the base's chain
@@ -223,11 +249,18 @@ inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
       CUDA_CHECK(cudaFuncSetAttribute(k_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
       CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
       CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
   }
   if (!ok) return false;
+  const bool tma = patch::on(patch::attn_dec_tma22);  // P2076
   if (p380::on(P.M))  // P380
-    p380::launch(exact_p ? k_dec<true, true> : k_dec<false, true>, dim3(rs * P.nch), dim3(kT), smem, s, P);
+    p380::launch(tma ? (exact_p ? k_dec<true, true, true> : k_dec<false, true, true>)
+                     : (exact_p ? k_dec<true, true> : k_dec<false, true>), dim3(rs * P.nch), dim3(kT), smem, s, P);
+  else if (tma) (exact_p ? k_dec<true, false, true> : k_dec<false, false, true>)<<<rs * P.nch, kT, smem, s>>>(P);
   else if (exact_p) k_dec<true><<<rs * P.nch, kT, smem, s>>>(P);
   else k_dec<false><<<rs * P.nch, kT, smem, s>>>(P);
   CUDA_CHECK(cudaGetLastError());

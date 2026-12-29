@@ -64,6 +64,10 @@ void moe_scratch_free(MoeScratch* s);
 // (logits fp32 [T, 512] kept in the scratch; moe_logits returns them for tests).
 void moe_route(const MoeW& W, MoeScratch* sc, const bf16* x, int T, int* ids, float* w, cudaStream_t s);
 const float* moe_logits(const MoeScratch* sc);  // tests
+// P4870 moe_in_split: the router logits [T][512] gathered by the caller into moe_logits_rw (the two ranks' expert
+// halves) → the selection (moe_route's own top-k on those logits: the same ids / weights)
+float* moe_logits_rw(MoeScratch* sc);
+void moe_topk(const MoeW& W, MoeScratch* sc, int T, int* ids, float* w, cudaStream_t s);
 // xl bf16 [T, 1536] (latent), ids / w from moe_route → yl bf16 [T, 1536] = this rank's partial.
 // T ≤ 32: decode kernels (the library's k_dec chains, one warp a pair), else 64-row prefill tiles — same bits.
 void moe_experts(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, const float* w, int T, bf16* yl,

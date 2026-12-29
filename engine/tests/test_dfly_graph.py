@@ -2,8 +2,8 @@
 """test_dfly_graph.py — the DFly2.1 drafting's graph / patch check (TP2, both ranks): the drafting of each arm in ARMS
 == the base arm's (the defaults with P3219 dfly_l2pf off, as a graph), bitwise (the draft logits, drafts and
 confidences of every drafted row), and the drafting ms of the TIMED arms — at B 1 and B 4, greedy and drawn rows
-(temperature 0.9, P3201). The arms: P3219's L2 prefetch windows (HY41_DFLY_L2PF budgets, set per arm; the graph key
-holds them) eager once and as graphs. (12-28 before: P3217 / P3218 against their base, results/runs/2026-12-28-hy41-draft.)
+(temperature 0.9, P3201). The arms (12-29 round 2): P3243–P3247 (--arms) on the defaults, eager once (all) and as
+graphs, against the defaults. (12-28 before: P3217 / P3218, then P3219's L2 prefetch budgets — results/runs/2026-12-28-hy41-*.)
 Four slots, each prefilled to --ctx tokens (the --ids prompt repeated, rotated per slot: the draft attention reads full
 key lists), then for each case: the base arm's drafting (the reference), the eager arm's once, each graph arm's three
 times (the key's eager call, the capture + launch, a replay), each compared to the reference; then --reps timed
@@ -37,6 +37,7 @@ ap.add_argument("--ids", required=True)
 ap.add_argument("--ctx", type=int, default=8192)
 ap.add_argument("--reps", type=int, default=30)
 ap.add_argument("--port", type=int, default=29611)
+ap.add_argument("--arms", default="mpk,qkv,qs,eh,s3,all", help="graph arms (comma list of mpk, qkv, qs, eh, s3, all)")
 ap.add_argument("--det", type=int, default=0, help="first: B 4 greedy, 2 × this many draftings of the defaults eager and "
                 "graph each, the distinct results counted, graph == eager; then the graph check below")
 a = ap.parse_args()
@@ -49,13 +50,23 @@ E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + 6
 E.engram_init()
 E.draft_init(M.DRAFTER, M.draft_args(None))
 PF = names.env("DFLY_L2PF")
-ARMS = {"base": ({"draft_graph": True, "dfly_l2pf": False}, None),  # (the reference)
-        "eager": ({"draft_graph": False, "dfly_l2pf": True}, "12,6,10,12,3,230"),
-        "pf": ({"draft_graph": True, "dfly_l2pf": True}, "12,6,10,12,3,230"),    # (the patch's defaults)
-        "pfbig": ({"draft_graph": True, "dfly_l2pf": True}, "16,8,14,12,3,230"),
-        "pfsm": ({"draft_graph": True, "dfly_l2pf": True}, "8,4,6,0,3,230")}    # (no correction window)
-GRAPH = ("pf", "pfbig", "pfsm")
-TIMED = ("base", "pf", "pfbig", "pfsm")
+# 12-29 (agent dfl), round 2: the reference = the defaults as a graph; each arm one or more of P3243 dfly_qkvsplit,
+# P3244 dfly_qsplit, P3245 dfly_ehsplit (item 9: the replicated tensors split + row gathers) on top ("all": the three
+# with P3246; "mpk": the defaults, P3246 on — the base has it off); --arms picks the graph arms (round 1, P3241 / P3242 against both off:
+# results/runs/2026-12-29-hy41-spd f2-dgraph.log). arm(): (switches — the rest the defaults —, L2PF env or None)
+SW = ("draft_graph", "dfly_lcmid", "dfly_lcfront", "dfly_lcl2", "dfly_qkvsplit", "dfly_qsplit", "dfly_ehsplit",
+      "dfly_mlppk", "dfly_lcpk")
+NEW = {"qkv": ("dfly_qkvsplit",), "qs": ("dfly_qsplit",), "eh": ("dfly_ehsplit",),
+       "s3": ("dfly_qkvsplit", "dfly_qsplit", "dfly_ehsplit")}
+# P3246 (on at ≤ 8 rows) and P3247 (off: slower in U3) — base = the defaults with P3246 off, so "mpk" proves it
+ARMS = {"base": ({"draft_graph": True, "dfly_mlppk": False}, None),  # (the reference)
+        "mpk": ({"draft_graph": True}, None),
+        "eager": ({"draft_graph": False, **{k: True for k in NEW["s3"]}}, None),
+        "all": ({"draft_graph": True, **{k: True for k in NEW["s3"]}}, None)}
+for nm, ks in NEW.items():
+    ARMS[nm] = ({"draft_graph": True, **{k: True for k in ks}}, None)
+GRAPH = tuple(x for x in a.arms.split(",") if x)
+TIMED = ("base",) + GRAPH
 bad = 0
 
 
@@ -66,8 +77,8 @@ def say(s):
 
 def arm(name):
     sw, env = ARMS[name]
-    for k, v in sw.items():
-        E.patch(k, v)
+    for k in SW:
+        E.patch(k, sw.get(k, D0[k]))
     if env is None:
         os.environ.pop(PF, None)
     else:
@@ -115,6 +126,7 @@ def diff(x, y):  # where two snaps differ: logits rows (step s · B + b), drafts
     return " · ".join(out)
 
 
+D0 = {k: bool(E.patch_on(k)) for k in SW}
 DEFAULTS = {k: bool(E.patch_on(k)) for k in ("draft_graph", "dfly_qbgate", "rdma_gather", "dec_pdl", "ar_pdl")}
 if a.det:  # B 4 greedy: the draftings of each config compared with each other (pattern of distinct results)
     setup(0.0)
@@ -168,7 +180,7 @@ for temp in (0.0, 0.9):
                     why.append(f"{nm} call {len(ok_g[nm])}: {diff(x, ref)}")
         good = ok_e and all(all(v) for v in ok_g.values())
         bad += not good
-        say(f"B {B} {kind}: eager (P3219) == base {ok_e} · " +
+        say(f"B {B} {kind}: eager (every new patch) == base {ok_e} · " +
             " · ".join(f"{nm} calls 1 / 2 / 3 == base {' / '.join(str(x) for x in v)}" for nm, v in ok_g.items()) +
             f" · {'ok' if good else 'FAIL: ' + '; '.join(why)} · drafts {ref[1][0]}")
         ms = {nm: [] for nm in TIMED}

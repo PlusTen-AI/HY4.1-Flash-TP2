@@ -54,12 +54,16 @@ constexpr int kBlk = 6144;   // bytes per (tile, k64 step)
 
 // KS = K / 64 k64 steps (absorb 3), D blocks in flight. The absorb only (k_bmm<MT, 0>'s epilogue: bf16 out, the q_pe
 // RoPE block); attn_out's (W_UV) form was measured slower and is not built
-template <int MT, int KS, int D>
-__global__ void __launch_bounds__(128) k_bmm12(const bf16* __restrict__ x, long xm, long xh, AttnW12 w, int N, int K,
-                                               int M, bf16* y, long ym, long yh, const AttnRow* __restrict__ rows,
+// PDL (P380 on, 12-29): launched as a programmatic dependent — the weight blocks (constants) are requested before
+// griddepcontrol.wait, the activation rows after it (q / rows are the previous kernels' outputs: plain loads)
+template <int MT, int KS, int D, bool PDL = false>
+__global__ void __launch_bounds__(128) k_bmm12(const bf16* x, long xm, long xh, AttnW12 w, int N, int K,
+                                               int M, bf16* y, long ym, long yh, const AttnRow* rows,
                                                float theta) {
   const int h = blockIdx.x, m0 = blockIdx.z * MT, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  if constexpr (PDL) asm volatile("griddepcontrol.launch_dependents;\n" :::);
   if (blockIdx.y == N / 64) {  // q_pe RoPE: the base's
+    if constexpr (PDL) asm volatile("griddepcontrol.wait;\n" ::: "memory");
     for (int i = tid; i < MT * 32; i += 128) {
       const int m = m0 + i / 32, j = i % 32;
       if (m >= M) break;
@@ -92,6 +96,7 @@ __global__ void __launch_bounds__(128) k_bmm12(const bf16* __restrict__ x, long 
   uint32_t bb[4];
 #pragma unroll
   for (int j = 0; j < 4; j++) bb[j] = uint32_t(__ldg(w.base + (size_t)h * N + n0 + ((tid + 128 * j) >> 3))) * 0x01010101u;
+  if constexpr (PDL) asm volatile("griddepcontrol.wait;\n" ::: "memory");
   constexpr int NA = MT * 8 / 128;
   float acc[MT / 16][2][4];
 #pragma unroll

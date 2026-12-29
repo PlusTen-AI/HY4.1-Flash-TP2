@@ -1309,6 +1309,7 @@ static_assert(latent::dec::kSlab == kAttnSlab, "the library's 16-head partial is
 #include "kernels/attn/p2043_core_pfr.cuh"  // P2043 attn_pf_rows
 #include "kernels/attn/p520_core_pf.cuh"  // P2025 attn_pf3
 #include "kernels/attn/p291_kvb12.cuh"  // P2023 attn_kvb12
+#include "kernels/attn/p2060_uv12.cuh"  // P2060 attn_uv12
 #include "kernels/attn/p561_core_mrow.cuh"  // P2026 attn_mrow
 
 bool g_dec_step = false;  // attn_dec_step
@@ -1367,6 +1368,36 @@ bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(vo
   return true;
 }
 
+bool attn_wkvb_pack12_bf16(const uint16_t* kvb, int H, bool uk, int uv0, int uvn, AttnWkvb& w,
+                           void* (*alloc)(void* ctx, size_t bytes), void* ctx) {
+  auto up = [&](const void* src, size_t n) {
+    void* d = alloc(ctx, std::max<size_t>(n, 16));
+    if (n) CUDA_CHECK(cudaMemcpy(d, src, n, cudaMemcpyHostToDevice));
+    return d;
+  };
+  auto upload = [&](std::vector<uint8_t>& blk, std::vector<uint8_t>& base, std::vector<uint32_t>& xo,
+                    std::vector<uint32_t>& xe) {
+    AttnW12 o;
+    o.lo = static_cast<const uint8_t*>(up(blk.data(), blk.size()));
+    o.base = static_cast<const uint8_t*>(up(base.data(), base.size()));
+    o.xo = static_cast<const uint32_t*>(up(xo.data(), xo.size() * 4));
+    o.xe = static_cast<const uint32_t*>(up(xe.data(), xe.size() * 4));
+    return o;
+  };
+  std::vector<uint8_t> kb, kbase, vb, vbase;
+  std::vector<uint32_t> kxo, kxe, vxo, vxe;
+  if (uk && !p291::pack(H, kKvLora, kNope, [&](int h, int n, int k) { return kvb[((size_t)h * 448 + k) * kKvLora + n]; },
+                        kb, kbase, kxo, kxe))
+    return false;
+  if (uvn > 0 && !p291::pack(uvn, kVDim, kKvLora,
+                             [&](int h, int v, int n) { return kvb[((size_t)(uv0 + h) * 448 + kNope + v) * kKvLora + n]; },
+                             vb, vbase, vxo, vxe))
+    return false;
+  if (uk) w.uk12 = upload(kb, kbase, kxo, kxe);
+  if (uvn > 0) w.uv12 = upload(vb, vbase, vxo, vxe);
+  return true;
+}
+
 void attn_rope_tab(const RopeTab* rt) { CUDA_CHECK(cudaMemcpyToSymbol(g_rope, &rt, sizeof rt)); }
 
 void attn_prep(const bf16* cq, int ldcq, const bf16* wq, bf16* cq_out, int ldo, const bf16* kv, int ldkv,
@@ -1412,7 +1443,11 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
   if (M <= 0) return;
   const int H = w.heads;
   const long xm = (long)H * kQkDim, ym = (long)H * kKvRow;
-  if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P2023
+  if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64 && p380::on(M)) {  // P2023 (+ P380's launch)
+    auto k = M <= 16 ? p291::k_bmm12<16, 3, 3, true> : p291::k_bmm12<64, 3, 3, true>;
+    p380::launch(k, dim3(H, kKvLora / 64 + 1, 1), dim3(128), 0, s, q, xm, long(kQkDim), w.uk12, int(kKvLora), int(kNope),
+                 M, q576, ym, long(kKvRow), rows, theta);
+  } else if (patch::on(patch::attn_kvb12) && w.uk12.lo && !w.uk_lo && M <= 64) {  // P2023
     if (M <= 16)
       p291::k_bmm12<16, 3, 3><<<dim3(H, kKvLora / 64 + 1, 1), 128, 0, s>>>(q, xm, kQkDim, w.uk12, kKvLora, kNope, M, q576,
                                                                      ym, kKvRow, rows, theta);
@@ -1596,7 +1631,17 @@ void attn_out(const bf16* o, const AttnWkvb& w, const bf16* gate, int ldg, int M
   if (M <= 0) return;
   const int H = w.heads;
   const long xm = (long)H * kKvLora;
-  if (p380::on(M)) {  // P380
+  if (patch::on(patch::attn_uv12) && w.uv12.lo && !w.uv_lo && M <= 64) {  // P2060
+    const dim3 gr(H, kVDim / p2060::kRows, 1);
+    const float* nf = nullptr;
+    if (p380::on(M))
+      p380::launch(M <= 16 ? p2060::k_uv12<16, 0, true> : p2060::k_uv12<64, 0, true>, gr, dim3(128), 0, s, o, xm, nf, nf,
+                   nf, w.uv12, M, y, long(ldy), gate, long(ldg));
+    else if (M <= 16)
+      p2060::k_uv12<16, 0, false><<<gr, 128, 0, s>>>(o, xm, nullptr, nullptr, nullptr, w.uv12, M, y, ldy, gate, ldg);
+    else
+      p2060::k_uv12<64, 0, false><<<gr, 128, 0, s>>>(o, xm, nullptr, nullptr, nullptr, w.uv12, M, y, ldy, gate, ldg);
+  } else if (p380::on(M)) {  // P380
     auto k = M <= 16 ? k_bmm<16, 1, true> : k_bmm<64, 1, true>;
     p380::launch(k, dim3(H, kVDim / 64, 1), dim3(128), 0, s, o, xm, kKvLora, w.uv_hi, w.uv_lo, kVDim, kKvLora, M, y,
                  ldy, kVDim, gate, ldg, nullptr, 0.f);
@@ -1652,7 +1697,17 @@ void attn_out_merge(const float* pa, const float* pb, const float* sink, const A
   if (M <= 0) return;
   if (w.heads != kNH || w.uv_lo) qlog::fail("attn", "out_merge: one 16-head set, no W_UV lo copy");
   const int H = w.heads;
-  if (p380::on(M)) {  // P380
+  if (patch::on(patch::attn_uv12) && w.uv12.lo && M <= 64) {  // P2060
+    const dim3 gr(H, kVDim / p2060::kRows, cdiv(M, M <= 16 ? 16 : 64));
+    const bf16* nx = nullptr;
+    if (p380::on(M))
+      p380::launch(M <= 16 ? p2060::k_uv12<16, 1, true> : p2060::k_uv12<64, 1, true>, gr, dim3(128), 0, s, nx, 0L, pa, pb,
+                   sink, w.uv12, M, y, long(ldy), gate, long(ldg));
+    else if (M <= 16)
+      p2060::k_uv12<16, 1, false><<<gr, 128, 0, s>>>(nullptr, 0, pa, pb, sink, w.uv12, M, y, ldy, gate, ldg);
+    else
+      p2060::k_uv12<64, 1, false><<<gr, 128, 0, s>>>(nullptr, 0, pa, pb, sink, w.uv12, M, y, ldy, gate, ldg);
+  } else if (p380::on(M)) {  // P380
     auto k = M <= 16 ? k_out_mg<16, true> : k_out_mg<64, true>;
     p380::launch(k, dim3(H, kVDim / 64, cdiv(M, M <= 16 ? 16 : 64)), dim3(128), 0, s, pa, pb, sink, w.uv_hi, M, y,
                  long(ldy), gate, long(ldg));

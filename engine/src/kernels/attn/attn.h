@@ -72,7 +72,8 @@ struct AttnWkvb {
   const bf16* uv_hi = nullptr;  // [H][256][512]
   const bf16* uv_lo = nullptr;
   int heads = 0;
-  AttnW12 uk12;  // P2023 (optional; W_UV has no 12-bit copy: attn_out reads the bf16 one)
+  AttnW12 uk12;  // P2023 (optional): W_UK's 12-bit copy, uk_hi's heads
+  AttnW12 uv12;  // P2060 (optional): W_UV's 12-bit copy, uv_hi's heads (attn_out / attn_out_merge at M ≤ 64)
 };
 
 constexpr int kAttnChunk = 128;    // list entries per chunk (fixed: part of the arithmetic)
@@ -86,6 +87,19 @@ bool attn_wkvb_prep(const half* kvb, int H, bf16* uk_hi, bf16* uk_lo, bf16* uv_h
 // synchronously). False (w unchanged) when some value is not exactly a bf16 (lo non-zero) or a 64-row tile has more
 // exceptions than the kernel holds.
 bool attn_wkvb_pack12(const uint16_t* kvb, int H, AttnWkvb& w, void* (*alloc)(void* ctx, size_t bytes), void* ctx);
+// heads h0 … of a 12-bit copy (p291's layout: tile-major per head, absolute exception offsets) of W[h][N][K]
+inline AttnW12 attn_w12_heads(const AttnW12& w, int h0, int N, int K) {
+  AttnW12 v = w;
+  v.lo = w.lo + size_t(h0) * (N / 64) * (K / 64) * 6144;
+  v.base = w.base + size_t(h0) * N;
+  v.xo = w.xo + size_t(h0) * (N / 64);
+  return v;
+}
+// P2023 / P2060 for a BF16 kv_b (Hy4.1): the host BF16 kv_b [H·448, 512] → w.uk12 (heads 0 … H − 1; when uk) and
+// w.uv12 (W_UV of heads uv0 … uv0 + uvn − 1, in w.uv_hi's head order; when uvn > 0). False (w unchanged) when a 64-row
+// tile has more exceptions than the kernels hold (the bf16 copies stay in use).
+bool attn_wkvb_pack12_bf16(const uint16_t* kvb, int H, bool uk, int uv0, int uvn, AttnWkvb& w,
+                           void* (*alloc)(void* ctx, size_t bytes), void* ctx);
 
 // M-RoPE: the engine's per-slot table (device RopeTab [slots], consts.h) that attn_prep / attn_q_absorb read for a
 // row's rotary position (rope_pos: its row index while the slot has no pictures); null (the default) = the row index

@@ -1442,6 +1442,13 @@ void moe_scratch_free(MoeScratch* s) {
 }
 
 const float* moe_logits(const MoeScratch* sc) { return sc->logits; }
+float* moe_logits_rw(MoeScratch* sc) { return sc->logits; }
+void moe_topk(const MoeW& W, MoeScratch* sc, int T, int* ids, float* w, cudaStream_t s) {
+  if (T <= 0) return;
+  if (T > sc->max_rows) qlog::fail("moe", "topk: %d rows > scratch %d", T, sc->max_rows);
+  k_topk<<<cdiv(T, 8), 256, 0, s>>>(sc->logits, W.bias, T, ids, w);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void moe_route(const MoeW& W, MoeScratch* sc, const bf16* x, int T, int* ids, float* w, cudaStream_t s) {
   if (T <= 0) return;

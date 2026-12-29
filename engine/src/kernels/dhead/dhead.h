@@ -99,8 +99,56 @@ DLin dlin_rows(const DLin& L, int r0, int n);
 // step)·lco.n + v] (dhead_qrows' copy). The bytes of dhead_scale_q8 + dlin_gemm + dhead_lcadd + dhead_qrows on full
 // rows; pdl: a programmatic dependent (each CTA's weights requested before griddepcontrol.wait). lco.k == kLcRank,
 // B ≤ 64
+// l2 (P3242 dfly_lcl2): out_proj's requests evict_last in L2, L's reads and out / qs's stores evict_first (cache
+// policies only: the same values)
 void dhead_lco(const bf16* lowp, int B, const bf16* scale, bf16* low, const DLin& lco, const bf16* L, long ldl,
-               float* out, long ldo, const int* slot, int step, int nd, float* qs, cudaStream_t s, bool pdl = false);
+               float* out, long ldo, const int* slot, int step, int nd, float* qs, cudaStream_t s, bool pdl = false,
+               bool l2 = false);
+
+// P3240 dfly_lcmid — a correction step's SiLU and down in one launch: q = act_tok(bf16(silu(g) ⊙ u)) of B rows of
+// lcd.k (dhead_silu_q8's values, codes and token scales, computed by each CTA into its shared memory), then y = bf16(acc
+// · s_tok) of the down lcd — the decode chain of every gemm_i4 schedule (each pair's 128-k groups joined in k order,
+// every stage from 0), its groups round-robin over the CTA's 4 warps, all requested before griddepcontrol.wait (pdl).
+// The bytes and bits of dhead_silu_q8 + dlin_gemm(lcd). lcd.nsc ≤ 16, B ≤ 16, lcd.k · B ≤ 40960 (static shared memory below 48 KB)
+void dhead_silu_down(const bf16* g, const bf16* u, int B, const DLin& lcd, bf16* y, int ldy, cudaStream_t s,
+                     bool pdl = false);
+
+// P3241 dfly_lcfront — a correction step's input rows and its gate + up in one launch: row t of the B ≤ 4 rows =
+// act_tok([L row t (as stored) ; RMS_rw(R row rrow[t])]) (rmsnorm_pair_q8's arithmetic with lw null and n 3072 — its
+// CTA's reduction order played by each CTA's warps — the codes and token scales in the CTA's shared memory), then the
+// two linears A, Bm (k 6144) on them — the decode chain of every gemm_i4 schedule (k_dec2's S 4 split, joined in k
+// order), A's and Bm's pairs one grid, their weights requested before griddepcontrol.wait (pdl). The bits of
+// rmsnorm_pair_q8 + dlin_gemm2 (dec2). eps as the norm's
+void dhead_pair_gu(const bf16* L, long ldl, const bf16* R, long ldr, const int* rrow, const bf16* rw, int B, float eps,
+                   const DLin& A, const DLin& Bm, bf16* ya, int lda, bf16* yb, int ldb, cudaStream_t s,
+                   bool pdl = false, bool l2 = false);  // l2 (P3242): the weights' requests evict_last in L2
+// P3242 dfly_lcl2: every 128-B line of the n ≤ 8 linears' packed bytes back to the normal L2 eviction priority
+// (applypriority .L2::evict_normal) — after the correction loop, so the lines it marked evict_last leave L2 as any
+void dhead_l2normal(const DLin* const* L, int n, cudaStream_t s);
+
+// P3247 dfly_lcpk — a correction step's work between its all-reduce and the next one as ONE persistent launch (one
+// CTA an SM, a cooperative launch, grid barriers between the phases): dhead_lco's tail on the whole vocabulary (with
+// P3242's L2 policies), the draw — sample_rows' untruncated rule: the argmax (temp ≤ 0) or, temp > 0, the weights of
+// sample.h's distribution summed per CTA (exact integers), the token of ⌊U·W / 2^64⌋ found in index order by its owner
+// CTA (U = Philox(seed, ctr, 0, 0)) — into tok, then (lcg non-null: not the last step) the next step's input rows
+// [zh row ; RMS_lce(emb row tok)] and gate / up (dhead_pair_gu's arithmetic), the SiLU rows and the down (dhead_silu_
+// down's) into lowp for the next all-reduce. The values, tokens and bits of dhead_lco + sample_rows + dhead_pair_gu +
+// dhead_silu_down. B ≤ 4; temp / seed / ctr [B] (the step's); yg / yu [B][lcg->n] scratch
+void dhead_lcpk(const bf16* lowp, int B, const bf16* scale, bf16* low, const DLin& lco, const bf16* L, long ldl,
+                float* out, long ldo, const int* slot, int step, int nd, float* qs, const float* temp,
+                const uint64_t* seed, const uint64_t* ctr, int* tok, bool drawn, const DLin* lcg, const DLin* lcu,
+                const DLin* lcd, const bf16* zh, const bf16* emb, const bf16* lce, float eps, bf16* yg, bf16* yu,
+                cudaStream_t s);
+
+// P3246 dfly_mlppk — a drafter layer's MLP between its two all-reduces as ONE persistent launch (one CTA an SM, a
+// cooperative launch, grid barriers between the phases): rmsnorm2_q8 (y not stored: a = the attention's all-reduced
+// output, w1 post_proj_norm, b the residual → sum_out, w2 post_attention_layernorm → out, q / qs), the gate / up
+// (mg ‖ mu → yg / yu), dhead_silu_q8's rows (→ q / qs) and the down (md → y) — each GEMM's pairs on the CTAs, k_dec3's
+// round-robin with the running sum in k order: the bits of rmsnorm2_q8 + dlin_gemm2 + dhead_silu_q8 + dlin_gemm.
+// M ≤ 32 rows of 3072
+void dhead_mlppk(const bf16* a, const bf16* w1, const bf16* b, const bf16* w2, int M, float eps, bf16* out,
+                 bf16* sum_out, uint8_t* q, float* qs, const DLin& mg, const DLin& mu, const DLin& md, bf16* yg,
+                 bf16* yu, bf16* y, cudaStream_t s);
 
 // ---- load: RTN INT4 g128 symmetric of the drafter's linears (host; our 4-bit drafter rule — drafts never change the
 // output). Per row, per 128-k group of the source values w (exact in fp32): s = bf16_rn(amax / 7.5) (compressed-tensors'

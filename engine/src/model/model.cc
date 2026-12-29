@@ -151,6 +151,32 @@ Lin Engine::lin(const std::vector<std::string>& names, int pack12) {
   return lins_.back();
 }
 
+// P4870 moe_in_split: rows r0 … r0 + n − 1 of a 12-bit-only Lin (P098 / P771: no bf16 copy) as a view of its copy —
+// the 12-bit layout is tile-major (768 B per 16-row tile and k32 block), the exception offsets absolute: the view's rows
+// are the Lin's rows, read by the same kernel with the same K split (each row's chains as in the whole Lin: same bits).
+// n 0 when the Lin has a bf16 copy (P774's fallback) or the rows are not whole 64-row CTA tiles.
+static Lin lin_rows(const Lin& L, int r0, int n) {
+  if (!L.pk || L.w || L.fmt != WMat::BF16 || L.npad != L.n || r0 % 64 || n % 64 || r0 + n > L.n) return Lin{};
+  Lin v = L;
+  v.n = n, v.npad = n;
+  v.pk = L.pk + size_t(r0 / 16) * (L.k / 32) * 768;
+  v.pk_base = L.pk_base + r0;
+  v.pk_xo = L.pk_xo + r0 / 16;
+  return v;
+}
+
+// P4871 dsa_qsplit: rows r0 … r0 + n − 1 of an e8b GemmLin as a view (its packed weights are tile-major — 512 B per
+// 16-row tile and k32 block —, the UE8M0 block scales [npad/16][k/128]); the K split kept (each row's arithmetic as in
+// the whole weight: gemm_e8.cuh, a row's bits never depend on the other rows or the schedule). n 0 when not possible.
+static GemmLin gemm_rows(const GemmLin& L, int r0, int n) {
+  if (L.fmt != kGemmFp8e8 || L.glu || L.groups != 1 || L.npad != L.n || r0 % 64 || n % 64 || r0 + n > L.n) return GemmLin{};
+  GemmLin v = L;
+  v.n = n, v.npad = n;
+  v.w = L.w + size_t(r0 / 16) * (L.k / 32) * 512;
+  v.s = L.s + size_t(r0 / 16) * (L.k / 128);
+  return v;
+}
+
 // An FP8 block 128 × 128 linear with BF16 block scales → kGemmFp8e8 after vLLM's UE8M0 re-rounding at load (design ③)
 GemmLin Engine::glin(const std::string& name) {
   if (w_->info(name).dtype != "F8_E4M3") qlog::fail("load", "%s: %s, expected F8_E4M3", name.c_str(), w_->info(name).dtype.c_str());
@@ -224,6 +250,27 @@ void Engine::load_attn(AttnW& a, const std::string& p, bool dsa, bool fp8, bool 
   if (dsa) {
     a.uv.uv_hi = all.uv_hi + size_t(16) * c_.rank * kVDim * kKvLora;
     a.uv.heads = 16;
+  }
+  // P2023 / P2060: the lossless 12-bit copies of W_UK (all a.uk heads) / W_UV (a.uv's heads) for the decode path
+  const bool k12 = patch::on(patch::attn_kvb12), v12 = patch::on(patch::attn_uv12);
+  if (k12 || v12) {
+    AttnWkvb t;
+    const int uv0 = dsa ? 16 * c_.rank : 0;
+    if (attn_wkvb_pack12_bf16(reinterpret_cast<const uint16_t*>(kvb.data()), 32, k12, uv0, v12 ? a.uv.heads : 0, t,
+                              [](void* e, size_t n) { return static_cast<Engine*>(e)->dev_alloc(n); }, this)) {
+      a.uk.uk12 = t.uk12;
+      a.uv.uv12 = t.uv12;
+    } else {
+      qlog::info("attn", "%skv_b: a 64-row tile over the 12-bit exception limit — the bf16 copies", q.c_str());
+    }
+  }
+  if (dsa && fp8 && patch::on(patch::dsa_qsplit)) {  // P4871: views of this rank's 16 heads' q_b rows and W_UK
+    a.gqb_h = gemm_rows(a.gqb, 16 * c_.rank * kQkDim, 16 * kQkDim);
+    a.uk_h = a.uk;
+    a.uk_h.heads = 16;
+    a.uk_h.uk_hi = a.uk.uk_hi + size_t(16) * c_.rank * kKvLora * kNope;
+    if (a.uk.uk_lo) a.uk_h.uk_lo = a.uk.uk_lo + size_t(16) * c_.rank * kKvLora * kNope;
+    if (a.uk.uk12.lo) a.uk_h.uk12 = attn_w12_heads(a.uk.uk12, 16 * c_.rank, kKvLora, kNope);
   }
   if (dsa && indexer) {  // IndexPool (replicated)
     const std::string ip = q + "compressed_indexer.";
@@ -308,6 +355,11 @@ void Engine::load_layer(int i) {
     f.moe.rlin = &f.router;
     if (!patch::on(patch::moe_route_seq)) want(p + "mlp.gate.weight", &f.moe.router);  // the old order's row-major copy
     want(p + "mlp.gate.e_score_correction_bias", &f.moe.bias);
+    if (patch::on(patch::moe_in_split)) {  // P4870: this rank's rows as views of the 12-bit copies
+      f.ldown_h = lin_rows(f.ldown, c_.rank * kLatent / 2, kLatent / 2);
+      f.router_h = lin_rows(f.router, c_.rank * kExperts / 2, kExperts / 2);
+      if (!f.ldown_h.n || !f.router_h.n) f.ldown_h = Lin{}, f.router_h = Lin{};
+    }
   }
   flush();
   if (!f.dense) load_experts(f, p);
@@ -410,6 +462,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   g1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2), u1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2);
   a1_ = dmalloc<bf16>(size_t(MR) * kDenseInter / 2);
   xl_ = dmalloc<bf16>(size_t(MR) * kLatent), yl_ = dmalloc<bf16>(size_t(MR) * kLatent);
+  if (patch::on(patch::dsa_qsplit)) q576h_ = dmalloc<bf16>(size_t(MR) * 16 * kKvRow);  // P4871
+  if (patch::on(patch::moe_in_split))  // P4870 (decode-path steps only: ≤ logit_rows rows)
+    xlh_ = dmalloc<bf16>(size_t(MR) * kLatent / 2), rlg_ = dmalloc<float>(size_t(MR) * kExperts / 2);
   post_a_ = dmalloc<float>(size_t(MR) * 4), post_f_ = dmalloc<float>(size_t(MR) * 4);
   ihc_ws_ = dmalloc<float>(ihc_ws_floats(MR));
   part_ = dmalloc<float>(size_t(2) * MR * kSlab), recv_ = dmalloc<float>(size_t(2) * MR * kSlab);
@@ -513,7 +568,8 @@ Engine::~Engine() {
                                               post_f_, ihc_ws_, part_, recv_, idx_y_, wq_, z32_, mw_, cand_, cand2_,
                                               ep4_, ep4f_, d_idx_, d_hash_, d_mids_, aws_, iws_, Rg_, fg_,
                                               hbuf_, pg_, lgh_, lg_, src_h_, src_sel_, sel_st_, kt_st_, mem_d_,
-                                              d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_})
+                                              d_taps_, tap_r_, tap_a_, tap_f_, tap_e_, tap_h_, tap_route_, tap_sel_,
+                                              xlh_, rlg_, q576h_})
     if (p) cudaFree(p);
   pc_.reset();
   comm_.reset();

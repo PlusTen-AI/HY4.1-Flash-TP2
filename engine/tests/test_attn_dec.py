@@ -3,7 +3,7 @@
 engine's shapes; 8K context): per kernel its µs inside a CUDA graph (calls back to back as in the step graph, each call
 on its own layer's buffers: L2-cold weights / caches), and each layer kind's chain as one graph — SWA: prep · core ·
 ring store · out (W_UV · gate); DSA: prep · idx proj epi · idx pool · idx query · idx select · idx merge · core (part)
-· merge2 · out. Rows 1 (B 1), 8 (B 1 × 8), 32 (B 4 × 8).
+· merge2 · out. Rows 1 (B 1), 8 (B 1 × 8), 32 (B 4 × 8); --rows also takes BxR (B sequences of R rows).
 
   --patch <variants>  ';' between variants, ',' between the patches of one: every output of both chains bitwise
                    against the defaults and the chains' µs of every arm (interleaved)
@@ -224,9 +224,13 @@ def setp(names, on):  # "-name": that patch off in the variant (back on after)
             m.patch(n, on)
 
 
-for R in (int(x) for x in a.rows.split(",")):
-    B = 4 if R == 32 else 1
-    R1 = 8 if R == 32 else R
+for spec in a.rows.split(","):
+    if "x" in spec:  # B x R: B sequences of R rows each
+        B, R1 = (int(v) for v in spec.split("x"))
+    else:
+        R = int(spec)
+        B = 4 if R == 32 else 1
+        R1 = 8 if R == 32 else R
     E = make(B, R1)
     nl = len(E["L"])
     sw, ds = k_swa(E), k_dsa(E)
@@ -261,7 +265,7 @@ for R in (int(x) for x in a.rows.split(",")):
         if not mk:
             bad.append(f"{E['M']} rows {'+'.join(v)}")
     t = time_graphs([x for pair in grs for x in pair])
-    print(f"[attnd] {E['M']} row(s) chain a layer SWA / DSA: off {t[0] / nl:.1f} / {t[1] / nl:.1f} µs · " + " · ".join(
+    print(f"[attnd] {E['M']} row(s) (B {E['B']}) chain a layer SWA / DSA: off {t[0] / nl:.1f} / {t[1] / nl:.1f} µs · " + " · ".join(
         f"[{'+'.join(v)}] {'same' if mk else 'DIFF'} {t[2 + 2 * i] / nl:.1f} / {t[3 + 2 * i] / nl:.1f}"
         for i, (v, mk) in enumerate(zip(VARIANTS, marks))), flush=True)
     del E

@@ -32,6 +32,10 @@ struct Engine::AttnW {
   IdxW idx;
   Lin iq;     // query_projection [2048, 1024] BF16
   Lin iproj;  // token_key_projection ‖ head_weight_projection [128 + 16, 3072] BF16 → fp32 (idx_proj_epi)
+  // P4871 dsa_qsplit (DSA FP8 layers): q_b's rows of this rank's 16 heads (a view of gqb) and W_UK of those heads (a
+  // view of uk, its 12-bit copy too); gqb_h.n 0 when not built
+  GemmLin gqb_h;
+  AttnWkvb uk_h;
 };
 
 struct Engine::FfnW {
@@ -39,6 +43,9 @@ struct Engine::FfnW {
   Lin gate, up, down;  // dense FFN (layer 0, 6912 a rank) or the shared expert (768 a rank); BF16
   Lin ldown, lup;      // MoE latent routed_expert_down / up (replicated)
   Lin router;          // P2616 moe_route_seq: mlp.gate.weight as a common BF16 linear (fp32 logits; replicated)
+  // P4870 moe_in_split: views of this rank's rows of ldown (768 of 1536) and the router (256 of 512) in their 12-bit
+  // copies (no memory of their own); n 0 when not built (the replicated path)
+  Lin ldown_h, router_h;
   MoeW moe;
   bf16* norm = nullptr;  // post_fc2_norm / combine_output_norm
 };

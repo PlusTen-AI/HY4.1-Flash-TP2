@@ -11,7 +11,9 @@
 #include "kernels/attn/attn.h"
 #include "kernels/dhead/dhead.h"
 #include "kernels/ihc/ihc.h"
+#include "kernels/linear/linear.h"
 #include "kernels/misc/misc.h"
+#include "kernels/sample/sample.h"
 
 namespace {
 using PLUS_NS::bf16;
@@ -511,9 +513,336 @@ std::vector<torch::Tensor> headq(torch::Tensor a, torch::Tensor b, torch::Tensor
   }
   return {H, zh, q, qs};
 }
+// ---- the correction loop (dfly.cc's P3217 path, one GPU: no all-reduce — lowp is the down's own output — and no
+// logit gather — Lf holds both halves already) ------------------------------------------------------------------------
+// w: [lcg codes, lcg scales, lcu codes, lcu scales, lcd codes, lcd scales, lco codes (whole), lco scales] (dlin
+// layouts, this rank's slices); zh bf16 [7·B, 3072] (RMS_hidden(H) step-major), emb bf16 [V, 3072], lce [3072], Lf bf16
+// [7·B, V], sscale bf16 [7], bonus int32 [B], slot int32 [B], temp fp32 [B] (0: greedy), seed u64 [B] (int64), ctr u64
+// [7·B]; qs fp32 [slots·7, V] (drawn: the q rows). skip: bit i leaves out launch i of a step (timing only: 1 the input
+// norm pair, 2 gate + up, 4 SiLU, 8 down, 16 dhead_lco, 32 sample_rows). iters loops (each after a 96 MiB read when
+// flush), graph: the loop captured once and replayed; ev: per-launch events (eager only, no PDL across them) →
+// [drafts int32 [7·B], dlg fp32 [7·B, V], low bf16 [7·B, 128], ms a loop, ms of each launch kind (6, ev only)].
+// form: bit 0 P3240 (dhead_silu_down for the SiLU + down: its time under "silu_q8", skip bit 4), bit 1 P3241
+// (dhead_pair_gu for the input norm pair + gate / up: under "gate+up", skip bit 2), bit 2 P3242 (L2 policies in
+// dhead_lco and — with bit 1 — dhead_pair_gu, the lines back to normal after the loop)
+std::vector<torch::Tensor> lcloop(std::vector<torch::Tensor> w, torch::Tensor zh, torch::Tensor emb, torch::Tensor lce,
+                                  torch::Tensor Lf, torch::Tensor sscale, torch::Tensor bonus, torch::Tensor slot,
+                                  torch::Tensor temp, torch::Tensor seed, torch::Tensor ctr, torch::Tensor qs, int skip,
+                                  int iters, bool flush, bool graph, bool ev, int form) {
+  TORCH_CHECK(w.size() == 8, "lcloop: 8 weight tensors");
+  auto ps = c10::cuda::getStreamFromPool();
+  c10::cuda::CUDAStreamGuard guard(ps);
+  auto s = cur();
+  using PLUS_NS::DLin;
+  auto mk = [&](int i) {
+    return PLUS_NS::dlin_make(p<uint8_t>(w[size_t(i)]), p<uint16_t>(w[size_t(i) + 1]), int(w[size_t(i)].size(0)),
+                              int(w[size_t(i)].size(1)) * 2, s);
+  };
+  DLin lcg = mk(0), lcu = mk(2), lcd = mk(4), lco = mk(6);
+  const int B = int(bonus.numel()), Q = 7, R = Q * B, V = lco.n, H = 3072, I = lcg.n;
+  const bool drawn = temp.gt(0).any().item<bool>();
+  auto ob = zh.options();
+  auto oq = ob.dtype(torch::kUInt8), of = ob.dtype(torch::kFloat32), oi = ob.dtype(torch::kInt32);
+  auto q8 = torch::empty({B, 2 * H}, oq), qsc = torch::empty({B}, of);
+  auto lg_g = torch::empty({B, I}, ob), lg_u = torch::empty({B, I}, ob), lowp = torch::empty({B, 128}, ob);
+  auto low = torch::zeros({R, 128}, ob), dlg = torch::zeros({R, V}, of), drafts = torch::zeros({R}, oi);
+  auto prob = torch::empty({B}, of), z0 = torch::zeros({B}, oi), topp = torch::ones({B}, of), minp = torch::zeros({B}, of);
+  auto zt = torch::zeros({B}, of), z64 = torch::zeros({B}, ob.dtype(torch::kInt64));
+  static torch::Tensor fl;
+  if (flush && !fl.defined()) fl = torch::ones({24 << 20}, of);
+  const auto* sd = reinterpret_cast<const uint64_t*>(seed.data_ptr());
+  const auto* ct = reinterpret_cast<const uint64_t*>(ctr.data_ptr());
+  std::vector<cudaEvent_t> ke;
+  const bool kev = ev && !graph;
+  int kn = 0;
+  auto mark = [&]() {
+    if (!kev) return;
+    if (size_t(kn) >= ke.size()) {
+      ke.emplace_back();
+      C10_CUDA_CHECK(cudaEventCreate(&ke.back()));
+    }
+    C10_CUDA_CHECK(cudaEventRecord(ke[size_t(kn++)], s));
+  };
+  std::vector<double> kms(6, 0.0);
+  auto loop = [&]() {
+    kn = 0;
+    mark();
+    for (int st = 0; st < Q; st++) {
+      const int* prev = st ? p<int>(drafts) + size_t(st - 1) * B : p<int>(bonus);
+      if ((form & 8) && st) {  // P3247: the front ran in the previous step's persistent launch
+      } else if (form & 2) {  // P3241 dfly_lcfront: the input rows inside the gate + up launch (its time under "gate+up")
+        mark();
+        if (!(skip & 2))
+          PLUS_NS::dhead_pair_gu(p<bf16>(zh) + size_t(st) * B * H, H, p<bf16>(emb), H, prev, p<bf16>(lce), B, 1e-5f,
+                                 lcg, lcu, p<bf16>(lg_g), I, p<bf16>(lg_u), I, s, true, (form & 4) != 0);
+        mark();
+      } else {
+        if (!(skip & 1))
+          PLUS_NS::rmsnorm_pair_q8(p<bf16>(zh) + size_t(st) * B * H, H, nullptr, nullptr, p<bf16>(emb), H, prev,
+                                   p<bf16>(lce), B, H, 1e-5f, p<uint8_t>(q8), 2 * H, p<float>(qsc), s);
+        mark();
+        if (!(skip & 2))
+          PLUS_NS::dlin_gemm2(lcg, lcu, p<uint8_t>(q8), p<float>(qsc), 2 * H, B, p<bf16>(lg_g), I, p<bf16>(lg_u), I, s,
+                              true, true);
+        mark();
+      }
+      if (form & 1) {  // P3240 dfly_lcmid: SiLU + quantization + down, one launch
+        if (!(skip & 4)) PLUS_NS::dhead_silu_down(p<bf16>(lg_g), p<bf16>(lg_u), B, lcd, p<bf16>(lowp), 128, s, true);
+        mark();
+        mark();
+      } else {
+        if (!(skip & 4)) PLUS_NS::dhead_silu_q8(p<bf16>(lg_g), p<bf16>(lg_u), B, I, p<uint8_t>(q8), I, p<float>(qsc), s);
+        mark();
+        if (!(skip & 8)) PLUS_NS::dlin_gemm(lcd, p<uint8_t>(q8), p<float>(qsc), I, B, p<bf16>(lowp), 128, s, true, true);
+        mark();
+      }
+      float* lg = p<float>(dlg) + size_t(st) * B * V;
+      if (form & 8) {  // P3247: tail + draw + the next step's front, one persistent launch
+        const bool nx = st + 1 < Q;
+        PLUS_NS::dhead_lcpk(p<bf16>(lowp), B, p<bf16>(sscale) + st, p<bf16>(low) + size_t(st) * B * 128, lco,
+                            p<bf16>(Lf) + size_t(st) * B * V, V, lg, V, p<int>(slot), st, Q,
+                            drawn ? p<float>(qs) : nullptr, drawn ? p<float>(temp) : p<float>(zt),
+                            drawn ? sd : reinterpret_cast<const uint64_t*>(z64.data_ptr()),
+                            drawn ? ct + size_t(st) * B : reinterpret_cast<const uint64_t*>(z64.data_ptr()),
+                            p<int>(drafts) + size_t(st) * B, drawn, nx ? &lcg : nullptr, nx ? &lcu : nullptr,
+                            nx ? &lcd : nullptr, p<bf16>(zh) + size_t(nx ? st + 1 : st) * B * H, p<bf16>(emb),
+                            p<bf16>(lce), 1e-5f, p<bf16>(lg_g), p<bf16>(lg_u), s);
+        mark();
+        mark();
+        continue;
+      }
+      if (!(skip & 16))
+        PLUS_NS::dhead_lco(p<bf16>(lowp), B, p<bf16>(sscale) + st, p<bf16>(low) + size_t(st) * B * 128, lco,
+                           p<bf16>(Lf) + size_t(st) * B * V, V, lg, V, p<int>(slot), st, Q,
+                           drawn ? p<float>(qs) : nullptr, s, true, (form & 4) != 0);
+      mark();
+      int* out = p<int>(drafts) + size_t(st) * B;
+      if (!(skip & 32)) {
+        if (drawn)
+          PLUS_NS::sample_rows(lg, B, V, p<float>(temp), p<int>(z0), p<float>(topp), p<float>(minp), sd, ct + size_t(st) * B,
+                               out, p<float>(prob), s);
+        else
+          PLUS_NS::sample_rows(lg, B, V, p<float>(zt), p<int>(z0), p<float>(topp),
+                               reinterpret_cast<const uint64_t*>(z64.data_ptr()),
+                               reinterpret_cast<const uint64_t*>(z64.data_ptr()), out, p<float>(prob), s);
+      }
+      mark();
+    }
+    if (form & 12) {  // P3242 / P3247: the loop's evict_last lines back to the normal priority
+      const DLin* rg[3] = {&lco, &lcg, &lcu};
+      PLUS_NS::dhead_l2normal(rg, (form & 10) ? 3 : 1, s);
+    }
+  };
+  loop();  // (eager once: one-time device queries of sample_rows before any capture)
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  cudaGraphExec_t gx = nullptr;
+  if (graph) {
+    cudaGraph_t gr = nullptr;
+    C10_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    loop();
+    C10_CUDA_CHECK(cudaStreamEndCapture(s, &gr));
+    C10_CUDA_CHECK(cudaGraphInstantiate(&gx, gr, 0));
+    C10_CUDA_CHECK(cudaGraphDestroy(gr));
+  }
+  std::vector<cudaEvent_t> e(2 * size_t(iters));
+  for (auto& x : e) C10_CUDA_CHECK(cudaEventCreate(&x));
+  double tot = 0;
+  for (int i = 0; i < iters; i++) {
+    if (flush) (void)fl.sum();
+    C10_CUDA_CHECK(cudaEventRecord(e[2 * size_t(i)], s));
+    if (gx) C10_CUDA_CHECK(cudaGraphLaunch(gx, s));
+    else loop();
+    C10_CUDA_CHECK(cudaEventRecord(e[2 * size_t(i) + 1], s));
+    if (kev) {
+      C10_CUDA_CHECK(cudaStreamSynchronize(s));
+      for (int j = 0; j + 1 < kn; j++) {
+        float ms = 0;
+        C10_CUDA_CHECK(cudaEventElapsedTime(&ms, ke[size_t(j)], ke[size_t(j) + 1]));
+        kms[size_t(j % 6)] += ms;
+      }
+    }
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  for (int i = 0; i < iters; i++) {
+    float ms = 0;
+    C10_CUDA_CHECK(cudaEventElapsedTime(&ms, e[2 * size_t(i)], e[2 * size_t(i) + 1]));
+    tot += ms;
+  }
+  for (auto& x : e) cudaEventDestroy(x);
+  for (auto& x : ke) cudaEventDestroy(x);
+  if (gx) cudaGraphExecDestroy(gx);
+  for (DLin* l : {&lcg, &lcu, &lcd, &lco}) PLUS_NS::dlin_free(*l);
+  auto km = torch::empty({6}, torch::kFloat64);
+  for (int j = 0; j < 6; j++) km[j] = kms[size_t(j)] / std::max(1, iters);
+  return {drafts, dlg, low, torch::tensor({tot / iters}), km};
+}
+// P3240: g, u bf16 [B, n], the down (codes / scales, dlin layout [128, n]) → fused: dhead_silu_down (pdl as given), else
+// dhead_silu_q8 + dlin_gemm (dec2) → y bf16 [B, 128]
+torch::Tensor sdn(torch::Tensor g, torch::Tensor u, torch::Tensor codes, torch::Tensor sc, bool fused, bool pdl) {
+  auto s = cur();
+  const int B = int(g.size(0)), n = int(g.size(1));
+  PLUS_NS::DLin L = PLUS_NS::dlin_make(p<uint8_t>(codes), p<uint16_t>(sc), int(codes.size(0)), n, s);
+  auto y = torch::full({B, L.n}, 7.f, g.options());
+  if (fused) {
+    PLUS_NS::dhead_silu_down(p<bf16>(g), p<bf16>(u), B, L, p<bf16>(y), L.n, s, pdl);
+  } else {
+    auto q = torch::empty({B, n}, g.options().dtype(torch::kUInt8));
+    auto qs = torch::empty({B}, g.options().dtype(torch::kFloat32));
+    PLUS_NS::dhead_silu_q8(p<bf16>(g), p<bf16>(u), B, n, p<uint8_t>(q), n, p<float>(qs), s);
+    PLUS_NS::dlin_gemm(L, p<uint8_t>(q), p<float>(qs), n, B, p<bf16>(y), L.n, s, true, true);
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  PLUS_NS::dlin_free(L);
+  return y;
+}
+// P3241: L bf16 [B, 3072] (left halves as stored), R bf16 [rows, 3072] + rrow int32 [B], rw [3072], gate / up codes and
+// scales (dlin layout [n, 6144]) → fused: dhead_pair_gu (pdl as given), else rmsnorm_pair_q8 + dlin_gemm2 (dec2) →
+// [ya, yb] bf16 [B, n]
+std::vector<torch::Tensor> pgu(torch::Tensor L, torch::Tensor R, torch::Tensor rrow, torch::Tensor rw, torch::Tensor ca,
+                               torch::Tensor sa, torch::Tensor cb, torch::Tensor sb, bool fused, bool pdl) {
+  auto s = cur();
+  const int B = int(L.size(0)), n = int(L.size(1));
+  PLUS_NS::DLin A = PLUS_NS::dlin_make(p<uint8_t>(ca), p<uint16_t>(sa), int(ca.size(0)), 2 * n, s);
+  PLUS_NS::DLin Bm = PLUS_NS::dlin_make(p<uint8_t>(cb), p<uint16_t>(sb), int(cb.size(0)), 2 * n, s);
+  auto ya = torch::full({B, A.n}, 7.f, L.options()), yb = torch::full({B, Bm.n}, 7.f, L.options());
+  if (fused) {
+    PLUS_NS::dhead_pair_gu(p<bf16>(L), n, p<bf16>(R), n, p<int>(rrow), p<bf16>(rw), B, 1e-5f, A, Bm, p<bf16>(ya), A.n,
+                           p<bf16>(yb), Bm.n, s, pdl);
+  } else {
+    auto q = torch::empty({B, 2 * n}, L.options().dtype(torch::kUInt8));
+    auto qs = torch::empty({B}, L.options().dtype(torch::kFloat32));
+    PLUS_NS::rmsnorm_pair_q8(p<bf16>(L), n, nullptr, nullptr, p<bf16>(R), n, p<int>(rrow), p<bf16>(rw), B, n, 1e-5f,
+                             p<uint8_t>(q), 2 * n, p<float>(qs), s);
+    PLUS_NS::dlin_gemm2(A, Bm, p<uint8_t>(q), p<float>(qs), 2 * n, B, p<bf16>(ya), A.n, p<bf16>(yb), Bm.n, s, true,
+                        true);
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  PLUS_NS::dlin_free(A), PLUS_NS::dlin_free(Bm);
+  return {ya, yb};
+}
+// ---- P3243–P3245 checks: the split forms beside the whole ones ------------------------------------------------------
+// P3243: w bf16 bits int16 cpu [n, k], x bf16 cuda [M, k] → [whole [M, n], rows 0 … n/2 − 1, rows n/2 … n − 1] (each
+// half a Lin of its own at the whole one's K split, as dfly.cc loads them)
+std::vector<torch::Tensor> lsplit(torch::Tensor w, torch::Tensor x) {
+  TORCH_CHECK(!w.is_cuda() && w.is_contiguous(), "lsplit: w cpu");
+  auto s = cur();
+  const int n = int(w.size(0)), k = int(w.size(1)), M = int(x.size(0));
+  const uint8_t* wb = reinterpret_cast<const uint8_t*>(w.data_ptr());
+  PLUS_NS::Lin F = PLUS_NS::lin_make(PLUS_NS::WMat::BF16, n, k, wb, nullptr);
+  PLUS_NS::Lin H0 = PLUS_NS::lin_make(PLUS_NS::WMat::BF16, n / 2, k, wb, nullptr, F.split);
+  PLUS_NS::Lin H1 = PLUS_NS::lin_make(PLUS_NS::WMat::BF16, n / 2, k, wb + size_t(n / 2) * k * 2, nullptr, F.split);
+  auto yf = torch::empty({M, n}, x.options()), y0 = torch::empty({M, n / 2}, x.options()),
+       y1 = torch::empty({M, n / 2}, x.options());
+  PLUS_NS::lin_forward(F, p<bf16>(x), p<bf16>(yf), M, s);
+  PLUS_NS::lin_forward(H0, p<bf16>(x), p<bf16>(y0), M, s);
+  PLUS_NS::lin_forward(H1, p<bf16>(x), p<bf16>(y1), M, s);
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  PLUS_NS::lin_free(F), PLUS_NS::lin_free(H0), PLUS_NS::lin_free(H1);
+  return {yf, y0, y1};
+}
+// P3244: q_b codes / scales (dlin layout [H·256, k]) on (q8 [M, k], qs [M]); W_UK uk bf16 [H, 512, 192] → [q576 of all
+// H heads [M, H, 576], of heads 0 … H/2 − 1 (q_b rows view + uk view), of heads H/2 … H − 1]; rows: positions 4000 + m
+std::vector<torch::Tensor> qsplit(torch::Tensor codes, torch::Tensor sc, torch::Tensor q8, torch::Tensor qs,
+                                  torch::Tensor uk) {
+  auto s = cur();
+  const int N = int(codes.size(0)), k = int(codes.size(1)) * 2, M = int(q8.size(0)), H = int(uk.size(0)), Hh = H / 2;
+  PLUS_NS::DLin F = PLUS_NS::dlin_make(p<uint8_t>(codes), p<uint16_t>(sc), N, k, s);
+  std::vector<PLUS_NS::AttnRow> hr(static_cast<size_t>(M));
+  for (int r = 0; r < M; r++) hr[size_t(r)] = PLUS_NS::AttnRow{4000 + r, 0, 0, 4000, 4000 + M - 1};
+  auto rows = torch::empty({M * int(sizeof(PLUS_NS::AttnRow))}, q8.options().dtype(torch::kUInt8));
+  C10_CUDA_CHECK(cudaMemcpyAsync(rows.data_ptr(), hr.data(), hr.size() * sizeof(PLUS_NS::AttnRow),
+                                 cudaMemcpyHostToDevice, s));
+  const auto* rp = reinterpret_cast<const PLUS_NS::AttnRow*>(rows.data_ptr());
+  auto ob = q8.options().dtype(torch::kBFloat16);
+  std::vector<torch::Tensor> out;
+  for (int part = -1; part < 2; part++) {  // −1: all heads; 0 / 1: a half
+    const int nh = part < 0 ? H : Hh, h0 = part < 0 ? 0 : part * Hh;
+    PLUS_NS::DLin L = part < 0 ? F : PLUS_NS::dlin_rows(F, h0 * 256, nh * 256);
+    auto qq = torch::empty({M, nh, 256}, ob), q576 = torch::empty({M, nh, 576}, ob);
+    PLUS_NS::dlin_gemm(L, p<uint8_t>(q8), p<float>(qs), k, M, p<bf16>(qq), nh * 256, s, true, true);
+    PLUS_NS::AttnWkvb w{};
+    w.uk_hi = p<bf16>(uk) + size_t(h0) * 512 * 192, w.heads = nh;
+    PLUS_NS::attn_q_absorb(p<bf16>(qq), w, rp, M, 1e7f, p<bf16>(q576), s);
+    out.push_back(q576);
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  PLUS_NS::dlin_free(F);
+  return out;
+}
+// P3246: a layer's post-attention norms + MLP as dfly.cc runs them on M rows — form 0: rmsnorm2_q8, dlin_gemm2 (dec2,
+// PDL), dhead_silu_q8, dlin_gemm; 1: dhead_mlppk. codes / scales: mlp gate, up [4608, 3072], down [3072, 4608] (dlin
+// layout); a (the all-reduced attention output), b (the residual) [M, 3072], w1 / w2 [3072]. iters calls (a 96 MiB read
+// before each when flush; graph: captured once, replayed) → [out, sum_out, gate, up, y, ms a call]
+std::vector<torch::Tensor> mlp(std::vector<torch::Tensor> codes, std::vector<torch::Tensor> scs, torch::Tensor a,
+                               torch::Tensor b, torch::Tensor w1, torch::Tensor w2, int form, int iters, bool flush,
+                               bool graph) {
+  auto ps = c10::cuda::getStreamFromPool();
+  c10::cuda::CUDAStreamGuard guard(ps);
+  auto s = cur();
+  std::vector<PLUS_NS::DLin> L(3);
+  for (int i = 0; i < 3; i++)
+    L[size_t(i)] = PLUS_NS::dlin_make(p<uint8_t>(codes[size_t(i)]), p<uint16_t>(scs[size_t(i)]),
+                                      int(codes[size_t(i)].size(0)), int(codes[size_t(i)].size(1)) * 2, s);
+  const int M = int(a.size(0)), H = 3072, I = L[0].n;
+  auto ob = a.options();
+  auto out = torch::zeros({M, H}, ob), sum = torch::zeros({M, H}, ob), yg = torch::zeros({M, I}, ob),
+       yu = torch::zeros({M, I}, ob), y = torch::zeros({M, H}, ob);
+  auto q = torch::zeros({M, I}, ob.dtype(torch::kUInt8)), qs = torch::zeros({M}, ob.dtype(torch::kFloat32));
+  static torch::Tensor fl;
+  if (flush && !fl.defined()) fl = torch::ones({24 << 20}, ob.dtype(torch::kFloat32));
+  auto one = [&]() {
+    if (form == 1) {
+      PLUS_NS::dhead_mlppk(p<bf16>(a), p<bf16>(w1), p<bf16>(b), p<bf16>(w2), M, 1e-5f, p<bf16>(out), p<bf16>(sum),
+                           p<uint8_t>(q), p<float>(qs), L[0], L[1], L[2], p<bf16>(yg), p<bf16>(yu), p<bf16>(y), s);
+      return;
+    }
+    PLUS_NS::rmsnorm2_q8(p<bf16>(a), p<bf16>(w1), nullptr, p<bf16>(b), p<bf16>(w2), M, H, 1e-5f, p<bf16>(out),
+                         p<bf16>(sum), p<uint8_t>(q), H, p<float>(qs), s);
+    PLUS_NS::dlin_gemm2(L[0], L[1], p<uint8_t>(q), p<float>(qs), H, M, p<bf16>(yg), I, p<bf16>(yu), I, s, true, true);
+    PLUS_NS::dhead_silu_q8(p<bf16>(yg), p<bf16>(yu), M, I, p<uint8_t>(q), I, p<float>(qs), s);
+    PLUS_NS::dlin_gemm(L[2], p<uint8_t>(q), p<float>(qs), I, M, p<bf16>(y), H, s, true, true);
+  };
+  one();
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  cudaGraphExec_t gx = nullptr;
+  if (graph) {
+    cudaGraph_t gr = nullptr;
+    C10_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    one();
+    C10_CUDA_CHECK(cudaStreamEndCapture(s, &gr));
+    C10_CUDA_CHECK(cudaGraphInstantiate(&gx, gr, 0));
+    C10_CUDA_CHECK(cudaGraphDestroy(gr));
+  }
+  std::vector<cudaEvent_t> ev(2 * size_t(iters));
+  for (auto& e : ev) C10_CUDA_CHECK(cudaEventCreate(&e));
+  for (int i = 0; i < iters; i++) {
+    if (flush) (void)fl.sum();
+    C10_CUDA_CHECK(cudaEventRecord(ev[2 * size_t(i)], s));
+    if (gx) C10_CUDA_CHECK(cudaGraphLaunch(gx, s));
+    else one();
+    C10_CUDA_CHECK(cudaEventRecord(ev[2 * size_t(i) + 1], s));
+  }
+  C10_CUDA_CHECK(cudaStreamSynchronize(s));
+  double tot = 0;
+  for (int i = 0; i < iters; i++) {
+    float ms = 0;
+    C10_CUDA_CHECK(cudaEventElapsedTime(&ms, ev[2 * size_t(i)], ev[2 * size_t(i) + 1]));
+    tot += ms;
+  }
+  for (auto& e : ev) cudaEventDestroy(e);
+  if (gx) cudaGraphExecDestroy(gx);
+  for (auto& l : L) PLUS_NS::dlin_free(l);
+  return {out, sum, yg, yu, y, torch::tensor({tot / std::max(1, iters)})};
+}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("mlp", &mlp);
+  m.def("lsplit", &lsplit);
+  m.def("qsplit", &qsplit);
+  m.def("pgu", &pgu);
+  m.def("sdn", &sdn);
+  m.def("lcloop", &lcloop);
   m.def("lco", &lco);
   m.def("headq", &headq);
   m.def("lists", &lists);
