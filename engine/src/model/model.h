@@ -346,7 +346,8 @@ class Engine {
   float *post_a_, *post_f_, *ihc_ws_, *part_, *recv_, *idx_y_, *wq_, *z32_, *mw_, *ep32_;
   // P4803 dsa_hsplit (this step: a prompt chunk of one sequence whose DSA cores run head-split): its first position and
   // slot; attn_core_hs's workspace; the peer's rows before the chunk land in recv_ (free in such a step)
-  bool hs_on_ = false;
+  bool hs_plan_ = false;  // the plan may need dsa.ctx
+  bool hs_on_ = false;    // this step uses head-split attention
   int hs_p0_ = 0, hs_slot_ = 0, hs_max_p0_ = 0;
   int* hs_ws_ = nullptr;  // attn_core_hs's union records (lanes side by side)
   static constexpr int kHsMaxP0 = 131072;  // chunks starting later keep the position split

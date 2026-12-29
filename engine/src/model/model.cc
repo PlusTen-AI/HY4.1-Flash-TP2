@@ -1375,8 +1375,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // P4803 dsa_hsplit: a prompt chunk of one sequence from 65 rows (the prefill rule's calls) starting at a multiple of
   // 512 positions ≤ kHsMaxP0 — its DSA cores take this rank's 16 heads over every listed key (layer.cc dsa.ctx /
   // dsa.core); the peer's rows before the chunk (its local rows 0 … p0 / 2 − 1) are gathered into recv_
-  hs_on_ = !dec_kind && B == 1 && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) &&
-           pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ && pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
+  // build_dec handles both eager prefill and decode/verify. Only gate the plan on inputs in Program::plan's key.
+  // At M >= 65 only decode/verify can have side streams. Keep their L2 prefetch windows unchanged.
+  hs_plan_ = !pm.sides && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3);
+  hs_on_ = hs_plan_ && !dec_kind && B == 1 && pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ &&
+           pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
   hs_p0_ = pos[0], hs_slot_ = slot[0];
   chk_begin(s_);
   chk_layer(-1);

@@ -134,7 +134,8 @@ void Engine::build_program() {
   // attn.out folds the partials itself, the dsa.merge op launches nothing
   auto pring = [this](const PCtx& c) { return !is_dsa(c.layer) && patch::on(patch::attn_prep_ring) && c.n <= ring_ - kWindow; };
   auto outmg = [this, oq8](const PCtx& c) {
-    return is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) &&
+    // Even a large chunk can end in a short lane. Head-split attention writes o_ directly and has no partials.
+    return !hs_on_ && is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) &&
            !(!taps_.empty() && c.layer == dbg_layer);
   };
   // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
@@ -439,11 +440,11 @@ void Engine::build_program() {
   };
   auto dsa_ops = [&](std::vector<POp>& v) {
     {  // P4803 dsa_hsplit: the peer's cache rows of the positions before this chunk (its local rows 0 … p0 / 2 − 1, one
-       // contiguous run of the slot's rows) → recv_ [rank][p0 / 2][576], once a chunk (the first lane), hoisted under
-       // the previous FFN front; nothing in decode plans or a step without the split
+       // contiguous run of the slot's rows) → recv_ [rank][p0 / 2][576], once per chunk in eager prefill or on the
+       // first lane. A cached eager plan can serve different slots, sequence counts and starting positions.
       POp o = op("dsa.ctx", {}, {}, Rows::kCols);
       o.coll.kind = PColl::kCustom, o.coll.reads = {}, o.coll.writes = {b.HSP}, o.coll.window = 0;
-      o.coll.on = [] { return false; };
+      o.coll.on = [this] { return hs_plan_; };
       o.coll.custom = [this](const PCtx& c, PComm&, bool async) -> int {
         if (!hs_on_ || hs_p0_ == 0 || c.r0 != 0) return -1;
         const size_t bytes = size_t(hs_p0_ / 2) * kKvRow * 2;
