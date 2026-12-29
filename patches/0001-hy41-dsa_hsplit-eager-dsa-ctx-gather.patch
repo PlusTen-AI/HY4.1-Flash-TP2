@@ -1,0 +1,14 @@
+diff --git a/engine/src/model/layer.cc b/engine/src/model/layer.cc
+index 8a74a78..9f2cbd4 100644
+--- a/engine/src/model/layer.cc
++++ b/engine/src/model/layer.cc
+@@ -422,7 +422,8 @@ void Engine::build_program() {
+        // the previous FFN front; nothing in decode plans or a step without the split
+       POp o = op("dsa.ctx", {}, {}, Rows::kCols);
+       o.coll.kind = PColl::kCustom, o.coll.reads = {}, o.coll.writes = {b.HSP}, o.coll.window = 0;
+-      o.coll.on = [] { return false; };
++      // (no coll.on gate: the custom lambda itself returns -1 unless hs_on_ && hs_p0_ != 0 && c.r0 == 0;
++      //  build_dec skips a collective whose on() is false, which left eager prompt chunks without the peer gather)
+       o.coll.custom = [this](const PCtx& c, PComm&, bool async) -> int {
+         if (!hs_on_ || hs_p0_ == 0 || c.r0 != 0) return -1;
+         const size_t bytes = size_t(hs_p0_ / 2) * kKvRow * 2;

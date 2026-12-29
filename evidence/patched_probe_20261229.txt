@@ -1,0 +1,9 @@
+# url=http://192.168.1.240:8000/v1/chat/completions model=home-spark1 effort=high filler=lorem temp=0.0 max_tokens=48
+# VERIFY each request shows (reused 0) in docker logs hy41-tp2-plus
+target=8300 actual=8300 R=108 M~=107 SANE finish=length out=48 dt=3.0s rc='We need answer to user. Need reason maybe simple. Need determine final exactly OK. Need en' ct=''
+target=8832 actual=8834 R=642 M~=641 SANE finish=length out=48 dt=2.9s rc='We need answer to user. Need reason. User says "[zm82wnjybcv] Read the filler, then answer' ct=''
+target=9216 actual=9215 R=1023 M~=1022 SANE finish=length out=48 dt=3.1s rc='We need answer to user. Need reason here. Need parse user. They gave "[zujb1vigs53] Read t' ct=''
+target=9217 actual=9216 R=1024 M~=1023 SANE finish=length out=48 dt=2.8s rc='We need answer to user. Need reason. User says "[zgikts4jss1] Read the filler, then answer' ct=''
+target=9218 actual=9218 R=1026 M~=1025 SANE finish=length out=48 dt=2.9s rc='We need answer to user. Need reason. User says "[zqtbhhk3ejn] Read the filler, then answer' ct=''
+target=17009 actual=17012 R=628 M~=627 SANE finish=length out=48 dt=4.6s rc='We need answer to user. Need reason: User says [zmsrwbgnol2] Read filler, then answer. Hug' ct=''
+target=25216 actual=25219 R=643 M~=642 SANE finish=length out=48 dt=6.8s rc='We need answer to user. Need reason. User asks with tag [zxektcypvaq] Read filler, then an' ct=''

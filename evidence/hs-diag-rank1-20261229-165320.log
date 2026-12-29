@@ -1,0 +1,28 @@
+ninja: no work to do.
+[36m[engine][0m rank1 · patches: P001 rdma_ar, P004 gemm_tune, P013 lin_pack12, P061 lin_pdl, P075 ar_lanes, P076 rdma_gather, P077 ar_pdl, P079 ar_staging, P098 lin12_prefill, P114 lin_pair, P118 ar_bf_post, P119 ar_host_seq, P120 ar_plan, P125 kv_pool, P131 rdma_ce, P146 prefix_ckpt, P165 lin_small2, P168 copy_draft, P201 step_graph, P260 pf_lanes, P261 pf_sp, P350 l2pf, P380 dec_pdl, P383 graph_split, P530 conc_rows, P531 graph_cache, P670 lin_split_pf, P671 lin_parts, P672 side_chain, P673 whole_lanes, P684 spec_adapt, P708 rdma_replay_seq, P709 ring_bulk, P751 draft_graph, P754 attn_side, P755 shared_side, P756 engram_early, P757 route_side, P774 lin12_exc, P775 lin12_split_pf, P776 lin12_add, P778 lin12_glu, P779 lin12_cl_sum, P780 lin12_seq, P809 spec_greedy, P900 tune, P1022 f8_rast, P1027 f8_mid16, P2020 attn_core_pf, P2021 attn_pf2, P2022 attn_dec, P2025 attn_pf3, P2026 attn_mrow, P2037 lat_pf_pers, P2039 attn_prep_ring, P2041 attn_out_mg, P2043 attn_pf_rows, P2047 lat_pf_free, P2049 attn_pf_rows_sp, P2110 idx_sample_once, P2113 idx_pf_hist, P2114 idx_pf_sel, P2116 idx_score_pf, P2117 idx_score3, P2118 idx_mdec, P2124 idx_csel_map, P2125 idx_pool_db, P2126 idx_tight, P2410 ihc_onepass, P2411 ihc_pdl, P2412 ihc_norm, P2604 moe_route_pf, P2610 moe_route_ps, P2616 moe_route_seq, P2729 moe_pf_fuse, P2730 moe_pf_pw, P2731 moe_dec_fused, P2732 moe_pf_epi, P2802 engram_post, P2803 engram_bias, P3201 prob_draft, P3210 dfly_i4dec, P3211 dfly_actq, P3212 dfly_pdl, P3214 dfly_prepq, P3215 dfly_qbgate, P3216 dfly_fuse2, P3217 dfly_lclocal, P3218 dfly_fuse3, P3219 dfly_l2pf, P4780 out_q8, P4781 q_fuse, P4782 ihc_sp, P4783 shared_lanes, P4784 gate_q8, P4800 pf_res, P4802 out_gpre, P4803 dsa_hsplit
+[36m[comm][0m rank1 · NCCL TP2 · 10.100.0.1:29691 · 367 ms
+[36m[rdma][0m rank1 · RDMA AR · 2 rails rocep1s0f1/3,roceP2p1s0f1/3 · staging 132 MiB · proxy CPU 19 · LL ≤ 8 KiB · 203 ms
+[36m[rdma][0m rank1 · pair · all-reduce over 2 rails · 203 ms
+[36m[linear][0m 3072×6912: no 12-bit copy (P774: 4608789 exceptions, 21.71 %, up to 24232 a 16-row tile) — the bf16 copy
+[36m[linear][0m 3072×768: no 12-bit copy (P774: 8286 exceptions, 0.35 %, up to 65 a 16-row tile) — the bf16 copy
+[36m[linear][0m 3072×768: no 12-bit copy (P774: 11229 exceptions, 0.48 %, up to 78 a 16-row tile) — the bf16 copy
+[36m[linear][0m 3072×768: no 12-bit copy (P774: 3718 exceptions, 0.16 %, up to 31 a 16-row tile) — the bf16 copy
+[36m[load][0m rank1 · layers 0–6 · 5 s
+[36m[load][0m rank1 · layers 0–13 · 8 s
+[36m[load][0m rank1 · layers 0–20 · 12 s
+[36m[load][0m rank1 · layers 0–27 · 16 s
+[36m[load][0m rank1 · layers 0–34 · 19 s
+[36m[load][0m rank1 · layers 0–41 · 23 s
+[36m[vision][0m tower 27 blocks + merger · weights 0.903 GiB · own buffers 0.088 GiB (out, staging 8192 rows, pixels) · 0.320 GiB of the call's buffers in donors
+[36m[engine][0m rank1 · loaded in 25 s · 1 slots × 16384 positions (DSA 16384 rows / 8192 IndexPool pages a slot, SWA ring 576) · max_rows 8192 · logit_rows 64 · GPU free 63.2 GiB · MemAvailable 68.8 GiB
+[36m[engram][0m rank1 · heads 8–15 of 4 layers · fp8 rows · 30.1 GiB managed · read 11 s (O_DIRECT) · 11 s · MemAvailable 38.4 GiB
+hs-on eager M=65 vs lanes 1024: equal=False maxdiff=0.630593 meandiff=0.0455646 finite=True
+hs-on eager M=640 vs lanes 1024: equal=False maxdiff=1.08802 meandiff=0.0851001 finite=True
+hs-on eager M=1023 vs lanes 1024: equal=False maxdiff=0.786069 meandiff=0.0650758 finite=True
+hs-on forced-eager M=1024 vs lanes M=1024: equal=False maxdiff=1.43981 meandiff=0.141347 finite=True
+hs-on M=1025 start=0 outmg ON vs OFF: equal=True maxdiff=0 meandiff=0 finite=True
+hs-on M=1025 start=8192 outmg ON vs OFF: equal=True maxdiff=0 meandiff=0 finite=True
+hs-off eager M=65 vs lanes 1024: equal=True maxdiff=0 meandiff=0 finite=True
+hs-off eager M=640 vs lanes 1024: equal=True maxdiff=0 meandiff=0 finite=True
+hs-off eager M=1023 vs lanes 1024: equal=True maxdiff=0 meandiff=0 finite=True
+hs-off forced-eager M=1024 vs lanes M=1024: equal=True maxdiff=0 meandiff=0 finite=True

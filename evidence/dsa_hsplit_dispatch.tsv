@@ -1,0 +1,44 @@
+case	setting	M	start	step	hs	hs_calls	valid_merges	stock_ctx_gathers	stock_missing	stock_invalid_merges	stock_ctx_prefetches	deletion_ctx_gathers	deletion_missing	deletion_invalid_merges	deletion_ctx_prefetches	combined_ctx_gathers	combined_missing	combined_invalid_merges	combined_ctx_prefetches
+1	default	1	8192	decode	0	0	12	0	0	0	0	0	0	0	12	0	0	0	0
+2	default	8	8192	verify	0	0	12	0	0	0	0	0	0	0	12	0	0	0	0
+3	default	64	8192	small prefill	0	0	0	0	0	0	0	0	0	0	12	0	0	0	0
+4	default	65	0	eager	1	12	0	0	0	0	0	0	0	0	0	0	0	0	0
+5	default	65	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+6	default	65	8193	eager	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+7	default	65	512	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+8	default	65	8192	verify	0	0	0	0	0	0	0	0	0	0	12	0	0	0	0
+9	default	128	8192	verify	0	0	0	0	0	0	0	0	0	0	12	0	0	0	0
+10	default	640	8193	eager	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+11	default	640	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+12	default	640	0	eager	1	12	0	0	0	0	0	0	0	0	0	0	0	0	0
+13	default	640	8192	batch	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+14	default	640	16384	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+15	default	640	131072	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+16	default	640	131584	eager	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+17	default	1023	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+18	default	1024	8192	lanes	1	24	0	12	0	0	0	12	0	0	0	12	0	0	0
+19	default	1024	0	lanes	1	24	0	0	0	0	0	0	0	0	0	0	0	0	0
+20	one requested lane	1024	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+21	one requested lane	8192	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+22	default	1000	4096	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+23	default	119	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+24	default	642	24576	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+25	default	1025	8192	lanes	1	36	0	12	0	1	0	12	0	1	0	12	0	0	0
+26	default	1025	0	lanes	1	36	0	0	0	1	0	0	0	1	0	0	0	0	0
+27	default	1026	8192	lanes	1	24	0	12	0	0	0	12	0	0	0	12	0	0	0
+28	default	1537	8192	lanes	1	36	0	12	0	1	0	12	0	1	0	12	0	0	0
+29	default	2049	8192	lanes	1	36	0	12	0	1	0	12	0	1	0	12	0	0	0
+30	default	3074	8192	lanes	1	48	0	12	0	1	0	12	0	1	0	12	0	0	0
+31	default	4099	8192	lanes	1	60	0	12	0	1	0	12	0	1	0	12	0	0	0
+32	default	1025	8193	lanes	0	0	1	0	0	0	0	0	0	0	0	0	0	0	0
+33	out_q8 off	1025	8192	lanes	1	36	0	12	0	12	0	12	0	12	0	12	0	0	0
+34	attn_out_mg off	1025	8192	lanes	1	36	0	12	0	0	0	12	0	0	0	12	0	0	0
+35	sync	65	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+36	sync	1024	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+37	conc_rows off	65	8192	verify	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+38	conc_rows off	65	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+39	pf_lanes off	1024	8192	eager	1	12	0	0	12	0	0	12	0	0	0	12	0	0	0
+40	dsa_hsplit off	640	8192	eager	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+41	dsa_hsplit off	8	8192	verify	0	0	12	0	0	0	0	0	0	0	12	0	0	0	0
+42	dsa_hsplit off	1024	8192	lanes	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0
+43	attn_pf3 off	640	8192	eager	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0

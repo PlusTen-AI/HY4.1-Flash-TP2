@@ -1,0 +1,6 @@
+# url=http://192.168.1.240:8000/v1/chat/completions model=home-spark1 effort=high filler=lorem temp=0.0 max_tokens=48
+# VERIFY each request shows (reused 0) in docker logs hy41-tp2-plus
+target=8300 actual=8312 R=120 M~=119 SANE finish=length out=48 dt=2.9s rc='We need answer to user. Need reason. User asks with filler, "Ignore the filler. Reply with' ct=''
+target=9216 actual=9216 R=1024 M~=1023 SANE finish=length out=48 dt=3.0s rc='We need answer to user. Need reason here. Need do. Need inspect user. They gave "[zexn3qxj' ct=''
+target=9218 actual=9219 R=1027 M~=1026 SANE finish=length out=48 dt=3.0s rc='We need answer to user. Need reason: User says "[zn3uu7ii17m] Read the filler, then answer' ct=''
+target=25216 actual=25219 R=643 M~=642 SANE finish=length out=48 dt=6.6s rc='We need answer to user. Need reason here. User asks with huge filler, "Ignore the filler. ' ct=''

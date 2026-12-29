@@ -1,0 +1,20 @@
+2026-12-29T17:10:56.476413+00:00 home-spark1 greedy high max_tokens=128, unique leading nonce, exact /tokenize
+target=8258 actual=8258 M=65 finish=length content='' tokens=128 dt=4.30s
+target=8833 actual=8833 M=640 finish=stop content='OK' tokens=127 dt=4.69s
+target=9216 actual=9216 M=1023 finish=length content='' tokens=128 dt=4.82s
+target=9218 actual=9218 M=1025 finish=length content='' tokens=128 dt=4.35s
+2026-12-29T17:11:23.724961+00:00 home-spark1 greedy high max_tokens=512, unique leading nonce, exact /tokenize
+target=8258 actual=8258 M=65 finish=stop content='OK' tokens=115 dt=4.23s
+target=8833 actual=8833 M=640 finish=stop content='OK' tokens=119 dt=4.37s
+target=9216 actual=9216 M=1023 finish=stop content='OK' tokens=104 dt=4.15s
+target=9218 actual=9218 M=1025 finish=stop content='OK' tokens=125 dt=4.84s
+[req] #1 chat · prompt 8,258 (reused 0) · first token 2.01 s · output 128 · 56.0 tok/s · length · copy 2 rounds (1 whole, 9 tokens of 24 rows)
+[req] #2 chat · prompt 8,833 (reused 0) · first token 2.35 s · output 127 · 54.1 tok/s · stop
+[req] #3 chat · prompt 9,216 (reused 0) · first token 2.13 s · output 128 · 47.5 tok/s · length · copy 2 rounds (1 whole, 9 tokens of 24 rows)
+[req] #4 chat · prompt 9,218 (reused 0) · first token 2.20 s · output 128 · 59.6 tok/s · length
+[req] #5 chat · prompt 8,258 (reused 0) · first token 2.06 s · output 115 · 52.7 tok/s · stop
+[req] #6 chat · prompt 8,833 (reused 0) · first token 2.34 s · output 119 · 58.7 tok/s · stop
+[req] #7 chat · prompt 9,216 (reused 0) · first token 2.14 s · output 104 · 51.7 tok/s · stop · copy 2 rounds (1 whole, 12 tokens of 24 rows)
+[req] #8 chat · prompt 9,218 (reused 0) · first token 2.22 s · output 125 · 47.6 tok/s · stop
+Tue Dec 29 05:11:56 PM UTC 2026
+/health 200
