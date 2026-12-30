@@ -16,6 +16,7 @@ GemmModel gemm_model() {
   m.tune = patch::on(patch::tune);  // P900
   m.e8_rast = patch::on(patch::f8_rast);  // P1022 (q_b: split 1, K 1024)
   m.e8_mid16 = patch::on(patch::f8_mid16);  // P1027 (verify widths 9 … 16: gate / o of the SWA layers)
+  m.e8_ws = patch::on(patch::f8_ws);        // P1030 (prompt-size gate / o: warp-specialized 256 × 128 tiles)
   return m;
 }
 

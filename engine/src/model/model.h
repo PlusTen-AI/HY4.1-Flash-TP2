@@ -174,6 +174,20 @@ class Engine {
   size_t ckpt_need(long pos) const { return (ckpt_bytes(pos) + kChunk - 1) / kChunk; }
   bool ckpt_save(int slot, int id);
   long ckpt_restore(int slot, int id);
+  // *opt* server.checkpoint_last (docs/iface.md): right after a prompt's LAST step that read past q (h − q ≤ kSaveAtMax:
+  // the SWA rings keep 64 rows beyond their 512 window, the IndexPool tails 16 raw keys for an open group of ≤ 3), the
+  // slot's state at q into buffer id as ckpt_save — the ring slots of positions ≥ q hold their newer rows, outside every
+  // window a later step from q reads (the SWA core reads positions ≥ q − 511 from the ring, the tails q's open group)
+  static constexpr long kSaveAtMax = 12;
+  bool ckpt_save_at(int slot, int id, long q);
+  // *opt* server.checkpoint_resend (docs/iface.md): last_save right after a prompt's LAST step (the slot's sequence
+  // ending its prompt at L, its draft source kept from row L − 1): the state at L into buffer id (ckpt_save) with the
+  // source (the head input row src_h_, the 5 layers' selections src_sel_) on the host; false: the buffer is empty.
+  // last_load: buffer id restored into slot (ckpt_restore at L), the source put back, logit row 0 made as the step's head
+  // op makes it (lm_ on that one row at R 1 — what a LAST step of one sequence runs —, the vocabulary halves gathered,
+  // logit_bias / tok_lp's tail) — spec_begin(slot, …, lrow 0) next; −1: not that buffer's slot / position (nothing done)
+  bool last_save(int slot, int id);
+  long last_load(int slot, int id);
   long ckpt_share(int dst, int id);
   void ckpt_drop(int id);
   long ckpt_pos(int id) const { return ck_.at(id).pos; }
@@ -245,6 +259,8 @@ class Engine {
  private:
   EngineCfg c_;
   std::unique_ptr<Weights> w_;
+  int* agree_buf_ = nullptr;  // P816 (target().agree): [world + 1][n] ints — gathered, then this rank's
+  size_t agree_cap_ = 0;
   std::unique_ptr<Comm> comm_;
   cudaStream_t s_ = nullptr;
   std::vector<std::unique_ptr<Layer>> L_;
@@ -297,6 +313,12 @@ class Engine {
     int slot = -1;  // the slot whose state it holds (−1: empty)
   };
   std::vector<Ckpt> ck_;
+  struct LastHeld {  // server.checkpoint_resend (last_save): buffer id's prompt end L and its draft source, host copies
+    long L = -1;
+    std::vector<bf16> h;
+    std::vector<int> sel;
+  };
+  std::vector<LastHeld> last_;  // [ckpt_cap()]; L −1: none (dropped with its buffer: ckpt_save / ckpt_drop)
   void ckpt_move(int slot, uint8_t* buf, bool save);
 
   // images

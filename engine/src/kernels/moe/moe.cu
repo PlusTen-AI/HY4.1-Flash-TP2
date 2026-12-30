@@ -20,13 +20,17 @@
 //   combine  yl[t] = bf16(Σ_k fp32(o[16t + k])), k ascending (HY4 k_comb)
 // Decode (same bits): P2731 moe_dec_fused — T ≤ 8 as one launch (k_fdec).
 // Prefill patches (same bits): P2729 moe_pf_fuse — gate/up + SwiGLU + quantizer in one kernel (k_gu_pf; no w13 round
-// trip); P2730 moe_pf_pw — both GEMMs warp-specialized, persistent, a pair a warp (k_ws<true> with P2729, k_ws<false>).
+// trip); P2730 moe_pf_pw — both GEMMs warp-specialized, persistent, a pair a warp (k_ws<true> with P2729, k_ws<false>);
+// P2732 moe_pf_epi — the gate/up epilogue in the producers' copy loop; P2735 moe_pf_tmaw — the k_ws stages' weights by
+// tensor TMA (tmw_map); P2736 moe_pf_silut — the SwiGLU's silu from its exact table (k_silu_tab, swiglu_t).
 #include "kernels/moe/moe.h"
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <cuda.h>  // P2735: CUtensorMap (encoded through the runtime's driver entry point)
 
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 #include "core/log.h"
@@ -57,6 +61,40 @@ template <class WT>
 constexpr bool kWBf = std::is_same<WT, bf16>::value;  // router weights: bf16 (Hy4.1) or half (HY4's code path)
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+#ifdef HY41_MOE_KO
+// tests only (KO 16): a work item's [kind, tile, start, end] (globaltimer ns) by CTA, in region 0 (k_ws gate/up)
+// or 1 (k_ws down) of g_trace [2][kTraceCtas][kTraceItems][4]
+constexpr int kTraceItems = 512, kTraceCtas = 64;
+__device__ unsigned long long* g_trace;
+__device__ __forceinline__ unsigned long long gtimer() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__device__ __forceinline__ void trace_put(int region, int k, int kind, int tile, unsigned long long t0) {
+  if (threadIdx.x != 0 || k >= kTraceItems - 2) return;
+  unsigned long long* p = g_trace + ((size_t(region) * kTraceCtas + blockIdx.x) * kTraceItems + k) * 4;
+  p[0] = unsigned(kind), p[1] = unsigned(tile), p[2] = t0, p[3] = gtimer();
+}
+// KO 256: the cycles a thread spent in its mbarrier waits — slot 510 (consumer thread 0: full, gempty, rfull, total) /
+// 511 (producer thread 0: empty, gready, rempty, total) of its CTA's trace
+__device__ __forceinline__ void waits_put(int region, int slot, const long long (&w)[4], long long c0) {
+  unsigned long long* p = g_trace + ((size_t(region) * kTraceCtas + blockIdx.x) * kTraceItems + slot) * 4;
+  p[0] = w[0], p[1] = w[1], p[2] = w[2], p[3] = clock64() - c0;
+}
+#define KOW(i, stmt)                    \
+  do {                                  \
+    if constexpr ((KO & 256) != 0) {    \
+      const long long c0_ = clock64();  \
+      stmt;                             \
+      kow[i] += clock64() - c0_;        \
+    } else {                            \
+      stmt;                             \
+    }                                   \
+  } while (0)
+#else
+#define KOW(i, stmt) stmt
+#endif
 __device__ __forceinline__ bool valid_e(int e) { return e >= 0 && e < kExperts; }
 __device__ __forceinline__ void cp16(void* smem, const void* g, bool ok) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -183,9 +221,12 @@ __global__ void __launch_bounds__(256, 1) k_logits_pf(const bf16* __restrict__ x
 using moe_common::okey64;  // vLLM TopKRedType: twiddled value, 65535 − id
 // One warp per token: vLLM single_group_topk_block_kernel (sigmoid, + bias, top 16 by moe_common topk_shfl64 — the
 // 64-bit (value, 65535 − id) key max, ties → lower id —, renormalize · 3.998)
+// PDL (P4896 moe_topk_pdl): launched as a programmatic dependent of the router's logits kernel — waits for it first
+template <bool PDL = false>
 __global__ void __launch_bounds__(256) k_topk(const float* __restrict__ logits, const float* __restrict__ bias, int T,
                                               int* __restrict__ ids, float* __restrict__ wts) {
   __shared__ float ss[8][kExperts];
+  if constexpr (PDL) asm volatile("griddepcontrol.wait;\n" ::: "memory");
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int t = blockIdx.x * 8 + warp;
   if (t >= T) return;
@@ -248,6 +289,16 @@ __device__ __forceinline__ float swiglu(float g, float u) {
   const float uu = fmaxf(fminf(u, kSwigluLimit), -kSwigluLimit);
   return bf16r(__fmul_rn(silu_act(g), uu));
 }
+// P2736 moe_pf_silut: silu_act is a function of the bf16 g's 16 bits — tab[bits] = its bf16 value for every pattern,
+// made by silu_act itself (k_silu_tab): the same act, then swiglu's own product and rounding
+__device__ __forceinline__ float swiglu_t(uint32_t g16, float u, const uint16_t* __restrict__ tab) {
+  const float uu = fmaxf(fminf(u, kSwigluLimit), -kSwigluLimit);
+  return bf16r(__fmul_rn(__uint_as_float(uint32_t(__ldg(tab + g16)) << 16), uu));
+}
+__global__ void k_silu_tab(uint16_t* __restrict__ tab) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < 65536) tab[i] = __bfloat16_as_ushort(__float2bfloat16_rn(silu_act(__uint_as_float(uint32_t(i) << 16))));
+}
 // a warp a plan row p < placed: h of w13[p] (gate 0..767 ‖ up 768..1535) → hq [p][768] e4m3, hs [p] — x4::k_act_tok's
 // steps on the bf16 h (lane: k = 2·lane + 64i, fmax amax, warp max, tok_scale / tok_mult / tok_q2). grid ⌈P / 4⌉, 128.
 __global__ void __launch_bounds__(128) k_swiglu_q(const bf16* __restrict__ w13, const int* __restrict__ info, int P,
@@ -305,11 +356,15 @@ __device__ __forceinline__ uint32_t x_lane(const uint8_t* smem) {
          16 * ((lane >> 3) & 1);
 }
 // one group of stage S (X: the lane's ldmatrix address in it) into acc[T][n][e]: pair w's tile T, rows g (e 0, 1) /
-// g + 8 (e 2, 3), token rows 8n + 2t (e 0, 2) / 8n + 2t + 1 (e 1, 3)
+// g + 8 (e 2, 3), token rows 8n + 2t (e 0, 2) / 8n + 2t + 1 (e 1, 3).
+// KO (tests only, HY41_MOE_KO builds: timing knockouts, outputs meaningless; 0 = the kernel): 1 no MMA (the operand
+// words xor-folded instead), 2 no INT4 decode (the code words as the A fragment)
+template <int KO = 0>
 __device__ __forceinline__ void group(const uint8_t* S, uint32_t X, float (&acc)[2][8][4]) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2;
   const uint8_t* W = S + warp * x4::kSuperB;
   float st[2][8][4];
+  uint32_t fold = 0;
 #pragma unroll
   for (int T = 0; T < 2; T++)
 #pragma unroll
@@ -320,18 +375,29 @@ __device__ __forceinline__ void group(const uint8_t* S, uint32_t X, float (&acc)
 #pragma unroll
     for (int gi = 0; gi < 2; gi++) {
       const int j = 2 * kk + gi;
-      const x4::AFrag A0 = x4::a_frag(c0, gi), A1 = x4::a_frag(c1, gi);
+      x4::AFrag A0, A1;
+      if constexpr ((KO & 2) != 0) {
+        A0 = x4::AFrag{{gi ? c0.z : c0.x, gi ? c0.w : c0.y, gi ? c0.z : c0.x, gi ? c0.w : c0.y}};
+        A1 = x4::AFrag{{gi ? c1.z : c1.x, gi ? c1.w : c1.y, gi ? c1.z : c1.x, gi ? c1.w : c1.y}};
+      } else {
+        A0 = x4::a_frag(c0, gi), A1 = x4::a_frag(c1, gi);
+      }
 #pragma unroll
       for (int np = 0; np < 4; np++) {
         uint32_t b[4];
         ldsm4(b, X + 16 * np * kXS + 32 * j);
-        x4::mma(st[0][2 * np], A0, b[0], b[1]);
-        x4::mma(st[1][2 * np], A1, b[0], b[1]);
-        x4::mma(st[0][2 * np + 1], A0, b[2], b[3]);
-        x4::mma(st[1][2 * np + 1], A1, b[2], b[3]);
+        if constexpr ((KO & 1) != 0) {
+          fold ^= (b[0] ^ b[1] ^ b[2] ^ b[3]) + (A0.a[0] ^ A0.a[1] ^ A0.a[2] ^ A0.a[3] ^ A1.a[0] ^ A1.a[1] ^ A1.a[2] ^ A1.a[3]);
+        } else {
+          x4::mma(st[0][2 * np], A0, b[0], b[1]);
+          x4::mma(st[1][2 * np], A1, b[0], b[1]);
+          x4::mma(st[0][2 * np + 1], A0, b[2], b[3]);
+          x4::mma(st[1][2 * np + 1], A1, b[2], b[3]);
+        }
       }
     }
   }
+  if constexpr ((KO & 1) != 0) st[0][0][0] = __uint_as_float(fold & 0x007fffffu);
   const uint2 sc = *reinterpret_cast<const uint2*>(W + x4::kCodeB + 8 * g);
 #pragma unroll
   for (int n = 0; n < 8; n++) {
@@ -342,11 +408,12 @@ __device__ __forceinline__ void group(const uint8_t* S, uint32_t X, float (&acc)
 // a copy thread's share of one stage (pt = 0 … NPT − 1): the item's 8 pairs at group grp (wbase: its first pair; 132
 // 16-B pieces a pair: thread pt takes pair pt / (NPT / 8), pieces pt % (NPT / 8) + (NPT / 8)·i), its 64 token rows'
 // 128-k pieces (piece pt & 7 of rows pt / 8 + (NPT / 8)·i) — no division a piece
-template <int NPT>
+template <int NPT, bool NOCP = false>  // NOCP: tests only (KO 4, no operand copies)
 __device__ __forceinline__ void issue(uint8_t* S, const uint8_t* wbase, size_t pairB, const uint8_t* const* rows, int grp,
                                       int pt) {
   constexpr int TPP = NPT / kPairs, PP = x4::kSuperB / 16;  // threads a pair, pieces a pair (132)
   static_assert(NPT % kPairs == 0 && kTok % (NPT / 8) == 0, "copy jobs");
+  if constexpr (NOCP) return;
   const int q = pt / TPP, l = pt % TPP;
   const uint8_t* wg = wbase + size_t(q) * pairB + size_t(grp) * x4::kSuperB + 16 * l;
   uint8_t* sw = S + q * x4::kSuperB + 16 * l;
@@ -360,6 +427,28 @@ __device__ __forceinline__ void issue(uint8_t* S, const uint8_t* wbase, size_t p
     const uint8_t* p = rows[r];
     gk::cp16(S + kWB + r * kXS + xo, p ? p + 128 * grp + xo : wbase, p != nullptr);
   }
+}
+// P2735 moe_pf_tmaw: issue's token-row part only (the weights come by tensor TMA, tma_w); zsrc: any mapped address
+template <int NPT>
+__device__ __forceinline__ void issue_x(uint8_t* S, const uint8_t* const* rows, int grp, int pt, const uint8_t* zsrc) {
+  const int xo = 16 * (pt & 7), r0 = pt >> 3;
+#pragma unroll 4
+  for (int i = 0; i < kTok / (NPT / 8); i++) {
+    const int r = r0 + (NPT / 8) * i;
+    const uint8_t* p = rows[r];
+    gk::cp16(S + kWB + r * kXS + xo, p ? p + 128 * grp + xo : zsrc, p != nullptr);
+  }
+}
+// P2735: a stage's 8 pairs × one 128-k group (8 × 2112 B, the stage's weight layout) as one tensor-TMA box of the
+// matrix's 4-D map [expert][pair][half super-chunk][132 × 8 B] (tmw_map) → S, complete_tx on bar (the caller's
+// expect_tx of kWB first). grp: the group, pair0: the item's first pair, e: the expert.
+__device__ __forceinline__ void tma_w(uint8_t* S, const CUtensorMap* tm, int grp, int pair0, int e, uint64_t* bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];\n" ::
+          "r"(uint32_t(__cvta_generic_to_shared(S))),
+      "l"(reinterpret_cast<uint64_t>(tm)), "r"(0), "r"(2 * grp), "r"(pair0), "r"(e),
+      "r"(uint32_t(__cvta_generic_to_shared(bar)))
+      : "memory");
 }
 }  // namespace pw
 
@@ -635,18 +724,36 @@ __device__ __forceinline__ uint4 ld_g16(const void* p) {  // a plain (L1-coheren
   asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
   return r;
 }
+// tests only (KO 8, no epilogue): the accumulators kept alive without storing them (a sum is never this bit pattern)
+__device__ __forceinline__ void keep_alive(const float (&acc)[2][8][4], uint8_t* stg) {
+  uint32_t x = 0;
+#pragma unroll
+  for (int T = 0; T < 2; T++)
+#pragma unroll
+    for (int n = 0; n < 8; n++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) x ^= __float_as_uint(acc[T][n][e]);
+  if (x == 0x7fbadbadu) stg[threadIdx.x] = 1;
+}
 __device__ __forceinline__ void st_last(void* p, const uint4& v, uint64_t pol) {
   asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z),
                "r"(v.w), "l"(pol)
                : "memory");
 }
 // SPLIT (gate/up only): the epilogue warps' form above (warps 8, 9 copy, warps 10, 11 the epilogue)
-template <bool GU, bool SPLIT = false>  // SPLIT (gate/up, P2732): the epilogue interleaved in the producers' copy loop
+// SPLIT (gate/up, P2732): the epilogue interleaved in the producers' copy loop. KO (tests only,
+// HY41_MOE_KO builds, timing knockouts): pw::group's 1 / 2, 4 no operand copies (the stages left as they are), 8 no
+// epilogue work (the handshakes kept: no staging, no math, no stores)
+// TW: P2735 (the stages' weights by tensor TMA through tmw, the matrix's map; unused otherwise)
+// TW P2735, LUT P2736
+template <bool GU, bool SPLIT = false, int KO = 0, bool TW = false, bool LUT = false>
 __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ experts, x4::Plan pl, x4::pf::Tiles tl,
                                                    const int* __restrict__ info, x4::ActRows x, int* __restrict__ ctr,
                                                    bf16* __restrict__ hb, uint8_t* __restrict__ hq,
                                                    float* __restrict__ hs, const int* __restrict__ members,
-                                                   const float* __restrict__ wts, bf16* __restrict__ o) {
+                                                   const float* __restrict__ wts, bf16* __restrict__ o,
+                                                   const __grid_constant__ CUtensorMap tmw,
+                                                   const uint16_t* __restrict__ stab) {
   using namespace x4::pf;
   using namespace ws;
 
@@ -664,12 +771,16 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
   float* tm = am + 8 * kTok;                            // [64]
   constexpr int NG = GU ? P41::kUpSC : P41::kDnSC, NQ = kGuBy * NG;  // groups an item, a tile
   constexpr int NCP = NP;  // copy threads: the 4 producer warps
+#ifdef HY41_MOE_KO
+  long long kow[4] = {0, 0, 0, 0};
+  const long long kc0 = clock64();
+#endif
   constexpr size_t PairB = GU ? P41::kUpPairB : P41::kDnPairB, ByB = size_t(kPairs) * PairB;
   bf16* gu = reinterpret_cast<bf16*>(o);  // split: g ‖ u by plan row (w13's buffer)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int ntiles = info[0];
   if (tid == 0) {
-    for (int i = 0; i < kST; i++) latent::mb_init(&full[i], NCP), latent::mb_init(&empty[i], NC / 32);
+    for (int i = 0; i < kST; i++) latent::mb_init(&full[i], NCP + (TW ? 1 : 0)), latent::mb_init(&empty[i], NC / 32);
     for (int i = 0; i < 2; i++) {
       latent::mb_init(&rfull[i], NCP), latent::mb_init(&rempty[i], NC / 32);
       latent::mb_init(&gready[i], NC / 32), latent::mb_init(&gempty[i], NP / 32);
@@ -693,11 +804,11 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         if (e < 0) return;
         const int bye = e % kGuBy, rbe = (e / kGuBy) & 1, p0 = R.p0[rbe], nr = R.nr[rbe];
         if (j < 4) {  // pieces 2j, 2j + 1 of the item's nr · 16 (8 h a piece: row c >> 4, columns 128·bye + 8·(c & 15) …)
-          if (pre && j == 0) latent::mb_wait(&gready[e & 1], (e >> 1) & 1);
+          if (pre && j == 0) KOW(1, latent::mb_wait(&gready[e & 1], (e >> 1) & 1));
 #pragma unroll
           for (int h = 0; h < 2; h++) {
             const int c = pt + NP * (2 * j + h);
-            if (c >= nr * 16) continue;
+            if ((KO & 8) || c >= nr * 16) continue;
             bf16* gr = gu + size_t(p0 + (c >> 4)) * (2 * kMoeInterR) + 128 * bye + 8 * (c & 15);
             if (pre) {
               buf[2 * h] = ld_g16(gr), buf[2 * h + 1] = ld_g16(gr + kMoeInterR);
@@ -709,8 +820,10 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
             float mx = 0.f;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-              const float h0 = swiglu(gk::bf16_lo(gw[i]), gk::bf16_lo(uw[i]));
-              const float h1 = swiglu(gk::bf16_hi(gw[i]), gk::bf16_hi(uw[i]));
+              const float h0 = LUT ? swiglu_t(gw[i] & 0xffffu, gk::bf16_lo(uw[i]), stab)
+                                   : swiglu(gk::bf16_lo(gw[i]), gk::bf16_lo(uw[i]));
+              const float h1 = LUT ? swiglu_t(gw[i] >> 16, gk::bf16_hi(uw[i]), stab)
+                                   : swiglu(gk::bf16_hi(gw[i]), gk::bf16_hi(uw[i]));
               mx = fmaxf(mx, fmaxf(fabsf(h0), fabsf(h1)));
               hw[i] = uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(h0))) |
                       uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(h1))) << 16;
@@ -721,7 +834,7 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         } else if (j == 4) {  // the item's g / u taken: its u lines dropped, released to the consumers
           if (pre) return;
           latent::bar_sync(2, NP);
-          for (int c = pt; c < nr * 2; c += NP)
+          for (int c = pt; c < ((KO & 8) ? 0 : nr * 2); c += NP)
             asm volatile("discard.global.L2 [%0], 128;" ::"l"(gu + size_t(p0 + (c >> 1)) * (2 * kMoeInterR) + kMoeInterR +
                                                               128 * bye + 64 * (c & 1))
                          : "memory");
@@ -740,7 +853,7 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
 #pragma unroll
           for (int u = 0; u < 8; u++) {
             const int c = pt + NP * (8 * (j - 6) + u);
-            if (c >= nr * NPc) continue;
+            if ((KO & 8) || c >= nr * NPc) continue;
             const bf16* hp = gu + size_t(p0 + c / NPc) * (2 * kMoeInterR) + 8 * (c % NPc);
             if (pre) {
               buf[u] = ld_g16(hp);
@@ -757,7 +870,7 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
           }
           if (!pre && j == NG - 1) {  // every piece quantized: the tile's h lines dropped
             latent::bar_sync(2, NP);
-            for (int c = pt; c < nr * (2 * kMoeInterR / 128); c += NP)
+            for (int c = pt; c < ((KO & 8) ? 0 : nr * (2 * kMoeInterR / 128)); c += NP)
               asm volatile("discard.global.L2 [%0], 128;" ::"l"(gu + size_t(p0 + c / 12) * (2 * kMoeInterR) + 64 * (c % 12))
                            : "memory");
           }
@@ -767,7 +880,7 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
       int s = 0, q = 0;  // stages, items issued
       for (int k = 0;; k++) {
         const int rb = k & 1;
-        if (k >= 2) latent::mb_wait(&rempty[rb], ((k >> 1) - 1) & 1);  // tile k − 2 released (its epilogue: done at item
+        if (k >= 2) KOW(2, latent::mb_wait(&rempty[rb], ((k >> 1) - 1) & 1));  // tile k − 2 released (its epilogue: done at item
                                                                        // 6(k − 2) + 7, before this tile's first)
         if (pt == 0) R.tile[rb] = atomicAdd(ctr, 1);
         latent::bar_sync(2, NP);
@@ -787,12 +900,18 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         latent::mb_arrive(&rfull[rb]);
         if (tile >= ntiles) break;
         const uint8_t* wb = R.wb[rb];
+        const int ex = TW ? int((wb - experts) / P41::kExpertBytes) : 0;  // P2735: the tile's expert
         for (int by = 0; by < kGuBy; by++, q++)
           for (int j = 0; j < NG; j++, s++) {
             epi(q, j, true);
             const int b = s % kST;
-            if (s >= kST) latent::mb_wait(&empty[b], ((s / kST) - 1) & 1);
-            pw::issue<NP>(smem + b * kStageB, wb + by * ByB, PairB, R.rows[rb], j, pt);
+            if (s >= kST) KOW(0, latent::mb_wait(&empty[b], ((s / kST) - 1) & 1));
+            if constexpr (TW) {
+              if (pt == 0) latent::mb_expect(&full[b], kWB), pw::tma_w(smem + b * kStageB, &tmw, j, kPairs * by, ex, &full[b]);
+              pw::issue_x<NP>(smem + b * kStageB, R.rows[rb], j, pt, experts);
+            } else {
+              pw::issue<NP, (KO & 4) != 0>(smem + b * kStageB, wb + by * ByB, PairB, R.rows[rb], j, pt);
+            }
             latent::cp_arrive(&full[b]);
             epi(q, j, false);
           }
@@ -800,13 +919,17 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
       for (int qq = q; qq < q + 2; qq++)  // the last two items' epilogues (no stages left)
         for (int j = 0; j < NG; j++) epi(qq, j, true), epi(qq, j, false);
       latent::cp_wait<0>();
+#ifdef HY41_MOE_KO
+      if constexpr ((KO & 256) != 0)
+        if (pt == 0) waits_put(0, kTraceItems - 1, kow, kc0);
+#endif
       return;
     }
     if (pt < NCP) {  // ---- copies: records and stages
       int s = 0;     // stages issued
       for (int k = 0;; k++) {
         const int rb = k & 1;
-        if (k >= 2) latent::mb_wait(&rempty[rb], ((k >> 1) - 1) & 1);  // tile k − 2 released
+        if (k >= 2) KOW(2, latent::mb_wait(&rempty[rb], ((k >> 1) - 1) & 1));  // tile k − 2 released
         if (pt == 0) R.tile[rb] = atomicAdd(ctr, 1);
         if constexpr (NCP == 32) __syncwarp();
         else latent::bar_sync(2, NCP);
@@ -838,14 +961,25 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         latent::mb_arrive(&rfull[rb]);
         if (tile >= ntiles) break;
         const uint8_t* wb = R.wb[rb];
+        const int ex = TW ? int((wb - experts - (GU ? 0 : P41::kUpBytes)) / P41::kExpertBytes) : 0;  // P2735
         for (int q = 0; q < NQ; q++, s++) {
           const int b = s % kST;
-          if (s >= kST) latent::mb_wait(&empty[b], ((s / kST) - 1) & 1);  // the consumers' release of stage s − 3
-          pw::issue<NCP>(smem + b * kStageB, wb + (q / NG) * ByB, PairB, R.rows[rb], q % NG, pt);
+          if (s >= kST) KOW(0, latent::mb_wait(&empty[b], ((s / kST) - 1) & 1));  // the consumers' release of stage s − 3
+          if constexpr (TW) {
+            if (pt == 0)
+              latent::mb_expect(&full[b], kWB), pw::tma_w(smem + b * kStageB, &tmw, q % NG, kPairs * (q / NG), ex, &full[b]);
+            pw::issue_x<NCP>(smem + b * kStageB, R.rows[rb], q % NG, pt, experts);
+          } else {
+            pw::issue<NCP, (KO & 4) != 0>(smem + b * kStageB, wb + (q / NG) * ByB, PairB, R.rows[rb], q % NG, pt);
+          }
           latent::cp_arrive(&full[b]);
         }
       }
       latent::cp_wait<0>();
+#ifdef HY41_MOE_KO
+      if constexpr ((KO & 256) != 0)
+        if (pt == 0) waits_put(GU ? 0 : 1, kTraceItems - 1, kow, kc0);
+#endif
       return;
     }
   }
@@ -860,9 +994,12 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
   int s = 0, qc = 0;  // stages consumed, gate/up items done (split)
   for (int k = 0;; k++) {
     const int rb = k & 1;
-    latent::mb_wait(&rfull[rb], (k >> 1) & 1);
+    KOW(2, latent::mb_wait(&rfull[rb], (k >> 1) & 1));
     if (R.tile[rb] >= ntiles) break;
     const int p0 = R.p0[rb], nr = R.nr[rb];
+#ifdef HY41_MOE_KO
+    const unsigned long long t0 = (KO & 16) ? gtimer() : 0ull;
+#endif
 #pragma unroll 1
     for (int by = 0; by < kGuBy; by++) {
       float acc[2][8][4];
@@ -873,8 +1010,8 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
 #pragma unroll 1
       for (int gq = 0; gq < NG; gq++, s++) {
         const int b = s % kST;
-        latent::mb_wait(&full[b], (s / kST) & 1);
-        pw::group(smem + b * kStageB, xa + b * kStageB, acc);
+        KOW(0, latent::mb_wait(&full[b], (s / kST) & 1));
+        pw::group<KO>(smem + b * kStageB, xa + b * kStageB, acc);
         __syncwarp();
         if (lane == 0) latent::mb_arrive(&empty[b]);
       }
@@ -884,8 +1021,9 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         // chunk q of row lr at q ^ ((lr >> 1) & 3) (the 4 t lanes' rows on different banks), then 16-B stores (whole
         // 32-B sectors: a row's 16 gate columns, its 16 up columns)
         uint8_t* wsg = stg + warp * 2048;
+        if constexpr ((KO & 8) != 0) keep_alive(acc, stg);
 #pragma unroll
-        for (int rd = 0; rd < 2; rd++) {
+        for (int rd = 0; rd < ((KO & 8) ? 0 : 2); rd++) {
 #pragma unroll
           for (int n4 = 0; n4 < 4; n4++)
 #pragma unroll
@@ -913,7 +1051,7 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
         }
         __syncwarp();
         if (lane == 0) {
-          if (qc >= 2) latent::mb_wait(&gempty[qc & 1], ((qc >> 1) - 1) & 1);  // item qc − 2 taken (no phase overrun)
+          if (qc >= 2) KOW(1, latent::mb_wait(&gempty[qc & 1], ((qc >> 1) - 1) & 1));  // item qc − 2 taken (no phase overrun)
           latent::mb_arrive(&gready[qc & 1]);
         }
         __syncwarp();  // converged before the next MMAs
@@ -952,8 +1090,9 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
       } else {
         latent::bar_sync(1, NC);  // the previous item's staging stores done
         // two halves of the 256 output rows: warps 4h … 4h + 3 (local features 32w + 16T + g (+ 8) − 128h)
+        if constexpr ((KO & 8) != 0) keep_alive(acc, stg);
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < ((KO & 8) ? 0 : 2); h++) {
           if (h) latent::bar_sync(1, NC);
           if ((warp >> 2) == h) {
 #pragma unroll
@@ -1019,9 +1158,55 @@ __global__ void __launch_bounds__(ws::NTH, 1) k_ws(const uint8_t* __restrict__ e
       }
     }
     if constexpr (!SPLIT) latent::bar_sync(1, NC);  // every consumer done with the tile's records and staging
+#ifdef HY41_MOE_KO
+    if constexpr ((KO & 16) != 0) trace_put(GU ? 0 : 1, k, GU ? 0 : 1, R.tile[rb], t0);
+#endif
     __syncwarp();
     if (lane == 0) latent::mb_arrive(&rempty[rb]);
   }
+#ifdef HY41_MOE_KO
+  if constexpr ((KO & 256) != 0)
+    if (tid == 0) waits_put(GU ? 0 : 1, kTraceItems - 2, kow, kc0);
+#endif
+}
+
+using WsK = decltype(&k_ws<true, true>);
+#ifdef HY41_MOE_KO
+// tests only (engine/tests/bind/moe_ko.cu): timing knockouts of k_ws (gate/up with P2732, down), HY41_MOE_KO=<k> in the
+// environment at each call — 1 no MMA, 2 no INT4 decode, 4 no operand copies, 8 no epilogue work, sums of those
+constexpr int kKoList[] = {1, 2, 4, 8, 11, 12, 13, 272, 1272};
+template <bool GU>
+WsK ko_pick(int ko) {
+  constexpr bool S = GU;  // the gate/up's split form (P2732), the down's own
+  switch (ko) {
+    case 1: return k_ws<GU, S, 1>;
+    case 2: return k_ws<GU, S, 2>;
+    case 4: return k_ws<GU, S, 4>;
+    case 8: return k_ws<GU, S, 8>;
+    case 11: return k_ws<GU, S, 11>;
+    case 12: return k_ws<GU, S, 12>;
+    case 13: return k_ws<GU, S, 13>;
+    case 272: return k_ws<GU, S, 272>;
+    case 1272: return k_ws<GU, S, 272, true, GU>;  // the trace of P2735 + P2736
+    default: qlog::fail("moe", "HY41_MOE_KO=%d: one of 1 2 4 8 11 12 13 272 1272", ko);
+  }
+  return nullptr;
+}
+WsK ko_gu(int ko) { return ko_pick<true>(ko); }
+WsK ko_dn(int ko) { return ko_pick<false>(ko); }
+int ko_now() {
+  const char* v = getenv("HY41_MOE_KO");
+  return v ? atoi(v) : 0;
+}
+#else
+WsK ko_gu(int) { return nullptr; }  // (the engine: no knockouts; ko is 0)
+WsK ko_dn(int) { return nullptr; }
+#endif
+
+// the gate/up k_ws instance of P2735 (tw) / P2736 (lut)
+WsK gu_kern(bool tw, bool lut) {
+  return tw ? (lut ? k_ws<true, true, 0, true, true> : k_ws<true, true, 0, true>)
+            : (lut ? k_ws<true, true, 0, false, true> : k_ws<true, true>);
 }
 
 // ---- combine ----------------------------------------------------------------------------------------------------------
@@ -1304,7 +1489,8 @@ __global__ void k_silu(const bf16* __restrict__ g, bf16* __restrict__ a, int n) 
 // ---- patches (patches.def) --------------------------------------------------------------------------------------------
 const patch::Id kP2603 = patch::moe_route_topk, kP2604 = patch::moe_route_pf, kP2610 = patch::moe_route_ps,
                 kP2729 = patch::moe_pf_fuse, kP2730 = patch::moe_pf_pw, kP2731 = patch::moe_dec_fused,
-                kP2732 = patch::moe_pf_epi, kP2616 = patch::moe_route_seq;
+                kP2732 = patch::moe_pf_epi, kP2616 = patch::moe_route_seq, kP4896 = patch::moe_topk_pdl,
+                kP2735 = patch::moe_pf_tmaw, kP2736 = patch::moe_pf_silut;
 }  // namespace
 }  // namespace hy41
 
@@ -1332,7 +1518,7 @@ void route_t(const WT* wr, const float* bias, float* logits, unsigned* ticket, c
   else if (T == 2) k_logits_dec<2, WT><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits);
   else if (T <= 4) k_logits_dec<4, WT><<<dim3(kExperts / 4, 1), 128, 0, s>>>(x, wr, T, logits);
   else k_logits_dec<8, WT><<<dim3(kExperts / 4, cdiv(T, 8)), 128, 0, s>>>(x, wr, T, logits);
-  k_topk<<<cdiv(T, 8), 256, 0, s>>>(logits, bias, T, ids, w);
+  k_topk<><<<cdiv(T, 8), 256, 0, s>>>(logits, bias, T, ids, w);
   CUDA_CHECK(cudaGetLastError());
 }
 }  // namespace
@@ -1359,6 +1545,8 @@ struct MoeScratch {
   int* ctr = nullptr;          // P2730: the persistent kernels' tile counters [2] (zeroed before each call)
   int nsm = 0;                 // P2730 / P2731: SMs (the persistent grids)
   fd::Cnt* fcnt = nullptr;     // P2731: counters (zero between calls)
+  unsigned long long* trace = nullptr;  // tests only (HY41_MOE_KO builds): KO 16's item trace
+  uint16_t* stab = nullptr;    // P2736: silu_act's bf16 bits for every bf16 g (65,536 · 2 B)
 };
 
 namespace {
@@ -1413,6 +1601,20 @@ MoeScratch* moe_scratch(int max_rows) {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   CUDA_CHECK(cudaDeviceGetAttribute(&s->nsm, cudaDevAttrMultiProcessorCount, dev));
+  CUDA_CHECK(cudaMalloc(&s->stab, 65536 * 2));
+  k_silu_tab<<<256, 256>>>(s->stab);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+#ifdef HY41_MOE_KO
+  {
+    unsigned long long* tr = nullptr;
+    if (s->nsm > kTraceCtas) qlog::fail("moe", "trace: %d SMs > %d", s->nsm, kTraceCtas);
+    CUDA_CHECK(cudaMalloc(&tr, size_t(2) * kTraceCtas * kTraceItems * 32));
+    CUDA_CHECK(cudaMemset(tr, 0, size_t(2) * kTraceCtas * kTraceItems * 32));
+    CUDA_CHECK(cudaMemcpyToSymbol(g_trace, &tr, sizeof(tr)));
+    s->trace = tr;
+  }
+#endif
   static bool attr = false;
   if (!attr) {
     const auto gu = x4::pf::k_pf<P41, true>;
@@ -1422,6 +1624,15 @@ MoeScratch* moe_scratch(int max_rows) {
     CUDA_CHECK(cudaFuncSetAttribute(k_ws<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
     CUDA_CHECK(cudaFuncSetAttribute(k_ws<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
     CUDA_CHECK(cudaFuncSetAttribute(k_ws<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
+    for (auto k : {k_ws<true, true, 0, true>, k_ws<true, true, 0, false, true>, k_ws<true, true, 0, true, true>,
+                   k_ws<false, false, 0, true>})
+      CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
+#ifdef HY41_MOE_KO
+    for (int ko : kKoList) {
+      CUDA_CHECK(cudaFuncSetAttribute(ko_gu(ko), cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
+      CUDA_CHECK(cudaFuncSetAttribute(ko_dn(ko), cudaFuncAttributeMaxDynamicSharedMemorySize, ws::kSmem));
+    }
+#endif
     CUDA_CHECK(cudaFuncSetAttribute(p272::kern<bf16>(), cudaFuncAttributeMaxDynamicSharedMemorySize, p272::kC::SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(p272::kern<half>(), cudaFuncAttributeMaxDynamicSharedMemorySize, p272::kC::SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(p2610::kern<bf16>(), cudaFuncAttributeMaxDynamicSharedMemorySize, p2610::C::SMEM));
@@ -1436,7 +1647,7 @@ void moe_scratch_free(MoeScratch* s) {
   for (void* p : {(void*)s->logits, (void*)s->ticket, (void*)s->xq, (void*)s->xs, (void*)s->hist, (void*)s->pe,
                   (void*)s->poff, (void*)s->pcnt, (void*)s->prow, (void*)s->members, (void*)s->tslot, (void*)s->tp0,
                   (void*)s->info, (void*)s->w13, (void*)s->hq, (void*)s->hs, (void*)s->amx, (void*)s->tick, (void*)s->ctr,
-                  (void*)s->fcnt})
+                  (void*)s->fcnt, (void*)s->trace, (void*)s->stab})
     cudaFree(p);
   delete s;
 }
@@ -1446,7 +1657,7 @@ float* moe_logits_rw(MoeScratch* sc) { return sc->logits; }
 void moe_topk(const MoeW& W, MoeScratch* sc, int T, int* ids, float* w, cudaStream_t s) {
   if (T <= 0) return;
   if (T > sc->max_rows) qlog::fail("moe", "topk: %d rows > scratch %d", T, sc->max_rows);
-  k_topk<<<cdiv(T, 8), 256, 0, s>>>(sc->logits, W.bias, T, ids, w);
+  k_topk<><<<cdiv(T, 8), 256, 0, s>>>(sc->logits, W.bias, T, ids, w);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1456,7 +1667,17 @@ void moe_route(const MoeW& W, MoeScratch* sc, const bf16* x, int T, int* ids, fl
   if (patch::on(kP2616)) {  // the new base order: the common linear's (moe.h), then the selection
     if (!W.rlin) qlog::fail("moe", "route: P2616 without the router Lin");
     lin_forward_f32(*W.rlin, x, sc->logits, T, s);
-    k_topk<<<cdiv(T, 8), 256, 0, s>>>(sc->logits, W.bias, T, ids, w);
+    if (T <= kDecMax && patch::on(kP4896)) {  // P4896: the selection's CTAs launched under the logits kernel
+      cudaLaunchConfig_t cfg = {};
+      cfg.gridDim = dim3(cdiv(T, 8)), cfg.blockDim = dim3(256), cfg.stream = s;
+      cudaLaunchAttribute at[1];
+      at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      at[0].val.programmaticStreamSerializationAllowed = 1;
+      cfg.attrs = at, cfg.numAttrs = 1;
+      CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_topk<true>, (const float*)sc->logits, (const float*)W.bias, T, ids, w));
+      return;
+    }
+    k_topk<><<<cdiv(T, 8), 256, 0, s>>>(sc->logits, W.bias, T, ids, w);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -1472,6 +1693,35 @@ void moe_route_f16(const half* router, const float* bias, MoeScratch* sc, const 
 }
 
 namespace {
+// P2735: the 4-D tensor map of one expert matrix of a layer (base: the first expert's matrix; ng groups a pair, pairB
+// bytes a pair): [512 experts, stride kExpertBytes][48 pairs, stride pairB][2·ng half super-chunks, 1056 B][132 × 8 B],
+// box {132, 2, 8, 1} = one stage's 8 pairs × one group (16,896 B, the stage layout: pair q at q · 2112) —
+// cuTensorMapEncodeTiled through the runtime's driver entry point (as DSV4.1's P4975)
+using EncodeTiled = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
+                                 const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
+                                 CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+CUtensorMap tmw_map(const uint8_t* base, int ng, size_t pairB) {
+  static EncodeTiled enc = nullptr;
+  if (!enc) {
+    void* f = nullptr;
+    cudaDriverEntryPointQueryResult qr{};
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &f, 12000, cudaEnableDefault, &qr) != cudaSuccess ||
+        qr != cudaDriverEntryPointSuccess || !f)
+      qlog::fail("moe", "P2735: cuTensorMapEncodeTiled not found");
+    enc = reinterpret_cast<EncodeTiled>(f);
+  }
+  static_assert(x4::kSuperB == 2 * 1056 && P41::kUpPairs == 48 && P41::kDnPairs == 48 && x4::pf::kWB == 8 * 2112,
+                "the map's box is a stage's weights");
+  CUtensorMap tm;
+  const cuuint64_t dim[4] = {132, cuuint64_t(2 * ng), 48, cuuint64_t(kExperts)};
+  const cuuint64_t str[3] = {1056, cuuint64_t(pairB), cuuint64_t(P41::kExpertBytes)};
+  const cuuint32_t bx[4] = {132, 2, 8, 1}, es[4] = {1, 1, 1, 1};
+  const CUresult r = enc(&tm, CU_TENSOR_MAP_DATA_TYPE_UINT64, 4, const_cast<uint8_t*>(base), dim, str, bx, es,
+                         CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) qlog::fail("moe", "P2735: tensor map (ng %d): CUresult %d", ng, int(r));
+  return tm;
+}
 // moe_experts; tests: ev (7 events) marks the stage ends — act, plan, gate/up, SwiGLU + quantizer, down, combine;
 // exact (base prefill only) launches the gate/up on the counted tiles (host read of info[0]) instead of the fixed grid
 void experts_impl(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids, const float* w, int T, bf16* yl,
@@ -1511,14 +1761,29 @@ void experts_impl(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids,
   const x4::ActRows ax{sc->xq, sc->xs, kLatent}, ah{sc->hq, sc->hs, kMoeInterR};
   const int nslots = std::min(P, kExperts);
   mark(2);
+  const bool split = fuse && pw && patch::on(kP2732);
+  const bool tmw = pw && patch::on(kP2735);  // P2735: the k_ws stages' weights by tensor TMA
+  const bool lut = split && patch::on(kP2736);          // P2736: the SwiGLU's silu from the table
+#ifdef HY41_MOE_KO
+  const int ko = ko_now();
+#else
+  constexpr int ko = 0;
+#endif
+  CUtensorMap tm_gu{}, tm_dn{};
+  if (tmw || ko >= 1000) {  // (tests: KO 1272 is P2735 + P2736 traced)
+    tm_gu = tmw_map(W.experts, P41::kUpSC, P41::kUpPairB);
+    tm_dn = tmw_map(W.experts + P41::kUpBytes, P41::kDnSC, P41::kDnPairB);
+  }
+  bf16* o = sc->w13;  // w13 (P2729: h) consumed: the slot outputs take its place
   if (dec) x4::k_dec<P41, true><<<dim3(P41::kUpPairs / 4, nslots), 128, 0, s>>>(W.experts, pl, ax, sc->w13, 2 * kMoeInterR);
   else if (fuse && pw)
     if (patch::on(kP2732))  // g ‖ u, then h in place, in w13's buffer
-      k_ws<true, true><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(
-          W.experts, pl, tl, sc->info, ax, sc->ctr, nullptr, sc->hq, sc->hs, nullptr, nullptr, sc->w13);
+      (ko ? ko_gu(ko) : gu_kern(tmw, lut))<<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ax, sc->ctr,
+                                                                                 nullptr, sc->hq, sc->hs, nullptr, nullptr,
+                                                                                 sc->w13, tm_gu, sc->stab);
     else
       k_ws<true><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ax, sc->ctr, sc->w13, sc->hq, sc->hs,
-                                                     nullptr, nullptr, nullptr);
+                                                     nullptr, nullptr, nullptr, CUtensorMap{}, nullptr);
   else if (fuse)
     k_gu_pf<<<dim3(kGuBy, ntmax), 256, kSmemGu, s>>>(W.experts, pl, tl, sc->info, ax, sc->w13, sc->amx, sc->tick, sc->hq,
                                                       sc->hs);
@@ -1535,11 +1800,11 @@ void experts_impl(const MoeW& W, MoeScratch* sc, const bf16* xl, const int* ids,
   mark(3);
   if (!fuse) k_swiglu_q<<<cdiv(P, 4), 128, 0, s>>>(sc->w13, sc->info, P, sc->hq, sc->hs);
   mark(4);
-  bf16* o = sc->w13;  // w13 (P2729: h) consumed: the slot outputs take its place
   if (dec) k_dn_dec<<<dim3(P41::kDnPairs / 4, nslots), 128, 0, s>>>(W.experts, pl, ah, sc->members, w, o);
   else if (pw)
-    k_ws<false><<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ah, sc->ctr + 1, nullptr, nullptr, nullptr,
-                                                   sc->members, w, o);
+    (ko ? ko_dn(ko) : (tmw ? k_ws<false, false, 0, true> : k_ws<false>))
+        <<<pf_sms(sc->nsm, T), ws::NTH, ws::kSmem, s>>>(W.experts, pl, tl, sc->info, ah, sc->ctr + 1, nullptr, nullptr,
+                                                       nullptr, sc->members, w, o, tm_dn, nullptr);
   else
     k_dn_pf<<<dim3(kLatent / x4::pf::kRows, ntmax), 256, kSmemDn, s>>>(W.experts, pl, tl, sc->info, ah, sc->members, w,
                                                                         o);
@@ -1634,6 +1899,13 @@ float moe_test_graph_ms(const MoeW& W, MoeScratch* sc, const bf16* xl, const int
   CUDA_CHECK(cudaStreamDestroy(cs));
   return float(sum / (reps * nr));
 }
+#ifdef HY41_MOE_KO
+void moe_test_trace(MoeScratch* sc, unsigned long long* dst, bool clear, cudaStream_t s) {
+  const size_t n = size_t(2) * kTraceCtas * kTraceItems * 32;
+  if (dst) CUDA_CHECK(cudaMemcpyAsync(dst, sc->trace, n, cudaMemcpyDeviceToDevice, s));
+  if (clear) CUDA_CHECK(cudaMemsetAsync(sc->trace, 0, n, s));
+}
+#endif
 void moe_test_inter(const MoeScratch* sc, int P, uint8_t* hq, float* hs, int* info, cudaStream_t s) {
   CUDA_CHECK(cudaMemcpyAsync(hq, sc->hq, size_t(P) * kMoeInterR, cudaMemcpyDeviceToDevice, s));
   CUDA_CHECK(cudaMemcpyAsync(hs, sc->hs, size_t(P) * 4, cudaMemcpyDeviceToDevice, s));

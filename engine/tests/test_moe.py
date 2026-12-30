@@ -10,9 +10,13 @@
    down K slice), ranks 0 and 1; skewed random routing (repeated experts, several n8 tiles / 64-row tiles), T = 1, 5,
    32, 33, 700 (decode and prefill paths, both plans); batch invariance: T < 700 and a T = 1 call on row 345 equal to
    the same rows of T = 700. Intermediate buffers poisoned (NaN) before every call.
-3. P2729 / P2730 (prefill experts) == the base, bitwise: yl and the down input (hq, hs), T = 33 / 700 / 8192, uniform
-   and skewed routing, each patch alone and both.
-4. (--time) ms by stage of one moe_experts call at T = 8192 (uniform, skewed, 16 hot experts).
+3. P2735 / P2736 (prefill experts) == the defaults before them (P2729 + P2730 + P2732, themselves == the base:
+   --old-arms repeats those), bitwise: yl and the down input (hq, hs), T = 33 / 700 / 1144 / 2414 / 8192, uniform and
+   skewed routing.
+4. (--time) ms by stage of one moe_experts call at T = 8192 (uniform, skewed, 16 hot experts) and 1144 / 2414 (uniform),
+   the defaults before P2735 / P2736 against them; (--ko, the knockout build tests/bind/moe_ko.cu) the k_ws
+   knockouts at T = 8192 (HY41_MOE_KO: 1 no MMA, 2 no INT4 decode, 4 no operand copies, 8 no epilogue, sums) and
+   (--trace) item durations and mbarrier wait shares.
 5. P2731 (decode T ≤ 8, one launch) == the base, bitwise yl, T = 1…8 on real routing windows (--routes) or skewed;
    (--dec-time) one call's µs as a CUDA graph, L2 flushed, at 1 / 8 / 32 rows against the byte floor.
   tools/agent.sh moe --gpu python3 engine/tests/test_moe.py [--time]"""
@@ -32,9 +36,23 @@ ap.add_argument("--time", action="store_true", help="section 4: ms by stage at T
 ap.add_argument("--routes", default="", help="section 5: real routing windows (json r1 / r8 / r32: [layer][rows][16])")
 ap.add_argument("--route-time", action="store_true", help="section 6: route call µs, old order vs P2616")
 ap.add_argument("--dec-time", action="store_true", help="section 5: decode call ms (graph, L2 flushed) at 1 / 8 / 32 rows")
+ap.add_argument("--ko", action="store_true", help="the knockout build (tests/bind/moe_ko.cu: the same kernels + knockouts)")
+ap.add_argument("--ko-time", action="store_true", help="section 4: the knockout timings (with --ko)")
+ap.add_argument("--t-arms", default="before,P2735 + P2736", help="section 4: arms timed (comma list)")
+ap.add_argument("--s3-arms", default="", help="section 3: only these new arms (comma list; default all)")
+ap.add_argument("--trace", action="store_true", help="section 4 (with --ko): item traces and mbarrier waits, T = 8192")
+ap.add_argument("--only", default="", help="sections to run (e.g. 3,4; default all)")
+ap.add_argument("--old-arms", action="store_true", help="section 3: also P2729 / P2730 / P2732 against the base")
 a = ap.parse_args()
-m = ext.load("moe", ["src/kernels/moe/moe.cu", "src/kernels/linear/linear.cu", "src/core/weights.cc",
-                     "src/model/patches.cc"], log=a.log)
+m = ext.load("moeko" if a.ko else "moe", ["tests/bind/moe_ko.cu" if a.ko else "src/kernels/moe/moe.cu",
+                                          "src/kernels/linear/linear.cu", "src/core/weights.cc", "src/model/patches.cc"],
+             log=a.log)
+
+
+def want(n):
+    return not a.only or str(n) in a.only.split(",")
+
+
 print("[moe] built", flush=True)
 dev = torch.device("cuda")
 E, TOPK, H, LAT, IR = 512, 16, 3072, 1536, 768
@@ -79,7 +97,7 @@ m.scratch(8192)
 m.set_patch("moe_route_seq", False)  # section 1 tests the old order's kernels (P2616: section 6)
 PATCHES = ["moe_route_topk", "moe_route_pf"]
 res = {}
-for on in (False, True):
+for on in ((False, True) if want(1) else ()):
     for p_ in PATCHES:
         m.set_patch(p_, on)
     for T in TR:
@@ -89,7 +107,7 @@ for on in (False, True):
             res[on, T, inst] = (ids.clone(), b32(w).clone(), b32(m.logits(T)).clone())
 for p_ in PATCHES:
     m.set_patch(p_, True)  # the defaults (patches.def)
-for T in TR:
+for T in (TR if want(1) else ()):
     base = res[False, T, "f16"]
     for on in (False, True):
         for inst in ("f16", "bf16"):
@@ -172,6 +190,8 @@ for r in (0, 1):
          FDN[:, :, (IR // 2) * r:(IR // 2) * (r + 1)].contiguous(),
          FDNS[:, :, (IR // 128) * r:(IR // 128) * (r + 1)].contiguous())
     m.set_layer(wr, bias, m.pack(*S))
+    if not want(2):
+        continue
     out = {}
     for T in (700, 1, 5, 32, 33):
         m.poison()
@@ -187,7 +207,7 @@ for r in (0, 1):
     m.poison()
     y1 = m.experts(xl[345:346].contiguous(), rid[345:346].contiguous(), rw[345:346].contiguous())
     ok(f"2. rank {r} T=1 row 345 == T=700 row 345", torch.equal(b16(y1), b16(out[700][345:346])))
-    del S
+del S
 
 # ---- 3. P2729 moe_pf_fuse / P2730 moe_pf_pw == the base (both off), bitwise: yl and the down input (hq, hs) ---------
 # the rank-1 experts packed above; uniform and skewed routing (expert weights e^(σ·N(0,1)), σ = 1), T = 33, 700, 8192
@@ -200,50 +220,136 @@ def routing(T, sig):
     return ids_, (torch.rand(T, TOPK, generator=g, device=dev) * 0.5).float().contiguous()
 
 
-ROUT = {(T, sig): routing(T, sig) for T in (33, 700, 8192) for sig in (0.0, 1.0)}
+ROUT = {(T, sig): routing(T, sig) for T in (33, 700, 1144, 2414, 8192) for sig in (0.0, 1.0)}
 ARMS = ((False, False, False), (True, False, False), (True, True, False), (False, True, False), (True, True, True))
 # (P2729 moe_pf_fuse, P2730 moe_pf_pw, P2732 moe_pf_epi); first = base
+NEW = (("P2735", True, False), ("P2736", False, True), ("P2735 + P2736", True, True))
+# (name, moe_pf_tmaw, moe_pf_silut); retired 12-30: P2733 moe_pf_skip, P2734 moe_pf_mix (code in 5e5b62d1), P2737 moe_pf_l2pf
 
 
-def arm(fu, pw, ep=True):
+def arm(fu, pw, ep=True, tw=False, lt=False):
     m.set_patch("moe_pf_fuse", fu)
     m.set_patch("moe_pf_pw", pw)
     m.set_patch("moe_pf_epi", ep)
+    m.set_patch("moe_pf_tmaw", tw)
+    m.set_patch("moe_pf_silut", lt)
 
 
-for (T, sig), (ids_, w_) in ROUT.items():
-    got = []
-    for fu, pw, ep in ARMS:
-        arm(fu, pw, ep)
-        m.poison()
-        y_ = m.experts(XB[:T].contiguous(), ids_, w_).clone()
-        hq_, hs_, inf_ = m.inter(T * TOPK)
-        got.append((y_, hq_.clone(), hs_.clone(), inf_.tolist()))
-    y0, q0, s0, i0 = got[0]
-    for (fu, pw, ep), (y1, q1, s1, i1) in zip(ARMS[1:], got[1:]):
-        nd = [int((b16(y0) != b16(y1)).sum()), int((q0 != q1).sum()), int((b32(s0) != b32(s1)).sum())]
-        name = " + ".join(n for n, on in (("P2729", fu), ("P2730", pw), ("P2732", ep and fu and pw)) if on)
-        ok(f"3. {name} T={T} σ={sig:g} == base ({i0[0]} tiles, {i0[1]} experts)", nd == [0, 0, 0] and i0 == i1,
-           f"yl / hq / hs differ: {nd}")
+def call(T, ids_, w_):
+    m.poison()
+    y_ = m.experts(XB[:T].contiguous(), ids_, w_).clone()
+    hq_, hs_, inf_ = m.inter(T * TOPK)
+    return y_, hq_.clone(), hs_.clone(), inf_.tolist()
+
+
+def ndiff(r0, r1):
+    return [int((b16(r0[0]) != b16(r1[0])).sum()), int((r0[1] != r1[1]).sum()), int((b32(r0[2]) != b32(r1[2])).sum())]
+
+
+for (T, sig), (ids_, w_) in (ROUT.items() if want(3) else ()):
+    if a.old_arms and T in (33, 700, 8192):
+        got = []
+        for fu, pw, ep in ARMS:
+            arm(fu, pw, ep)
+            got.append(call(T, ids_, w_))
+        for (fu, pw, ep), r1 in zip(ARMS[1:], got[1:]):
+            nd = ndiff(got[0], r1)
+            name = " + ".join(n for n, on in (("P2729", fu), ("P2730", pw), ("P2732", ep and fu and pw)) if on)
+            ok(f"3. {name} T={T} σ={sig:g} == base ({got[0][3][0]} tiles, {got[0][3][1]} experts)",
+               nd == [0, 0, 0] and got[0][3] == r1[3], f"yl / hq / hs differ: {nd}")
+    arm(True, True, True)
+    r0 = call(T, ids_, w_)
+    for name, tw, lt in NEW:
+        if a.s3_arms and name not in a.s3_arms.split(","):
+            continue
+        arm(True, True, True, tw, lt)
+        r1 = call(T, ids_, w_)
+        nd = ndiff(r0, r1)
+        ok(f"3. {name} T={T} σ={sig:g} == P2729 + P2730 + P2732 ({r0[3][0]} tiles, {r0[3][1]} experts)",
+           nd == [0, 0, 0] and r0[3] == r1[3], f"yl / hq / hs differ: {nd}")
 arm(True, True, True)
 
 # ---- 4. ms by stage, T = 8192 (one layer call, after a warm one; 10 calls averaged) ------------------------------------
-if a.time:
+if a.time and want(4):
     STG = ("act", "plan", "gate/up", "swiglu+q", "down", "comb")
     # hot16: every token on experts 0…15 (own order) — weights mostly from L2: the kernels' SM-side time
     hot = torch.argsort(torch.rand(8192, E, generator=g, device=dev)[:, :TOPK], 1).int().contiguous()
     ROUT["hot16"] = (hot, (torch.rand(8192, TOPK, generator=g, device=dev) * 0.5).float().contiguous())
     # (P2729 alone, the base and its exact grid: run 1 / run 2 logs of 2026-12-26 — results/runs/2026-12-25-hy41/speed/6b-moe)
     # (P2729 + P2730 without P2732: run 9 of 12-26, hy41-k-moe 35b74512 — uniform 12.10, hot16 10.10 ms)
-    for key in (0.0, 1.0, "hot16"):
-        ids_, w_ = ROUT[key] if key == "hot16" else ROUT[8192, key]
-        # (C, 6f-moe frun1–3 of 12-26 — gate/up uniform / skewed / hot16: P2732 with epilogue warps 5.64 / 5.58 / 5.24,
-        # interleaved (now P2732) 5.38 / 5.33 / 4.82, smooth schedule 5.41 / — / 4.75, h through shared memory 6.08 / 6.11
-        # / 5.22 ms)
-        for name, ep in (("P2732 on", True), ("P2732 off", False)):
-            arm(True, True, ep)
-            t = m.prof(XB, ids_, w_, 10, False)
-            print(f"[moe] t {key if key == 'hot16' else f'σ={key:g}'} {name:16s} total {sum(t):7.3f} ms · " +
+    # (C, 6f-moe frun1–3 of 12-26 — gate/up uniform / skewed / hot16: P2732 with epilogue warps 5.64 / 5.58 / 5.24,
+    # interleaved (now P2732) 5.38 / 5.33 / 4.82, smooth schedule 5.41 / — / 4.75, h through shared memory 6.08 / 6.11
+    # / 5.22 ms; P2732 off 6.01 / 5.99 / 5.23, 2026-12-25-hy41/speed/6f-moe frun1 / frun3)
+    # 12-30 (P2735 / P2736): the defaults before them against them (2026-12-30-hy41-r3/pfmoe h3 / h4; P2733 / P2734 /
+    # P2737 retired: patches.def)
+    if a.ko and a.ko_time:
+        for key in (0.0, "hot16"):
+            ids_, w_ = ROUT[key] if key == "hot16" else ROUT[8192, key]
+            arm(True, True, True)
+            for ko in (1, 2, 4, 8, 11, 12, 13):  # (0 = the "before" arm below)
+                os.environ["HY41_MOE_KO"] = str(ko)
+                t = m.prof(XB, ids_, w_, 10, False)
+                print(f"[moe] t {key if key == 'hot16' else f'σ={key:g}'} KO {ko:2d}           total {sum(t):7.3f} ms · " +
+                      " · ".join(f"{n} {v:.3f}" for n, v in zip(STG, t)), flush=True)
+            os.environ["HY41_MOE_KO"] = "0"
+    if a.ko and a.trace:
+        def tstats(tr, region, label):
+            t = tr[region].cpu()
+            it = t[:, :510]
+            ok_ = it[:, :, 2] > 0
+            t0, t1 = it[:, :, 2][ok_].double(), it[:, :, 3][ok_].double()
+            kind = it[:, :, 0][ok_]
+            lo, hi = t0.min(), t1.max()
+            span = (hi - lo) / 1e3
+            mid = (t0 >= lo + 0.1 * (hi - lo)) & (t0 <= lo + 0.9 * (hi - lo))
+            for kd, kn in ((0, "gate/up"), (1, "down")):
+                sel = kind == kd
+                if not bool(sel.any()):
+                    continue
+                d = (t1 - t0)[sel] / 1e3
+                dm = (t1 - t0)[sel & mid] / 1e3
+                print(f"[moe] trace {label} {kn:7s}: {int(sel.sum())} items, µs mean {d.mean():.1f} · median "
+                      f"{d.median():.1f} · p90 {d.quantile(0.9):.1f} · middle 80 % mean {dm.mean():.1f} · span {span:.0f} µs",
+                      flush=True)
+            w = t[:, 510:512]  # [64][2][4]: consumer / producer thread 0 (cycles)
+            act = w[:, 0, 3] > 0
+            if bool(act.any()):
+                c, pr = w[act, 0].double(), w[act, 1].double()
+                f = lambda x, i: float(x[:, i].sum() / x[:, 3].sum() * 100)  # noqa: E731
+                print(f"[moe] waits {label}: consumer full {f(c, 0):.1f} % · gempty {f(c, 1):.1f} % · rfull {f(c, 2):.1f} % "
+                      f"| producer empty {f(pr, 0):.1f} % · gready {f(pr, 1):.1f} % · rempty {f(pr, 2):.1f} % of their "
+                      f"cycles ({int(act.sum())} CTAs)", flush=True)
+
+        for key in (0.0, "hot16"):
+            ids_, w_ = ROUT[key] if key == "hot16" else ROUT[8192, key]
+            lab = key if key == "hot16" else f"σ={key:g}"
+            for name, ko in (("before", 272), ("P2735 + P2736", 1272)):
+                arm(True, True, True)
+                os.environ["HY41_MOE_KO"] = str(ko)
+                t = m.prof(XB, ids_, w_, 10, False)
+                m.trace(True)  # one more call alone in the trace (a persistent CTA's item count varies by call)
+                m.experts(XB, ids_, w_)
+                tr = m.trace(False)
+                os.environ["HY41_MOE_KO"] = "0"
+                print(f"[moe] t {lab} {name} (KO {ko}) total {sum(t):7.3f} ms · " +
+                      " · ".join(f"{n} {v:.3f}" for n, v in zip(STG, t)), flush=True)
+                tstats(tr, 0, f"{lab} {name} k_ws<gu>")
+                tstats(tr, 1, f"{lab} {name} k_ws<dn>")
+        arm(True, True, True)
+    for key in (0.0, 1.0, "hot16", 1144, 2414):
+        if key in (1144, 2414):
+            ids_, w_ = ROUT[key, 0.0]
+            xT = XB[:key].contiguous()
+        else:
+            ids_, w_ = ROUT[key] if key == "hot16" else ROUT[8192, key]
+            xT = XB
+        for name, tw, lt in (("before", False, False),) + NEW:
+            if name not in a.t_arms.split(","):
+                continue
+            arm(True, True, True, tw, lt)
+            t = m.prof(xT, ids_, w_, 10, False)
+            lab = key if key == "hot16" else f"T={key}" if key in (1144, 2414) else f"σ={key:g}"
+            print(f"[moe] t {lab} {name:16s} total {sum(t):7.3f} ms · " +
                   " · ".join(f"{n} {v:.3f}" for n, v in zip(STG, t)), flush=True)
     arm(True, True, True)
 
@@ -257,7 +363,7 @@ else:
     RR = {"r8": torch.stack([routing(8, 1.0)[0] for _ in range(8)])}
 nL = RR["r8"].shape[0]
 nd = 0
-for T in range(1, 9):
+for T in (range(1, 9) if want(5) else ()):
     for L in range(nL):
         ids_ = RR["r8"][L, :T].contiguous()
         w_ = (torch.rand(T, TOPK, generator=g, device=dev) * 0.5).float().contiguous()
@@ -267,7 +373,8 @@ for T in range(1, 9):
         m.set_patch("moe_dec_fused", True)
         y1 = m.experts(x_, ids_, w_).clone()
         nd += int((b16(y0) != b16(y1)).sum())
-ok(f"5. P2731 T=1…8 × {nL} routings ({'real' if a.routes else 'skewed'}) == base", nd == 0, f"{nd} values differ")
+if want(5):
+    ok(f"5. P2731 T=1…8 × {nL} routings ({'real' if a.routes else 'skewed'}) == base", nd == 0, f"{nd} values differ")
 if a.dec_time and a.routes:
     EB = 1824768  # an expert a rank (P41::kExpertBytes)
     for T, key in ((1, "r1"), (8, "r8"), (32, "r32")):
@@ -286,6 +393,9 @@ if a.dec_time and a.routes:
 
 # ---- 6. P2616 moe_route_seq (the router as a common BF16 linear, fp32 logits): deterministic, a token's logits the same
 # alone and in any batch (decode kernel ≤ 64 rows, tiled above), against an fp64 reference; old-vs-new selections
+if not want(6):
+    print(f"[moe] {'ALL OK' if not BAD else 'FAILED: ' + ', '.join(BAD)}", flush=True)
+    sys.exit(1 if BAD else 0)
 m.set_layer(wr, bias, torch.zeros(16, dtype=torch.uint8, device=dev))
 m.set_router_lin(wr.cpu().contiguous())
 X6 = randn(8192, H).to(torch.bfloat16).contiguous()

@@ -166,11 +166,12 @@ std::vector<torch::Tensor> route(torch::Tensor wr, torch::Tensor bias, torch::Te
 // its act quant + GEMM into q, then attn_q_absorb), 1 the fused form (gemm_act_quant(kGemmFp8e8) + attn_q_fused).
 // w uint8 [8192, 1024] (cpu e4m3), s fp32 [64, 8] (cpu powers of two; made once), x bf16 [M, 1024], uk bf16
 // [32, 512, 192], rows int32 [M, 5] → (q576 bf16 [M, 32·576] with every byte 0xFF before the call, ms a call over
-// `iters` back-to-back calls; 0: not timed)
+// `iters` back-to-back calls; 0: not timed). Mode 2: the fused form with the act quant once before the timing (the ms of
+// attn_q_fused alone); h0 / nh (P4891 q_hs): the fused forms' head range (nh 0: all)
 GemmLin g_qb;
 GemmWs g_ws;
 std::vector<torch::Tensor> qfuse(torch::Tensor w, torch::Tensor sc, torch::Tensor x, torch::Tensor uk, torch::Tensor rows,
-                                 int mode, int iters) {
+                                 int mode, int iters, int h0, int nh) {
   cu(x, torch::kBFloat16), cu(uk, torch::kBFloat16), cu(rows, torch::kInt32);
   const int M = int(x.size(0)), H = int(uk.size(0)), k = int(x.size(1));
   if (!g_qb.w) {
@@ -195,10 +196,11 @@ std::vector<torch::Tensor> qfuse(torch::Tensor w, torch::Tensor sc, torch::Tenso
       gemm(kGemmPrefill, o, a, M, g_ws, st);
       attn_q_absorb(reinterpret_cast<const bf16*>(q.data_ptr()), wk, rw, M, 1e4f, y, st);
     } else {
-      gemm_act_quant(kGemmFp8e8, P<bf16>(x), k, M, k, g_ws.q, k, g_ws.qs, st);
-      attn_q_fused(g_qb.w, g_qb.s, g_ws.q, static_cast<const uint8_t*>(g_ws.qs), k, M, wk, rw, 1e4f, y, st);
+      if (mode == 1) gemm_act_quant(kGemmFp8e8, P<bf16>(x), k, M, k, g_ws.q, k, g_ws.qs, st);
+      attn_q_fused(g_qb.w, g_qb.s, g_ws.q, static_cast<const uint8_t*>(g_ws.qs), k, M, wk, rw, 1e4f, y, st, h0, nh);
     }
   };
+  if (mode == 2) gemm_act_quant(kGemmFp8e8, P<bf16>(x), k, M, k, g_ws.q, k, g_ws.qs, st);
   one();
   double ms = 0;
   if (iters > 0) {
@@ -228,6 +230,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("bench", &bench);
   m.def("bench_route", &bench_route);
   m.def("route", &route);
-  m.def("qfuse", &qfuse);
+  m.def("qfuse", &qfuse, py::arg("w"), py::arg("sc"), py::arg("x"), py::arg("uk"), py::arg("rows"), py::arg("mode"),
+        py::arg("iters"), py::arg("h0") = 0, py::arg("nh") = 0);
   m.def("prep_e8", &prep_e8);
 }

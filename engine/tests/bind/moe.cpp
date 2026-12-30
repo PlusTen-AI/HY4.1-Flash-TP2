@@ -149,6 +149,14 @@ void set_router_lin(torch::Tensor w) {
 }
 
 void set_patch(const std::string& name, bool on) { patch::set(name, on); }
+#ifdef HY41_MOE_KO_BIND
+// (moeko.cpp) KO 16's item trace: int64 [2, 64 CTAs, 512, 4] (kind, tile, start, end ns); clear: zeroed after the copy
+torch::Tensor trace(bool clear) {
+  auto t = torch::empty({2, 64, 512, 4}, torch::dtype(torch::kInt64).device(torch::kCUDA));
+  moe_test_trace(g_s, reinterpret_cast<unsigned long long*>(t.data_ptr()), clear, cur());
+  return t;
+}
+#endif
 void poison() { moe_scratch_poison(g_s, cur()); }
 }  // namespace
 
@@ -169,4 +177,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("inter", &inter);
   m.def("set_router_lin", &set_router_lin);
   m.def("graph_ms", &graph_ms);
+#ifdef HY41_MOE_KO_BIND
+  m.def("trace", &trace);
+#endif
 }

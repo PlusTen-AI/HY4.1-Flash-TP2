@@ -422,6 +422,7 @@ void Engine::dfly_init() {
     CUDA_CHECK(cudaMemcpy(d->p_topp, one.data(), S * 4, cudaMemcpyHostToDevice));
   }
   spec_ = std::make_unique<Spec>(S, LR, kDfQ, kVocab, s_);  // the rounds: verify, accept (core/spec.h)
+  spec_->agree = patch::on(patch::spec_agree);  // P816: rank 0's verify counts / drafts on every rank
   CUDA_CHECK(cudaStreamCreateWithFlags(&d->pfs, cudaStreamNonBlocking));  // P3219 (core/program's prefetch stream form)
   d->sd.init(s_, 0);
   d->l2.init(&d->sd, d->pfs, {12, 6, 10, 12, 3, 230});
@@ -904,6 +905,25 @@ SpecTarget Engine::target() {
     };
     t.xchg = [this](const void* a, void* b, size_t n) {
       comm_->all_gather_f32(static_cast<const float*>(a), static_cast<float*>(b), n / 4, s_);
+    };
+  }
+  if (comm_ && comm_->world() > 1) {  // P816 spec_agree (common core/spec round): rank 0's verify counts and verified
+    // drafts on every rank — the round's n ints all-gathered on the main stream (4 bytes a value, the rank order), rank
+    // 0's part back; the buffer grows to the largest round (every rank alike: the same n at the same call)
+    t.agree = [this](int* v, int n) {
+      const int W = comm_->world();
+      const size_t need = size_t(W + 1) * size_t(n) * 4;
+      if (need > agree_cap_) {
+        CUDA_CHECK(cudaStreamSynchronize(s_));
+        if (agree_buf_) CUDA_CHECK(cudaFree(agree_buf_));
+        CUDA_CHECK(cudaMalloc(&agree_buf_, need));
+        agree_cap_ = need;
+      }
+      int* send = agree_buf_ + size_t(W) * n;
+      CUDA_CHECK(cudaMemcpyAsync(send, v, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+      comm_->all_gather_f32(reinterpret_cast<const float*>(send), reinterpret_cast<float*>(agree_buf_), size_t(n), s_);
+      CUDA_CHECK(cudaMemcpyAsync(v, agree_buf_, size_t(n) * 4, cudaMemcpyDeviceToHost, s_));  // (rank 0's part)
+      CUDA_CHECK(cudaStreamSynchronize(s_));
     };
   }
   return t;

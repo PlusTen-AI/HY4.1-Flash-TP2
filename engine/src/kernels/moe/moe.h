@@ -96,5 +96,8 @@ float moe_test_graph_ms(const MoeW& W, MoeScratch* sc, const bf16* xl, const int
                         int reps, bf16* yl);
 // the last call's down input (hq [P][768], hs [P], plan order) and info[4] (tiles, used experts, placed pairs)
 void moe_test_inter(const MoeScratch* sc, int P, uint8_t* hq, float* hs, int* info, cudaStream_t s);
+// knockout builds only (tests/bind/moe_ko.cu, HY41_MOE_KO): KO 16's item trace [2][64 CTAs][512][4] (kind, tile, start, end ns)
+// → dst (device, may be null), then cleared when clear
+void moe_test_trace(MoeScratch* sc, unsigned long long* dst, bool clear, cudaStream_t s);
 
 }  // namespace hy41

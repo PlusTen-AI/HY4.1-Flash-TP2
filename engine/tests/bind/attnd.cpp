@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
+#include <stdexcept>
 #include <string>
 
 #include "kernels/attn/attn.h"
@@ -39,6 +40,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("patch", [](const std::string& n, bool on) { patch::set(n, on); });
   m.def("patch_on", [](const std::string& n) { return patch::on(n); });
   m.def("dec_step", [](bool on) { attn_dec_step(on); });
+  // --managed: a buffer as the engine's growing caches (model.cc mmalloc: cudaMallocManaged, preferred location +
+  // accessed by this GPU); mfree releases it
+  m.def("managed", [](int64_t bytes) {
+    void* p = nullptr;
+    int d = 0;
+    cudaGetDevice(&d);
+    if (cudaMallocManaged(&p, bytes) != cudaSuccess) throw std::runtime_error("cudaMallocManaged");
+    cudaMemLocation loc{};
+    loc.type = cudaMemLocationTypeDevice, loc.id = d;
+    cudaMemAdvise(p, bytes, cudaMemAdviseSetPreferredLocation, loc);
+    cudaMemAdvise(p, bytes, cudaMemAdviseSetAccessedBy, loc);
+    return reinterpret_cast<int64_t>(p);
+  });
+  m.def("mfree", [](int64_t p) { cudaFree(reinterpret_cast<void*>(p)); });
   m.def("ws_bytes", [](int M, int nh, int ld) { return (int64_t)attn_core_ws_bytes(M, nh, ld); });
   // qkv [M, ldq] (c_q raw 1024 | kv raw 576), norms; cache (DSA: rows stored), krow [M, 576]
   m.def("prep", [](int64_t qkv, int ld, int64_t wq, int64_t cq_out, int64_t wkv, int64_t rows, int M, double theta,

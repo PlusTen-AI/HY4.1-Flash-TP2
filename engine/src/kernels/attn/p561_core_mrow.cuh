@@ -27,9 +27,13 @@ static_assert(kSlot == 2 * kAttnSlab + 4, "the workspace slot of the library's s
 // more in stored partials than it gains — measured M = 24 G = 2 / 4 / 8: DSA 90 → 94 / 123 / 154 µs; an L2 prefetch
 // of the keys 2 / 6 / 12 tiles ahead was slower too)
 constexpr int kMinRows = 7;
-inline int pieces(int M, int npr, int nch) {
+// P2098 attn_mrow_dsa2: a DSA call (list) whose pieces would be 3 takes 2 (each stored chunk partial is 64 KB: at
+// 13 ≤ M ≤ 16 the third piece costs more in partials than it gains; SWA calls and other M as above)
+inline int pieces(int M, int npr, int nch, bool list) {
   if (M < kMinRows || M > kMaxRows) return 0;  // not taken
-  return std::max(1, std::min(nch, 48 / (M * npr)));
+  const int G = std::max(1, std::min(nch, 48 / (M * npr)));
+  if (list && G == 3 && patch::on(patch::attn_mrow_dsa2)) return 2;  // P2098
+  return G;
 }
 
 size_t ws_bytes(int nh, int ld) {
@@ -40,7 +44,7 @@ size_t ws_bytes(int nh, int ld) {
 // false: not taken (the next path runs). ws: this patch's area of the workspace.
 inline bool run(const CoreP& P, bool exact_p, float* ws, cudaStream_t s) {
   if (P.nhs % 2) return false;
-  const int npr = P.nhs / 2, G = pieces(P.M, npr, P.nch);
+  const int npr = P.nhs / 2, G = pieces(P.M, npr, P.nch, P.list != nullptr);
   if (G < 1 || (G > 1 && P.M > kMaxRows)) return false;
   constexpr int smem0 = int(sizeof(latent::dec::Smem<LatPol, false>));
   constexpr int smem1 = int(sizeof(latent::dec::Smem<LatPol, true>));

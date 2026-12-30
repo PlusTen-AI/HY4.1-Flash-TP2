@@ -21,8 +21,11 @@ namespace p290 {
 using latent::pdl_launch;
 using latent::pdl_wait;
 __device__ __forceinline__ void cp_wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
+// NB key tile buffers: 2 (the base), 1 (P2097 attn_dec_1buf: ≈ 44 KB, two CTAs an SM — the next tile is requested once
+// the buffer's P·V is done, the other CTA on the SM computes meanwhile)
+template <int NB>
 struct Smem {
-  bf16 k[2][kKT][kRS];
+  bf16 k[NB][kKT][kRS];
   float s[2][kNH][kKT + 1];
   bf16 p[kNH][kKT + 8];
   bf16 pl[kNH][kKT + 8];  // exact_p: p − bf16(p)
@@ -30,7 +33,7 @@ struct Smem {
   int key[kAttnChunk];
   int wcnt[8];
   int n;
-  alignas(8) uint64_t full[2];  // P2076: the tiles' TMA completion
+  alignas(8) uint64_t full[NB];  // P2076: the tiles' TMA completion
 };
 
 // grid: (row, head set, chunk) row-major, 256 threads (the base's grid). Writes the chunk partial to P.wsp
@@ -43,10 +46,10 @@ __device__ __forceinline__ void bulk_row1152(void* dst, const void* src, uint64_
                ::"r"(sm(dst)), "l"(src), "r"(sm(bar))
                : "memory");
 }
-template <bool XP, bool PDL = false, bool TMA = false>  // (PDL: P380 dec_pdl — launched as a programmatic dependent)
-__global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
+template <bool XP, bool PDL = false, bool TMA = false, int NB = 2>  // (PDL: P380 dec_pdl — a programmatic dependent)
+__global__ void __launch_bounds__(kT, NB == 1 ? 2 : 1) k_dec(CoreP P) {
   extern __shared__ __align__(16) uint8_t smraw[];
-  Smem& S = *reinterpret_cast<Smem*>(smraw);
+  Smem<NB>& S = *reinterpret_cast<Smem<NB>*>(smraw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   pdl_launch();  // the fold kernel may become resident; it waits for this grid's completion
   if constexpr (PDL) pdl_wait();
@@ -56,7 +59,11 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   const int hs = b % P.nhs, r = b / P.nhs;
   const AttnRow rw = P.rows[r];
   const int wlen = P.list ? P.ld : kWindow;
-  if (TMA && tid == 0) latent::mb_init(&S.full[0], 1), latent::mb_init(&S.full[1], 1), latent::mb_fence_init();
+  if (TMA && tid == 0) {
+#pragma unroll
+    for (int b = 0; b < NB; b++) latent::mb_init(&S.full[b], 1);
+    latent::mb_fence_init();
+  }
 
   {  // compaction of entries [c·C, min(wlen, (c+1)·C)) in list order (C = 128 < 256 threads: one pass)
     const int e0 = c * kAttnChunk, e1 = min(wlen, e0 + kAttnChunk), i = e0 + tid;
@@ -104,7 +111,7 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
     cp_commit();
   };
   issue(0, 0);
-  if (ntile > 1) issue(1, 1);
+  if (NB == 2 && ntile > 1) issue(1, 1);
 
   // Q fragments (the base's): warp → keys 16·(w&1), heads 8·((w>>1)&1), k-half w>>2
   const int mt = warp & 1, nt = (warp >> 1) & 1, kh = warp >> 2;
@@ -122,9 +129,9 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};  // heads 2·warp, 2·warp + 1
 
   for (int ti = 0; ti < ntile; ti++) {
-    const int buf = ti & 1, n = min(kKT, nk - ti * kKT);
-    if constexpr (TMA) latent::mb_wait(&S.full[buf], (ti >> 1) & 1);
-    else if (ti + 1 < ntile) cp_wait1();
+    const int buf = NB == 2 ? ti & 1 : 0, n = min(kKT, nk - ti * kKT);
+    if constexpr (TMA) latent::mb_wait(&S.full[buf], NB == 2 ? (ti >> 1) & 1 : ti & 1);
+    else if (NB == 2 && ti + 1 < ntile) cp_wait1();
     else cp_wait0();
     __syncthreads();  // (A) tile ti visible
     {  // Sᵀ partial (k-half kh) of keys 16mt … × heads 8nt …: the base's chain
@@ -177,9 +184,9 @@ __global__ void __launch_bounds__(kT, 1) k_dec(CoreP P) {
         }
       }
     }
-    if (ti + 2 < ntile) {
+    if (ti + NB < ntile) {
       __syncthreads();  // (D) every warp's P·V of tile ti done: its buffer is free
-      issue(ti + 2, buf);
+      issue(ti + NB, buf);
     }
   }
 #pragma unroll
@@ -238,31 +245,43 @@ __global__ void __launch_bounds__(128) k_dec_fold(CoreP P) {
   if (P.o32) *reinterpret_cast<float4*>(P.o32 + i) = make_float4(x0, x1, x2, x3);
 }
 
+template <bool XP, bool PDL, bool TMA, int NB>
+inline void launch_dec(const CoreP& P, int rs, cudaStream_t s) {
+  constexpr int smem = int(sizeof(Smem<NB>));
+  static bool attr = false;
+  if (!attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(k_dec<XP, PDL, TMA, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    attr = true;
+  }
+  if constexpr (PDL) p380::launch(k_dec<XP, true, TMA, NB>, dim3(rs * P.nch), dim3(kT), smem, s, P);  // P380
+  else k_dec<XP, false, TMA, NB><<<rs * P.nch, kT, smem, s>>>(P);
+}
+template <bool XP, bool PDL, bool TMA>
+inline void launch_nb(const CoreP& P, int rs, bool one, cudaStream_t s) {
+  if (one) launch_dec<XP, PDL, TMA, 1>(P, rs, s);  // P2097
+  else launch_dec<XP, PDL, TMA, 2>(P, rs, s);
+}
+template <bool XP, bool PDL>
+inline void launch_tma(const CoreP& P, int rs, bool tma, bool one, cudaStream_t s) {
+  if (tma) launch_nb<XP, PDL, true>(P, rs, one, s);  // P2076
+  else launch_nb<XP, PDL, false>(P, rs, one, s);
+}
+
 // false: not taken (the base runs). rs = M · nhs < kDecCtas.
 inline bool run(const CoreP& P, int rs, bool exact_p, cudaStream_t s) {
-  const int smem = int(sizeof(Smem));
-  static int ok = -1;
-  if (ok < 0) {
-    ok = smem <= smem_max();
-    if (ok) {
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      CUDA_CHECK(cudaFuncSetAttribute(k_dec<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    }
-  }
-  if (!ok) return false;
+  if (int(sizeof(Smem<2>)) > smem_max()) return false;
+  // P2097: one tile buffer (two CTAs an SM) where the chunk CTAs are more than one wave — DSA calls of 2 … 6 rows; a
+  // call whose CTAs fit the SMs (SWA ≤ 6 rows, DSA 1 row) keeps two buffers (one wave: nothing to overlap, measured slower)
   const bool tma = patch::on(patch::attn_dec_tma22);  // P2076
-  if (p380::on(P.M))  // P380
-    p380::launch(tma ? (exact_p ? k_dec<true, true, true> : k_dec<false, true, true>)
-                     : (exact_p ? k_dec<true, true> : k_dec<false, true>), dim3(rs * P.nch), dim3(kT), smem, s, P);
-  else if (tma) (exact_p ? k_dec<true, false, true> : k_dec<false, false, true>)<<<rs * P.nch, kT, smem, s>>>(P);
-  else if (exact_p) k_dec<true><<<rs * P.nch, kT, smem, s>>>(P);
-  else k_dec<false><<<rs * P.nch, kT, smem, s>>>(P);
+  const bool one = rs * P.nch > kDecCtas && patch::on(patch::attn_dec_1buf);
+  if (p380::on(P.M)) {  // P380
+    if (exact_p) launch_tma<true, true>(P, rs, tma, one, s);
+    else launch_tma<false, true>(P, rs, tma, one, s);
+  } else if (exact_p) {
+    launch_tma<true, false>(P, rs, tma, one, s);
+  } else {
+    launch_tma<false, false>(P, rs, tma, one, s);
+  }
   CUDA_CHECK(cudaGetLastError());
   cudaLaunchConfig_t f = {};
   f.gridDim = dim3(rs * kNH);

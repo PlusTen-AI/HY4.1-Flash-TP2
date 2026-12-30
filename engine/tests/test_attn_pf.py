@@ -27,7 +27,9 @@ ap.add_argument("--patch", default="", help="variants: ';' between them, ',' bet
 ap.add_argument("--diag", action="store_true")
 ap.add_argument("--hs", action="store_true", help="P4803 dsa_hsplit: attn_core_hs (each rank its 16 heads over every "
                 "listed key) against the position split (two ranks' partials + merge2) and an fp32 reference on sampled "
-                "rows, @0 and @8K; ms of each rank's form")
+                "rows, @0 and @8K; ms of each rank's form; with --patch: each variant's hs outputs (both ranks) bitwise "
+                "against the defaults' and the ms of rank 0's hs core per arm (interleaved) instead")
+ap.add_argument("--at", default="0,131072", help="the cases' first positions (SWA / DSA part; --hs: always 0, 8192)")
 ap.add_argument("--reps", type=int, default=15)
 ap.add_argument("--log", default="/tmp/build-attn-pf.log")
 ap.add_argument("--only", default="", help="comma list of case-name substrings")
@@ -176,6 +178,14 @@ VARIANTS = [v.split(",") for v in a.patch.split(";") if v]
 m.dec_step(False)
 
 
+def setp_v(names, on):  # (case's setp, for the hs variants)
+    for n in names:
+        if n.startswith("-"):
+            m.patch(n[1:], not on)
+        else:
+            m.patch(n, on)
+
+
 def hs_test():
     """P4803: rank r's heads 16r … 16r + 15 by attn_core_hs vs merge2(rank 0's, rank 1's partials) of the position split;
     both vs fp32 (torch) on 96 sampled rows: max |Δ| over max |o| — the gate judges the model; this shows the forms agree
@@ -216,6 +226,22 @@ def hs_test():
         for f in call_h:
             f()
         torch.cuda.synchronize()
+        if VARIANTS:  # each variant's hs outputs (both ranks) bitwise vs the defaults', rank 0's hs core ms per arm
+            case(f"DSA hs rank 0 {tag}", [ohs[0]], call_h[0])
+            hr1 = ohs[1].clone()
+            for v in VARIANTS:
+                setp_v(v, True)
+                ohs[1].view(torch.uint8).fill_(0xA5)
+                call_h[1]()
+                torch.cuda.synchronize()
+                setp_v(v, False)
+                same = torch.equal(ohs[1].view(torch.uint8), hr1.view(torch.uint8))
+                print(f"[attn_pf] DSA hs rank 1 {tag} [{'+'.join(v)}] {'same' if same else 'DIFF'}", flush=True)
+                if not same:
+                    bad.append(f"hs rank 1 {tag} {'+'.join(v)}")
+            del q, kvf, caches, krow, lst, part, oref, ohs, hr1
+            torch.cuda.empty_cache()
+            continue
         # fp32 reference rows (keys: the list's valid entries; scores · 1/16, the sink in the denominator)
         smp = torch.linspace(0, NR - 1, 96).long().tolist()
         e_hs, e_ps, e_x = 0.0, 0.0, 0.0
@@ -267,7 +293,7 @@ def hs_test():
 if a.hs:
     hs_test()
 ws = torch.zeros(m.ws_bytes(NR, 32, 2304) // 4 + 1, device=dev)
-for p0 in (0, 131072):
+for p0 in [int(x) for x in a.at.split(",")]:
     tag = f"@{p0 // 1024}K" if p0 else "@0"
     q = randn(NR, 32, KR, sc=0.15)
     q[::7] *= 12  # spiky rows: tile maxima far apart (the ref = mn branch)

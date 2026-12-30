@@ -7,6 +7,8 @@ ring store · out (W_UV · gate); DSA: prep · idx proj epi · idx pool · idx q
 
   --patch <variants>  ';' between variants, ',' between the patches of one: every output of both chains bitwise
                    against the defaults and the chains' µs of every arm (interleaved)
+  --managed        the DSA caches and IndexPool pages in managed memory with the engine's advice (model.cc mmalloc)
+                   instead of plain device buffers
   python3 engine/tests/test_attn_dec.py [--patch …]      (dev container, one GPU)"""
 import argparse
 import os
@@ -27,6 +29,8 @@ ap.add_argument("--layers", type=int, default=12, help="layers a graph (distinct
 ap.add_argument("--rows", default="1,8,32")
 ap.add_argument("--log", default="/tmp/build-attnd.log")
 ap.add_argument("--build", action="store_true")
+ap.add_argument("--managed", action="store_true",
+                help="DSA caches and IndexPool pages in managed memory with the engine's advice (model.cc mmalloc)")
 a = ap.parse_args()
 m = ext.load("attnd", ["src/kernels/attn/attn.cu", "src/kernels/indexpool/indexpool.cu", "src/model/patches.cc"],
              log=a.log, ldflags=["-lcuda"])
@@ -53,6 +57,37 @@ def rn(*s, sc=1.0, dt=BF):
 
 def e4m3(*s, sc=100.0):
     return (torch.randn(*s, device=dev, generator=g) * sc).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+
+
+MANAGED = []  # (pointer, owner) of --managed buffers, freed at the end of a shape
+
+
+class _CAI:  # a device buffer as a torch tensor (no copy): the __cuda_array_interface__ of `ptr`
+    def __init__(self, ptr, shape, typestr):
+        self.__cuda_array_interface__ = {"shape": tuple(shape), "typestr": typestr, "data": (ptr, False), "version": 3}
+
+
+def mbuf(shape, dt):  # zeros of shape / dtype: a torch tensor, or with --managed engine-style managed memory
+    if not a.managed:
+        return torch.zeros(*shape, dtype=dt, device=dev)
+    n = int(np.prod(shape))
+    code, sz = {torch.bfloat16: ("<u2", 2), torch.uint8: ("|u1", 1)}[dt]
+    p = m.managed(n * sz)
+    o = _CAI(p, shape, code)
+    t = torch.as_tensor(o, device=dev)
+    if dt == torch.bfloat16:
+        t = t.view(torch.bfloat16)
+    t.zero_()
+    MANAGED.append((p, o))
+    return t
+
+
+def mcopy(t):  # t, or with --managed its copy in managed memory (the random draws in the same order either way)
+    if not a.managed:
+        return t
+    b = mbuf(tuple(t.shape), t.dtype)
+    b.copy_(t)
+    return b
 
 
 def lg(U, rank, nrank=2):
@@ -98,7 +133,7 @@ def make(B, R):
     for _ in range(a.layers):  # one layer's buffers (distinct: the step's layers do not share weights or caches)
         d = dict(
             qkv=rn(M, 1600, sc=0.5), cq=torch.empty(M, 1024, dtype=BF, device=dev), krow=torch.empty(M, KR, dtype=BF, device=dev),
-            ring=rn(S, RING, KR, sc=0.7), dkv=rn(S, crows, KR, sc=0.7), q576=rn(M, 32, KR, sc=0.15),
+            ring=rn(S, RING, KR, sc=0.7), dkv=mcopy(rn(S, crows, KR, sc=0.7)), q576=rn(M, 32, KR, sc=0.15),
             o32=torch.empty(M, 32, 512, dtype=BF, device=dev), o16=torch.empty(M, 16, 512, dtype=BF, device=dev),
             part=torch.empty(2, M, SLAB, device=dev), recv=torch.randn(2, M, SLAB, device=dev, generator=g),
             uv32=rn(32, 256, 512, sc=0.02), uv16=rn(16, 256, 512, sc=0.02), g32=rn(M, 32 * 256), g16=rn(M, 16 * 256),
@@ -106,7 +141,7 @@ def make(B, R):
             yp=torch.randn(M, 144, device=dev, generator=g) * 0.5, kt=torch.empty(M, 128, dtype=BF, device=dev),
             hw=torch.empty(M, 16, dtype=BF, device=dev), qi=rn(M, 16, 128, sc=0.5),
             q8=torch.empty(M, 16, 128, dtype=torch.uint8, device=dev), wq=torch.empty(M, 16, device=dev),
-            cpool=torch.zeros(S, pages, 64 * 132, dtype=torch.uint8, device=dev),
+            cpool=mbuf((S, pages, 64 * 132), torch.uint8),
             tail=rn(S, 16, 128, sc=0.5), cand=torch.empty(M, 512, 2, dtype=torch.int32, device=dev),
             idx=torch.empty(M, LD, dtype=torch.int32, device=dev))
         d["recv"][:, :, 16 * 512 + 16:] = d["recv"][:, :, 16 * 512 + 16:].abs() * 50 + 1
@@ -269,6 +304,10 @@ for spec in a.rows.split(","):
         f"[{'+'.join(v)}] {'same' if mk else 'DIFF'} {t[2 + 2 * i] / nl:.1f} / {t[3 + 2 * i] / nl:.1f}"
         for i, (v, mk) in enumerate(zip(VARIANTS, marks))), flush=True)
     del E
+    torch.cuda.synchronize()
+    for p_, _ in MANAGED:
+        m.mfree(p_)
+    MANAGED.clear()
     torch.cuda.empty_cache()
 if VARIANTS:
     print(f"[attnd] {'all same' if not bad else 'DIFF: ' + ', '.join(bad)}", flush=True)

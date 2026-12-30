@@ -17,6 +17,7 @@
 
 #include "core/log.h"
 #include "kernels/glue/glue.h"
+#include "kernels/linear/linear.h"
 #include "kernels/misc/misc.h"
 #include "model/layer.h"
 #include "model/patches.h"
@@ -952,6 +953,7 @@ void Engine::ckpt_init(int n) {
   if (!ckpt_on() || n < 1) return;
   if (ck_.empty()) {
     ck_.assign(n, Ckpt{});
+    last_.assign(n, LastHeld{});
     for (auto& e : ck_) e.buf = static_cast<uint8_t*>(mmalloc(ckpt_bytes(0)));
   } else if (ckpt_cap() != n) {
     qlog::fail("ckpt", "%d buffers asked, %d made", n, ckpt_cap());
@@ -967,15 +969,61 @@ void Engine::ckpt_move(int slot, uint8_t* p, bool save) {
   p += skv_.size() * rb;
   for (size_t d = 0; d < ic_.size(); d++) cp(p + d * tb, reinterpret_cast<uint8_t*>(ic_[d].tail) + size_t(slot) * tb, tb);
 }
-bool Engine::ckpt_save(int slot, int id) {
+bool Engine::ckpt_save(int slot, int id) { return ckpt_save_at(slot, id, hist_.at(slot)); }
+bool Engine::ckpt_save_at(int slot, int id, long q) {
   if (disk_guard) disk_guard(-1, id, 0);
   auto& e = ck_.at(id);
-  const long q = hist_.at(slot);
+  const long h = hist_.at(slot);
   if (e.pos >= 0) ckpt_drop(id);  // (another slot's too: its pages discarded, the count taken again below)
+  if (size_t(id) < last_.size()) last_[id].L = -1;
+  if (q < 0 || q > h || h - q > std::min<long>(kSaveAtMax, ring_ - kWindow)) return false;  // (rows the rings do not keep)
   if (ckpt_need(q) > kv_free()) return false;
   ckpt_move(slot, e.buf, true);
   e.pos = q, e.slot = slot;
   return true;
+}
+bool Engine::last_save(int slot, int id) {
+  if (slot < 0 || slot >= c_.slots) qlog::fail("ckpt", "last_save: slot %d", slot);
+  const long L = hist_.at(slot);
+  if (!dfl_ || L < 1 || src_pos_.at(slot) != L - 1) {  // (no draft source at the prompt's end: not right after its LAST)
+    if (ck_.at(id).pos >= 0) ckpt_drop(id);
+    return false;
+  }
+  if (!ckpt_save_at(slot, id, L)) return false;
+  LastHeld& k = last_.at(id);
+  k.h.resize(kHidden), k.sel.resize(size_t(kDflyLayers) * kIdxTop);
+  CUDA_CHECK(cudaMemcpyAsync(k.h.data(), src_h_ + size_t(slot) * kHidden, kHidden * 2, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaMemcpyAsync(k.sel.data(), src_sel_ + size_t(slot) * kDflyLayers * kIdxTop, k.sel.size() * 4,
+                             cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  k.L = L;
+  return true;
+}
+long Engine::last_load(int slot, int id) {
+  if (slot < 0 || slot >= c_.slots || id < 0 || size_t(id) >= last_.size()) return -1;
+  LastHeld& k = last_[id];
+  if (k.L < 1 || ck_[id].pos != k.L || ck_[id].slot != slot || hist_.at(slot) < k.L) return -1;
+  const long L = k.L;
+  const long q = ckpt_restore(slot, id);
+  if (q != L) qlog::fail("ckpt", "last_load: buffer %d restored at %ld, saved at %ld", id, q, L);
+  // the draft source as the LAST step's keep_source left it
+  CUDA_CHECK(cudaMemcpyAsync(src_h_ + size_t(slot) * kHidden, k.h.data(), kHidden * 2, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(src_sel_ + size_t(slot) * kDflyLayers * kIdxTop, k.sel.data(), k.sel.size() * 4,
+                             cudaMemcpyHostToDevice, s_));
+  src_pos_[slot] = L - 1;
+  // logit row 0: the head op's lm_head call on that row (layer.cc head: hbuf_ → lgh_ at R rows; R 1 here as in a LAST
+  // step of one sequence), the vocabulary halves gathered (as the head op's collective), then the step's tail
+  CUDA_CHECK(cudaMemcpyAsync(hbuf_, src_h_ + size_t(slot) * kHidden, kHidden * 2, cudaMemcpyDeviceToDevice, s_));
+  lin_forward_f32(lm_, hbuf_, lgh_, 1, s_);
+  vpart_ = false;
+  const AgPiece pc{lgh_, lg_, (long long)kVocabHalf * 4, (long long)kVocab * 4, 0, (long long)kVocabHalf * 4,
+                   kVocabHalf * 4};
+  comm_->all_gather_rows(&pc, 1, 1, s_);
+  if (tl_ && !tl_->idle()) tl_->tail(lg_, kVocab, 1, &slot, false, s_);
+  last_rows_ = 1, last_M_ = 1;
+  last_lrows_.assign(1, 0);
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  return L;
 }
 long Engine::ckpt_restore(int slot, int id) {
   auto& e = ck_.at(id);
@@ -1090,6 +1138,7 @@ void Engine::ckpt_drop(int id) {
     if (n && cudaMemDiscardBatchAsync(&p, &n, 1, 0, s_) != cudaSuccess) cudaGetLastError(), g_discard = false;
   }
   e.pos = -1, e.slot = -1;
+  if (size_t(id) < last_.size()) last_[id].L = -1;
 }
 
 // ---- taps -----------------------------------------------------------------------------------------------------------
@@ -1370,7 +1419,16 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // give the same bits at any M (kernels/linear; the format GEMM's e8b rule ignores the kind — it is passed as gemm.h
   // asks). Host state read at launch (a captured graph keeps it: only decode-kind steps are captured, and their key
   // holds M).
-  attn_dec_step(dec_kind);
+  // P4875 pack_dec: a prompt step of several sequences (server.prefill_pack: server/model.py PACK_MAX_POS) each of ≤ 64
+  // rows takes the decode-bits attention as each of them would read alone (M ≤ 64) — not the prefill rule its M
+  // would pick: a packed prompt row gets the bits it gets alone (docs/iface.md §1.3; engine/tests/resend_check.py)
+  bool pack_dec = false;
+  if (!dec_kind && B > 1 && patch::on(patch::pack_dec)) {
+    int mx = 0;
+    for (int b = 0; b < B; b++) mx = std::max(mx, ss[b + 1] - ss[b]);
+    pack_dec = mx <= 64;
+  }
+  attn_dec_step(dec_kind || pack_dec);
   gkind_ = dec_kind ? kGemmDec : kGemmPrefill;
   // P4803 dsa_hsplit: a prompt chunk of one sequence from 65 rows (the prefill rule's calls) starting at a multiple of
   // 512 positions ≤ kHsMaxP0 — its DSA cores take this rank's 16 heads over every listed key (layer.cc dsa.ctx /

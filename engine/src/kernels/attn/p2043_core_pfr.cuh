@@ -39,6 +39,19 @@
 // every value). Measured (test_attn_pf, B 12-28, 8192 rows, interleaved): @0 4.965 → 4.850 ms, @128K 5.109 → 4.969,
 // exact_p 6.970 → 6.429 / 6.969 → 6.634 — less than the 6g trace's softmax share suggested: the key rows' bulk copies
 // bind too (probe, consumers only waiting / releasing: 2.88 of 4.88 ms — ~100 cycles a 1,152-byte row an SM).
+// VAR (no effect on the bits: the same operations on every value, only when a buffer is given back / how rows arrive):
+//   kVR (P2080 attn_hs_vr): a P·V warp loads all its V fragments of the tile (8 ldmatrix.x4.trans, 32 registers) right
+//     after the group's P barrier, gives the buffer back (fence.proxy.async + its empty arrival), then issues the
+//     MMAs from registers — the buffer is held through QK and the softmax only, not through P·V;
+//   kUPF (P2085 attn_hs_upf, LIST): producer warp 1 prefetches the next item's union record (k_union's output, in DRAM:
+//     67 MB a chunk) into L2 when it starts an item, as warp 0 does the next item's q rows — the per-tile list reads
+//     (one tile ahead) and the item's count then hit L2.
+//   Retired 12-30 (same bits, slower; records in patches.def): P2081 L1-staged copies, P2082 / P2083 cp.async .ca / .cg
+//   pieces, P2084 V right after QK, P2087 mbarrier group sync, P2088 a three-stage SP form.
+// HY41_PFPROBE builds (probe only, outputs not the base's): KO knockouts of the consumers (1 no QK, 2 no softmax math,
+// 4 no P·V, 16 consumers only wait / release; 32 producer: the union's rows replaced by consecutive chunk rows; SP form:
+// 64 no o·f rescale, 256 no group barriers) and NBV
+// buffers (5: copies-only layout without the score / P arrays).
 #pragma once
 
 namespace p2043 {
@@ -78,17 +91,18 @@ constexpr int kPc = kKvRow * 2 / 16;                                        // 1
 // × RC + the producer warpgroup's warp × RP (setmaxnreg, warpgroup-wide); launched at 128 a thread (512 threads)
 template <int RC>
 constexpr int reg_prod() { return 512 - 3 * RC; }
+constexpr int kVR = 1, kUPF = 32;  // VAR bits (above)
 
-template <bool XP>
+template <bool XP, int NBV = NB, bool SLIM = false>  // (SLIM: probe copies-only layout, no score / P arrays)
 struct Smem {
-  bf16 k[NB][KT][kRS2];        // the tile's key rows in buffer b
-  float s[NG][4][16][KT + 4];  // [row group][dims quarter][head][key]
-  bf16 p[NG][16][KT + 8];
-  bf16 pl[NG][16][XP ? KT + 8 : 1];  // exact_p: p − bf16(p)
-  float f[NG][16];                   // the tile's ex(ref' − ref) per head
-  float fin[NG][16];                 // the final scale per head
-  int nr[NB][4];                     // valid keys of group g's row in buffer b (0: not its tile); [3] 1: the item's end
-  uint64_t full[NB], empty[NB];
+  bf16 k[NBV][KT][kRS2];                  // the tile's key rows in buffer b
+  float s[SLIM ? 1 : NG][4][16][KT + 4];  // [row group][dims quarter][head][key]
+  bf16 p[SLIM ? 1 : NG][16][KT + 8];
+  bf16 pl[SLIM ? 1 : NG][16][XP ? KT + 8 : 1];  // exact_p: p − bf16(p)
+  float f[NG][16];                              // the tile's ex(ref' − ref) per head
+  float fin[NG][16];                            // the final scale per head
+  int nr[NBV][4];  // valid keys of group g's row in buffer b (0: not its tile); [3] 1: the item's end
+  uint64_t full[NBV], empty[NBV];
 };
 
 // LIST: the key test of a tile's word n (a mask) — else n is a count
@@ -114,19 +128,22 @@ __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (
 // their lists (attn.cu k_union: ascending positions, each entry with its rows' mask in bits 29 … 31) in tiles of 16,
 // every tile in shared memory once for the three; a row's keys in a tile are a mask (S.nr: bit i = key i is the row's)
 // instead of a count, the other keys' scores −inf (p = 0: the same as not listed).
-template <bool XP, int RC, bool SP = false, bool LIST = false>
+template <bool XP, int RC, bool SP = false, bool LIST = false, int VAR = 0, int KO = 0, int NBV = NB>
 __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   static_assert(reg_prod<RC>() >= 24 && reg_prod<RC>() % 8 == 0 && RC % 8 == 0, "setmaxnreg values");
   using E = LatPol::Exp;
+  constexpr int NBk = NBV;
+  constexpr bool VR = VAR & kVR, UPF = LIST && (VAR & kUPF);
+  using Sm = Smem<XP, NBV, (KO == 16 && NBV > NB)>;
   extern __shared__ __align__(128) uint8_t smraw[];
-  Smem<XP>& S = *reinterpret_cast<Smem<XP>*>(smraw);
+  Sm& S = *reinterpret_cast<Sm*>(smraw);
   pdl_launch();
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int nhs = P.nhs, M = P.M;
   const int i0 = blockIdx.x, di = gridDim.x;
   if (tid == 0) {
 #pragma unroll
-    for (int b = 0; b < NB; b++) mb_init(&S.full[b], 4), mb_init(&S.empty[b], NC);  // full: the 4 warps' expect_tx
+    for (int b = 0; b < NBk; b++) mb_init(&S.full[b], 4), mb_init(&S.empty[b], NC);  // full: the 4 warps' expect_tx
     mb_fence_init();
   }
   pdl_wait();
@@ -146,6 +163,12 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         hs = 0;
 #pragma unroll
         for (int k = 0; k < NG; k++) rr[k] = 3 * it + k < M ? 3 * it + k : -1;
+      }
+      if constexpr (UPF) {  // P2085: the next item's union record → L2
+        if (pw == 1 && it + di < items) {
+          const uint8_t* un = reinterpret_cast<const uint8_t*>(P.list + (size_t)(it + di) * kUniRec);
+          for (int x = lane; x < kUniRec * 4 / 128; x += 32) latent::pfp::l2_prefetch(un + 128 * x);
+        }
       }
       if (pw == 0 && it + di < items) {  // the next item's q rows (its three rows × 16 heads) → L2
         int hn, rn[NG];
@@ -201,15 +224,16 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         for (int j = 0; j < NG; j++) {
           if (cur[j] >= sen[j]) continue;
           any = true;
-          const int ks = cur[j], b = ti % NB, nu = min(KT, sen[j] - ks);
+          const int ks = cur[j], b = ti % NBk, nu = min(KT, sen[j] - ks);
           cur[j] += KT;
           int tc = 0;
           if constexpr (LIST) {
             tc = pre;
             pre = lane < KT && cur[j] + lane < sen[j] ? __ldg(ul + cur[j] + lane) : 0;
           }
-          if (ti >= NB) mb_wait(&S.empty[b], ((ti / NB) - 1) & 1);
+          if (ti >= NBk) mb_wait(&S.empty[b], ((ti / NBk) - 1) & 1);
           const bf16* mine = lane >= nu ? P.q
+                             : (KO & 32)  ? P.krow + (size_t)((3 * it + ks + lane) % M) * kKvRow  // (probe)
                              : LIST       ? hs_ptr(P, rw[0], tc & kUniPos)
                                           : static_cast<const bf16*>(LatPol::key(P, rw[j], ks + lane));
           const int kk = pw + 4 * (lane & 3), nmine = nu > pw ? (nu - pw + 3) / 4 : 0;
@@ -248,8 +272,8 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         if (!any) break;
       }
       {  // the item's end
-        const int b = ti % NB;
-        if (ti >= NB) mb_wait(&S.empty[b], ((ti / NB) - 1) & 1);
+        const int b = ti % NBk;
+        if (ti >= NBk) mb_wait(&S.empty[b], ((ti / NBk) - 1) & 1);
         if (pw == 0 && lane == 0) S.nr[b][0] = S.nr[b][1] = S.nr[b][2] = 0, S.nr[b][3] = 1;
         __syncwarp();
         if (lane == 0) latent::mb_expect(&S.full[b], 0);
@@ -261,6 +285,22 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
 
   // ---- consumers
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(RC));
+  if constexpr (KO & 16) {  // (probe) consumers only wait / release: the producer and the copies alone
+    int tk = 0;
+    for (int it = i0; it < items; it += di)
+      for (;; tk++) {
+        const int b = tk % NBk;
+        mb_wait(&S.full[b], (tk / NBk) & 1);
+        const int end = S.nr[b][3];
+        __syncwarp();
+        if (lane == 0) mb_arrive(&S.empty[b]);
+        if (end) {
+          tk++;
+          break;
+        }
+      }
+    return;
+  }
   const int grp = warp >> 2, wg = warp & 3, kq = wg;  // QK: dims QQ·kq …; P·V: dims VW·wg …
   // softmax: head sh, keys 2·kg, 2·kg + 1 — all 32 lanes, 8 a head (k_pfp's form)
   const int sh = 4 * wg + (lane >> 3), kg = lane & 7;
@@ -296,8 +336,8 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       const auto scan = [&](int tt, int lim, int& n, int& e) {
         n = 0, e = 0;
         for (; tt < lim; tt++) {
-          const int bb = tt % NB;
-          mb_wait(&S.full[bb], (tt / NB) & 1);
+          const int bb = tt % NBk;
+          mb_wait(&S.full[bb], (tt / NBk) & 1);
           n = S.nr[bb][grp], e = S.nr[bb][3];
           if (e || n > 0) break;
           rel(bb);
@@ -305,6 +345,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         return tt;
       };
       const auto qk = [&](int bb, float (&acc)[2][4]) {  // the base's QK of buffer bb
+        if constexpr (KO & 1) return;
         const bf16* kr = &S.k[bb][lane & 15][QQ * kq + (lane >> 4) * 8];
         uint32_t a[3][4];
         ldsm_x4(a[0][0], a[0][1], a[0][2], a[0][3], kr);
@@ -330,6 +371,10 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       };
       // the base's softmax (the P / f stores before the sum's shuffles), hook(IC<s>{}) at stages 0 … 6
       const auto softmax_h = [&](int n, auto hook) {
+        if constexpr (KO & 2) {
+          hook(IC<0>{}), hook(IC<1>{}), hook(IC<2>{}), hook(IC<3>{}), hook(IC<4>{}), hook(IC<5>{}), hook(IC<6>{});
+          return;
+        }
         float sc[2], p[2];
         const float2 a0 = *reinterpret_cast<const float2*>(&S.s[grp][0][sh][2 * kg]);
         const float2 a1 = *reinterpret_cast<const float2*>(&S.s[grp][1][sh][2 * kg]);
@@ -366,16 +411,42 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         l = __fadd_rn(__fmul_rn(l, fac), __fmul_rn(sum, dn));
         m = mn, rp = ref;
       };
-      const auto pv = [&](int bb) {  // the base's o = o·f + bf16(P)·V (exact_p: + (p − bf16(p))·V) of buffer bb
+      // the base's o = o·f + bf16(P)·V (exact_p: + (p − bf16(p))·V) of buffer bb, then buffer bb given back (VR:
+      // before the MMAs, after its V fragments are in registers)
+      const auto pv = [&](int bb) {
+        if constexpr (KO & 4) {
+          rel(bb);
+          return;
+        }
         const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
+        if constexpr (!(KO & 64)) {
 #pragma unroll
-        for (int j = 0; j < NJ; j++)
-          o[j][0] = __fmul_rn(o[j][0], f0), o[j][1] = __fmul_rn(o[j][1], f0), o[j][2] = __fmul_rn(o[j][2], f1),
-          o[j][3] = __fmul_rn(o[j][3], f1);
-        uint32_t pa[4], pq[4], v[3][4];
+          for (int j = 0; j < NJ; j++)
+            o[j][0] = __fmul_rn(o[j][0], f0), o[j][1] = __fmul_rn(o[j][1], f0), o[j][2] = __fmul_rn(o[j][2], f1),
+            o[j][3] = __fmul_rn(o[j][3], f1);
+        }
+        uint32_t pa[4], pq[4];
         ldsm_x4(pa[0], pa[1], pa[2], pa[3], &S.p[grp][lane & 15][(lane >> 4) * 8]);
         if constexpr (XP) ldsm_x4(pq[0], pq[1], pq[2], pq[3], &S.pl[grp][lane & 15][(lane >> 4) * 8]);
         const bf16* vr = &S.k[bb][lane & 15][VW * wg + (lane >> 4) * 8];
+        if constexpr (VR) {
+          uint32_t v[NJJ][4];
+#pragma unroll
+          for (int i = 0; i < NJJ; i++) ldsm_x4_t(v[i][0], v[i][1], v[i][2], v[i][3], vr + 16 * i);
+          latent::fence_async_smem();  // (the reads before the buffer's next writes, any proxy)
+          rel(bb);
+#pragma unroll
+          for (int i = 0; i < NJJ; i++) {
+            mma_bf16(o[2 * i], pa[0], pa[1], pa[2], pa[3], v[i][0], v[i][1]);
+            mma_bf16(o[2 * i + 1], pa[0], pa[1], pa[2], pa[3], v[i][2], v[i][3]);
+            if constexpr (XP) {
+              mma_bf16(o[2 * i], pq[0], pq[1], pq[2], pq[3], v[i][0], v[i][1]);
+              mma_bf16(o[2 * i + 1], pq[0], pq[1], pq[2], pq[3], v[i][2], v[i][3]);
+            }
+          }
+          return;
+        }
+        uint32_t v[3][4];
         ldsm_x4_t(v[0][0], v[0][1], v[0][2], v[0][3], vr);
         ldsm_x4_t(v[1][0], v[1][1], v[1][2], v[1][3], vr + 16);
 #pragma unroll
@@ -392,25 +463,27 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
             mma_bf16(o[2 * i + 1], pq[0], pq[1], pq[2], pq[3], vc[2], vc[3]);
           }
         }
+        rel(bb);
       };
 
       int n, e, u = scan(ti, 1 << 30, n, e);
       while (!e) {  // u: a worked tile of the group (n > 0)
         {
           float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-          qk(u % NB, acc);
+          qk(u % NBk, acc);
           store_s(acc);
         }
         for (;;) {
           int nn, en;
-          const int w = scan(u + 1, u + NB, nn, en);  // (before the barrier: its waits under the group's)
-          bar_sync(bg, 128);                          // the group's scores of tile u complete
+          const int w = scan(u + 1, u + NBk, nn, en);  // (before the barrier: its waits under the group's)
+          if constexpr (!(KO & 256)) bar_sync(bg, 128);  // the group's scores of tile u complete
           float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
           if (nn > 0) {  // tile u's softmax with tile w's QK (the base's steps: K fragments two k16 steps ahead)
             uint32_t a[3][4];
-            const bf16* kr = &S.k[w % NB][lane & 15][QQ * kq + (lane >> 4) * 8];
+            const bf16* kr = &S.k[w % NBk][lane & 15][QQ * kq + (lane >> 4) * 8];
             softmax_h(n, [&](auto st) {
               constexpr int s = decltype(st)::value;
+              if constexpr (KO & 1) return;
               if constexpr (s == 0) {
                 ldsm_x4(a[0][0], a[0][1], a[0][2], a[0][3], kr);
                 ldsm_x4(a[1][0], a[1][1], a[1][2], a[1][3], kr + 16);
@@ -429,10 +502,9 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
           } else {
             softmax_h(n, [](auto) {});
           }
-          bar_sync(bg, 128);  // the group's P complete (and every softmax read of the scores done)
+          if constexpr (!(KO & 256)) bar_sync(bg, 128);  // the group's P complete (and every softmax read of the scores done)
           if (nn > 0) store_s(acc);
-          pv(u % NB);
-          rel(u % NB);
+          pv(u % NBk);
           if (nn > 0) {
             u = w, n = nn;
             continue;
@@ -442,13 +514,14 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
           break;
         }
       }
-      rel(u % NB);  // the item's end
+      rel(u % NBk);  // the item's end
       ti = u + 1;
     } else
     for (;; ti++) {
-      const int b = ti % NB;
-      mb_wait(&S.full[b], (ti / NB) & 1);
+      const int b = ti % NBk;
+      mb_wait(&S.full[b], (ti / NBk) & 1);
       const int n = S.nr[b][grp], end = S.nr[b][3];
+      bool given = false;  // VR: buffer b given back before the P·V MMAs
       if (end) {
         __syncwarp();
         if (lane == 0) mb_arrive(&S.empty[b]);
@@ -458,6 +531,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       if (n > 0) {
         {  // QK: the group's Sᵀ partial (dims QQ·kq …) of the tile's keys; K fragments two k16 steps ahead
           float acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+          if constexpr (!(KO & 1)) {
           const bf16* kr = &S.k[b][lane & 15][QQ * kq + (lane >> 4) * 8];
           uint32_t a[3][4];
           ldsm_x4(a[0][0], a[0][1], a[0][2], a[0][3], kr);
@@ -472,6 +546,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
             mma_bf16(acc[0], ak[0], ak[1], ak[2], ak[3], qb[0][i][0], qb[0][i][1]);
             mma_bf16(acc[1], ak[0], ak[1], ak[2], ak[3], qb[1][i][0], qb[1][i][1]);
           }
+          }
 #pragma unroll
           for (int nt = 0; nt < 2; nt++) {
             const int hh = 8 * nt + 2 * t;
@@ -482,7 +557,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       }
       if (n > 0) {
         bar_sync(bg, 128);  // the group's scores complete
-        {                   // online softmax of the tile, head sh of the group (k_pfp's arithmetic)
+        if constexpr (!(KO & 2)) {  // online softmax of the tile, head sh of the group (k_pfp's arithmetic)
           float sc[2], p[2];
           {
             const float2 a0 = *reinterpret_cast<const float2*>(&S.s[grp][0][sh][2 * kg]);
@@ -515,8 +590,33 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         }
       }
       if (n > 0) bar_sync(bg, 128);  // the group's P complete
-      if (n > 0) {
-        {  // o = o·f + bf16(P)·V (exact_p: + (p − bf16(p))·V); V fragments two steps ahead
+      if (n > 0 && !(KO & 4)) {
+        if constexpr (VR) {  // P2080: the warp's V fragments into registers, buffer b given back, then the MMAs
+          const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
+#pragma unroll
+          for (int j = 0; j < NJ; j++)
+            o[j][0] = __fmul_rn(o[j][0], f0), o[j][1] = __fmul_rn(o[j][1], f0), o[j][2] = __fmul_rn(o[j][2], f1),
+            o[j][3] = __fmul_rn(o[j][3], f1);
+          uint32_t pa[4], pq[4], v[NJJ][4];
+          ldsm_x4(pa[0], pa[1], pa[2], pa[3], &S.p[grp][lane & 15][(lane >> 4) * 8]);
+          if constexpr (XP) ldsm_x4(pq[0], pq[1], pq[2], pq[3], &S.pl[grp][lane & 15][(lane >> 4) * 8]);
+          const bf16* vr = &S.k[b][lane & 15][VW * wg + (lane >> 4) * 8];
+#pragma unroll
+          for (int i = 0; i < NJJ; i++) ldsm_x4_t(v[i][0], v[i][1], v[i][2], v[i][3], vr + 16 * i);
+          latent::fence_async_smem();
+          __syncwarp();
+          if (lane == 0) mb_arrive(&S.empty[b]);
+          given = true;
+#pragma unroll
+          for (int i = 0; i < NJJ; i++) {
+            mma_bf16(o[2 * i], pa[0], pa[1], pa[2], pa[3], v[i][0], v[i][1]);
+            mma_bf16(o[2 * i + 1], pa[0], pa[1], pa[2], pa[3], v[i][2], v[i][3]);
+            if constexpr (XP) {
+              mma_bf16(o[2 * i], pq[0], pq[1], pq[2], pq[3], v[i][0], v[i][1]);
+              mma_bf16(o[2 * i + 1], pq[0], pq[1], pq[2], pq[3], v[i][2], v[i][3]);
+            }
+          }
+        } else {  // o = o·f + bf16(P)·V (exact_p: + (p − bf16(p))·V); V fragments two steps ahead
           const float f0 = S.f[grp][g], f1 = S.f[grp][g + 8];
 #pragma unroll
           for (int j = 0; j < NJ; j++)
@@ -544,8 +644,10 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
           }
         }
       }
-      __syncwarp();
-      if (lane == 0) mb_arrive(&S.empty[b]);  // this warp is done with buffer b
+      if (!given) {
+        __syncwarp();
+        if (lane == 0) mb_arrive(&S.empty[b]);  // this warp is done with buffer b
+      }
     }
 
     if (r >= 0) {  // the row's end: the model's scale c a head (from m, l, ref), then o·c
@@ -566,18 +668,67 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
 }
 
 constexpr int kRC = 152;  // consumer registers (the producer's 56)
-template <bool XP, bool SP, bool LIST = false>
+template <bool XP, bool SP, bool LIST = false, int VAR = 0, int KO = 0, int NBV = NB>
 inline void launch(const CoreP& P, cudaStream_t s) {
-  constexpr int smem = int(sizeof(Smem<XP>));
+  constexpr int smem = int(sizeof(Smem<XP, NBV, (KO == 16 && NBV > NB)>));
+  static_assert(smem <= 101376, "one CTA an SM");
   static int nsm = 0;
   if (!nsm) {
     int dev;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
-    CUDA_CHECK(cudaFuncSetAttribute(k_pfr<XP, kRC, SP, LIST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_pfr<XP, kRC, SP, LIST, VAR, KO, NBV>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   }
   const int items = LIST ? cdiv(P.M, 3) : cdiv(P.M, kBlk) * 16 * P.nhs;
-  k_pfr<XP, kRC, SP, LIST><<<std::min(items, pf_sms(nsm, P.M)), kThr, smem, s>>>(P, items);  // (P4800)
+  k_pfr<XP, kRC, SP, LIST, VAR, KO, NBV><<<std::min(items, pf_sms(nsm, P.M)), kThr, smem, s>>>(P, items);  // (P4800)
+}
+
+#ifdef HY41_PFPROBE
+// (probe builds) HY41_PFPROBE_ARM: a timing-only form of the call, else the patches' form — SWA 1 KO16 (bulk copies
+// only), 2 / 3 / 4 KO16 at 2 / 3 / 5 buffers, 8 no o·f, 10 no group barriers; LIST 15 KO16, 19 KO16 with
+// consecutive rows, 21 KO16 + P2085's prefetch (18, k_union alone: attn_core_hs) — all SP, no exact_p
+inline int probe_arm() {
+  const char* e = getenv("HY41_PFPROBE_ARM");
+  return e ? atoi(e) : 0;
+}
+inline bool probe(const CoreP& P, bool LIST, cudaStream_t s) {
+  const int a = probe_arm();
+  if (!a) return false;
+  if (!LIST) switch (a) {
+      case 1: launch<false, true, false, 0, 16>(P, s); return true;
+      case 2: launch<false, true, false, 0, 16, 2>(P, s); return true;
+      case 3: launch<false, true, false, 0, 16, 3>(P, s); return true;
+      case 4: launch<false, true, false, 0, 16, 5>(P, s); return true;
+      case 8: launch<false, true, false, 0, 64>(P, s); return true;
+      case 10: launch<false, true, false, 0, 256>(P, s); return true;
+      default: return false;
+    }
+  switch (a) {
+    case 15: launch<false, true, true, 0, 16>(P, s); return true;
+    case 19: launch<false, true, true, 0, 16 | 32>(P, s); return true;
+    case 21: launch<false, true, true, kUPF, 16>(P, s); return true;
+    default: return false;
+  }
+}
+#endif
+
+// the patches' form of a call (exact_p: the base forms only): SWA P2049 SP; LIST (attn_core_hs) P2080 the VR form
+// without SP (+ P2085), else P2049
+template <bool LIST>
+inline void dispatch(const CoreP& P, bool exact_p, cudaStream_t s) {
+  const bool sp = patch::on(patch::attn_pf_rows_sp);  // P2049
+  if (exact_p) {
+    sp ? launch<true, true, LIST>(P, s) : launch<true, false, LIST>(P, s);
+    return;
+  }
+  if constexpr (LIST) {
+    if (patch::on(patch::attn_hs_vr)) {  // P2080 (P2085)
+      patch::on(patch::attn_hs_upf) ? launch<false, false, LIST, kVR | kUPF>(P, s) : launch<false, false, LIST, kVR>(P, s);
+      return;
+    }
+  }
+  sp ? launch<false, true, LIST>(P, s) : launch<false, false, LIST>(P, s);
 }
 
 // false: not taken (listed calls — DSA —, shared memory short): the next path runs
@@ -586,9 +737,10 @@ inline bool run(const CoreP& P, bool exact_p, cudaStream_t s) {
   static int ok = -1;
   if (ok < 0) ok = int(sizeof(Smem<true>)) <= smem_max();
   if (!ok) return false;
-  const bool sp = patch::on(patch::attn_pf_rows_sp);  // P2049
-  if (exact_p) sp ? launch<true, true>(P, s) : launch<true, false>(P, s);
-  else sp ? launch<false, true>(P, s) : launch<false, false>(P, s);
+#ifdef HY41_PFPROBE
+  if (!exact_p && probe(P, false, s)) return true;
+#endif
+  dispatch<false>(P, exact_p, s);
   return true;
 }
 
@@ -597,9 +749,10 @@ inline bool run_hs(const CoreP& P, bool exact_p, cudaStream_t s) {
   static int ok = -1;
   if (ok < 0) ok = int(sizeof(Smem<true>)) <= smem_max();
   if (!ok || !P.list || P.nhs != 1) return false;
-  const bool sp = patch::on(patch::attn_pf_rows_sp);  // P2049
-  if (exact_p) sp ? launch<true, true, true>(P, s) : launch<true, false, true>(P, s);
-  else sp ? launch<false, true, true>(P, s) : launch<false, false, true>(P, s);
+#ifdef HY41_PFPROBE
+  if (!exact_p && probe(P, true, s)) return true;
+#endif
+  dispatch<true>(P, exact_p, s);
   return true;
 }
 

@@ -317,8 +317,11 @@ void Engine::build_program() {
         return;
       }
       if (qf8(c)) {  // P4781: c_q's e8b bytes from attn.prep; q_b + absorb + RoPE in one kernel (q not stored)
+        // P4891 q_hs: a head-split prompt chunk's DSA core reads this rank's 16 heads only — the q op makes just those
+        const bool hq = a.dsa && hs_on_ && patch::on(patch::q_hs);
         attn_q_fused(a.gqb.w, a.gqb.s, cq8_ + size_t(c.r0) * kQLora, cqs_ + size_t(c.r0) * (kQLora / 128), kQLora, c.n,
-                     a.uk, d_arow_ + c.r0, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s);
+                     a.uk, d_arow_ + c.r0, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s,
+                     hq ? 16 * c_.rank : 0, hq ? 16 : 0);
         return;
       }
       bf16* q = q_ + size_t(c.r0) * a.qb_n;
@@ -700,6 +703,8 @@ void Engine::build_program() {
         // launches of 24 CTAs → one of 48; unit 36.0 → 32.8 µs at 1 row, 42.3 → 34.3 at 32), else one forward each
         if (patch::on(patch::lin12_glu) && lin_glu_takes(f.gate, f.up, c.n)) {  // P778: gate ‖ up ‖ SiLU · up, one launch
           lin_forward_glu(f.gate, f.up, x, a1, c.n, c.s);
+        } else if (patch::on(patch::lin12_glu_dec) && lin_glu_dec_takes(f.gate, f.up, c.n)) {  // P790: ≤ 32 rows, one launch
+          lin_forward_glu_dec(f.gate, f.up, x, a1, c.n, c.s);
         } else {
           const Lin* gu[2] = {&f.gate, &f.up};
           const bf16* gx[2] = {x, x};

@@ -167,9 +167,11 @@ void attn_out_merge(const float* pa, const float* pb, const float* sink, const A
 // P4781 q_fuse: q_b + attn_q_absorb in one kernel (q never stored): the q_b weight in the format GEMM's e8b layout
 // (GemmLin w / s of an H·256 × 1024 split-1 kGemmFp8e8 weight), its activation quantized by gemm_act_quant(kGemmFp8e8)
 // (xq e4m3 [M, ld], xs UE8M0 [M, ld / 128]) → q576 [M, H, 576]: the bytes of attn_q_absorb on that GEMM's bf16 output.
-// W_UK without a lo half.
+// W_UK without a lo half. nh > 0 (P4891 q_hs): only heads h0 … h0 + nh − 1 of q576 are written (each head's tiles the
+// same operations: the same bytes there).
 void attn_q_fused(const uint8_t* qbw, const uint8_t* qbs, const uint8_t* xq, const uint8_t* xs, int ld, int M,
-                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s);
+                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s, int h0 = 0,
+                  int nh = 0);
 
 // P4780 out_q8: attn_out's y quantized in its store as o_proj's e8b activation (gemm_act_quant(kGemmFp8e8, y) bytes, no
 // bf16 y): q e4m3 [M, ldq] (head h at cols 256h …), qs UE8M0 [M, ldq / 128]; W_UV without a lo half

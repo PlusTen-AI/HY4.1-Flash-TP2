@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.13 — 2026-12-30
+- prompts: 12-bit and FP8 block prompt GEMMs warp-specialized (P781, P1030), DSA query on this rank's heads and a faster DSA core (P4891, P2080, P2085), prefill experts (P2735, P2736): an 8K chunk 1,782 → 1,744 ms, bitwise.
+- decode: kv_b in 12 bits (P2023/P2060), router and shared expert in fewer launches (P4896, P790, P791), DSA tile buffers (P2097, P2098): a 1-stream round −1.4 ms, bitwise.
+- first token: bursts read in one step (prefill_gather_idle_ms 3, prefill_gather_ms 30): server first token x2 233 ms, x4 302 ms.
+- TP2: the ranks agree on each round's verify rows and drafts (common P816 spec_agree, on): a round where the two ranks' draft lengths differed could stop both ranks; replies unchanged when they agree.
+- common: the server clears a request's per-slot settings (logit_bias, log-probs, masks) before the client sees its end.
+
 ## 2.0.12 — 2026-12-30
 - common: Flash: experts beside the mixer, round-3 decode work, short-prompt first-token fixes, P3241 draft factor fetched from the drafter repo; common: A8 decode family and persistent workers (off by default)
 - image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

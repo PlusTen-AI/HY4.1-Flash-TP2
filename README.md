@@ -55,7 +55,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 2.0.12** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Why this engine
 
@@ -118,6 +118,9 @@ The DFly2.1 drafter and the vision tower are in the checkpoint.
   checked). Refusals are removed: what you generate and how you use it is your own responsibility (see that repo's card).
 
 ## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
 
 <!-- NUMBERS (continued): server/bench_lite.py --std, the same run as the decode table at the top (engine 2.0.0). -->
 The tables at the top: `server/bench_lite.py --std` on one pair, served defaults — answers of 2,048 tokens after an

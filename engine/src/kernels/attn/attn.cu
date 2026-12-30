@@ -636,20 +636,23 @@ struct QfBar {
 // GW GEMM warps (4: warp tile 64 rows × 64 tokens; 8: 64 × 32) and AW absorb warps (4: warp a = tokens 16a … of the tile
 // and both n8 tiles of a W_UK chunk; 8: tokens 16(a & 3) …, n8 tile a >> 2). Built: GW 4 · AW 8 (measured: test_fp8lin
 // forms — 4 · 4, 8 · 8, 8 · 4, the swizzled 32-row-chunk form and staged 16-byte stores were slower or equal).
-template <int GW, int AW>
+// h0, nh (P4891 q_hs): the tiles of heads h0 … h0 + nh − 1 only (tile = token block · nh + head − h0); H the row's heads.
+// KO (HY41_QPROBE builds, timing only): 1 no q_b weight copies, 2 no W_UK copies, 4 no q576 stores, 8 no GEMM MMAs,
+// 16 no absorb MMAs
+template <int GW, int AW, int KO = 0>
 __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __restrict__ w,
                                                                const uint8_t* __restrict__ ws, const uint8_t* xq,
                                                                const uint8_t* xs, int ld, int M,
                                                                const bf16* __restrict__ uk,
                                                                const AttnRow* __restrict__ rows, float theta, bf16* q576,
-                                                               int H) {
+                                                               int H, int h0, int nh) {
   using namespace qf;
   using Bar = QfBar<32 * GW, 32 * AW>;
   constexpr int GT = 32 * GW, AT = 32 * AW;
   constexpr int TW = BM / (GW / 4), NJ = TW / 8;  // GEMM warp: tokens, n8 tiles
   extern __shared__ __align__(128) uint8_t smq[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int G = gridDim.x, ntiles = H * cdiv(M, BM), mine = (ntiles - int(blockIdx.x) + G - 1) / G;
+  const int G = gridDim.x, ntiles = nh * cdiv(M, BM), mine = (ntiles - int(blockIdx.x) + G - 1) / G;
   bf16* sq = reinterpret_cast<bf16*>(smq + OQ);  // [BM tokens][QP]
   const long ym = (long)H * kKvRow, yh = kKvRow;
   // q576 stored evict-first (st.global.cs): its 302 MB a layer at 8192 rows would push the q_b / W_UK weights out of L2
@@ -663,14 +666,14 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
     const int aoff = (wr * 4) * 512 + lane * 16;      // + i·512
     const int lrow = TW * wt + ((lane >> 4) << 3) + (lane & 7), lhi = (lane >> 3) & 1;
     for (int kt = 0; kt < mine; kt++) {
-      const int tile = int(blockIdx.x) + kt * G, h = tile % H, t0 = (tile / H) * BM, T0 = h * (BN / 16);
+      const int tile = int(blockIdx.x) + kt * G, h = h0 + tile % nh, t0 = (tile / nh) * BM, T0 = h * (BN / 16);
       auto load = [&](int st, int buf) {
         uint8_t* sa = smq + buf * STAGE;
         uint8_t* sb = sa + AST;
 #pragma unroll
         for (int i = 0; i < AST / 16 / GT; i++) {  // weight chunk p: tile p >> 5, 16 B (p & 31) of its k32 block st
           const int p = tid + GT * i;
-          gk::cp16(sa + p * 16, w + ((size_t)(T0 + (p >> 5)) * KB + st) * 512 + (p & 31) * 16, true);
+          if constexpr (!(KO & 1)) gk::cp16(sa + p * 16, w + ((size_t)(T0 + (p >> 5)) * KB + st) * 512 + (p & 31) * 16, true);
         }
         if (tid < BST / 16) {  // token chunk: token tid >> 1, 16-B half tid & 1 (rows 4 … 7 of each 8 swap halves)
           const int r = tid >> 1, c = tid & 1, tok = t0 + r;
@@ -719,7 +722,7 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
         for (int j = 0; j < NJ; j++)
 #pragma unroll
           for (int i = 0; i < 4; i++)
-            gk::mma_mx(acc[i][j], A[i].x, A[i].y, A[i].z, A[i].w, B[j][0], B[j][1], sfa[i], sfb[j]);
+            if constexpr (!(KO & 8)) gk::mma_mx(acc[i][j], A[i].x, A[i].y, A[i].z, A[i].w, B[j][0], B[j][1], sfa[i], sfb[j]);
       }
       Bar::wait_empty();  // EMPTY: the absorb group has the previous tile's fragments and rope
       // q = bf16(v): D[row g / g + 8][token 2t / 2t + 1] → [token][row]
@@ -746,13 +749,13 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
   const int at = AW == 4 ? aw : (aw & 3), aq0 = AW == 4 ? 0 : (aw >> 2);  // token tile, first n8 tile of a chunk
   Bar::empty();  // the buffer starts empty
   for (int kt = 0; kt < mine; kt++) {
-    const int tile = int(blockIdx.x) + kt * G, h = tile % H, t0 = (tile / H) * BM;
+    const int tile = int(blockIdx.x) + kt * G, h = h0 + tile % nh, t0 = (tile / nh) * BM;
     const bf16* wh = uk + (size_t)h * kKvLora * kNope;
     auto wload = [&](int ch, int buf) {  // rows 16ch … 16ch + 15, k 0 … 191: 384 pieces of 16 B
       bf16* d = reinterpret_cast<bf16*>(smq + OW + buf * WB);
       for (int p = atid; p < WR * (kNope / 8); p += AT) {
         const int r = p / (kNope / 8), c8 = p % (kNope / 8);
-        gk::cp16(d + r * WP + c8 * 8, wh + (size_t)(WR * ch + r) * kNope + c8 * 8, true);
+        if constexpr (!(KO & 2)) gk::cp16(d + r * WP + c8 * 8, wh + (size_t)(WR * ch + r) * kNope + c8 * 8, true);
       }
     };
 #pragma unroll
@@ -772,7 +775,7 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
       float e = bf_lo(u), o = bf_hi(u), cs, sn;
       rope_cs(rope_pos(g_rope, rows[m].slot, rows[m].pos, j), j, theta, cs, sn);
       rope_pair(e, o, cs, sn);
-      st32(q576 + m * ym + h * yh + kKvLora + 2 * j, pack2(e, o));
+      if constexpr (!(KO & 4)) st32(q576 + m * ym + h * yh + kKvLora + 2 * j, pack2(e, o));
     }
     if (kt + 1 < mine) Bar::empty();  // EMPTY (none after the last tile: every arrival has its wait)
     const int m0 = t0 + 16 * at + g;
@@ -791,7 +794,7 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
         for (int q4 = 0; q4 < NQ; q4++) {
           uint32_t b0, b1;
           ldsm_x2(b0, b1, sw + (8 * (aq0 + q4) + (lane & 7)) * WP + 16 * kk + ((lane >> 3) & 1) * 8);
-          mma_bf16(a2[q4], af[kk][0], af[kk][1], af[kk][2], af[kk][3], b0, b1);
+          if constexpr (!(KO & 16)) mma_bf16(a2[q4], af[kk][0], af[kk][1], af[kk][2], af[kk][3], b0, b1);
         }
 #pragma unroll
       for (int q4 = 0; q4 < NQ; q4++) {
@@ -799,7 +802,7 @@ __global__ void __launch_bounds__(32 * (GW + AW), 1) k_q_fused(const uint8_t* __
 #pragma unroll
         for (int half = 0; half < 2; half++) {
           const int m = m0 + 8 * half;
-          if (m < M) st32(q576 + m * ym + h * yh + n, pack2(a2[q4][2 * half], a2[q4][2 * half + 1]));
+          if (!(KO & 4) && m < M) st32(q576 + m * ym + h * yh + n, pack2(a2[q4][2 * half], a2[q4][2 * half + 1]));
         }
       }
     }
@@ -1612,6 +1615,9 @@ void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int*
     attr = true;
   }
   k_union<<<cdiv(M, 3), kUniThr, kUniSmem, s>>>(list, ld, M, ws);
+#ifdef HY41_PFPROBE
+  if (p2043::probe_arm() == 18) return;  // (probe: k_union alone)
+#endif
   CoreP P;
   P.q = q576, P.H = H, P.h0 = h0, P.nhs = 1, P.sink = sink, P.list = ws, P.ld = kUniLd, P.nch = 1;
   P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = nullptr, P.part = nullptr, P.M = M;
@@ -1664,18 +1670,37 @@ int q_fused_sms() {
   return n;
 }
 void attn_q_fused(const uint8_t* qbw, const uint8_t* qbs, const uint8_t* xq, const uint8_t* xs, int ld, int M,
-                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s) {
+                  const AttnWkvb& w, const AttnRow* rows, float theta, bf16* q576, cudaStream_t s, int h0, int nh) {
   if (M <= 0) return;
   if (w.uk_lo || !w.uk_hi || ld % 128 || ld < kQLora) qlog::fail("attn", "q_fused: W_UK lo half / activation stride %d", ld);
+  if (nh <= 0) h0 = 0, nh = w.heads;
+  if (h0 < 0 || h0 + nh > w.heads) qlog::fail("attn", "q_fused: heads %d + %d of %d", h0, nh, w.heads);
   constexpr int GW = 4, AW = 8;
-  static bool attr = false;
-  if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_q_fused<GW, AW>, cudaFuncAttributeMaxDynamicSharedMemorySize, qf::SMEM));
-    attr = true;
+  const int ntiles = nh * cdiv(M, qf::BM);
+  const auto go = [&](auto ko) {
+    constexpr int KO = decltype(ko)::value;
+    static bool attr = false;  // (one an instance)
+    if (!attr) {
+      CUDA_CHECK(cudaFuncSetAttribute(k_q_fused<GW, AW, KO>, cudaFuncAttributeMaxDynamicSharedMemorySize, qf::SMEM));
+      attr = true;
+    }
+    k_q_fused<GW, AW, KO><<<std::min(ntiles, pf_sms(q_fused_sms(), M)), 32 * (GW + AW), qf::SMEM, s>>>(
+        qbw, qbs, xq, xs, ld, M, w.uk_hi, rows, theta, q576, w.heads, h0, nh);
+  };
+#ifdef HY41_QPROBE
+  const char* e = getenv("HY41_QPROBE_KO");
+  switch (e ? atoi(e) : 0) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    case 8: go(std::integral_constant<int, 8>{}); break;
+    case 16: go(std::integral_constant<int, 16>{}); break;
+    default: go(std::integral_constant<int, 0>{});
   }
-  const int ntiles = w.heads * cdiv(M, qf::BM);
-  k_q_fused<GW, AW><<<std::min(ntiles, pf_sms(q_fused_sms(), M)), 32 * (GW + AW), qf::SMEM, s>>>(qbw, qbs, xq, xs, ld, M, w.uk_hi, rows,
-                                                                                      theta, q576, w.heads);
+#else
+  go(std::integral_constant<int, 0>{});
+#endif
   CUDA_CHECK(cudaGetLastError());
 }
 

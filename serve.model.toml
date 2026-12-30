@@ -32,6 +32,27 @@ served_name = "tencent/Hy4.1-flash"
 # MemAvailable after start ~35.9 GiB a node, ~27 after a 1M prompt — far above)
 memory_floor_gib = 3
 memory_hard_floor_gib = 2.0
+# A short prompt's first token (12-30, results/runs/2026-12-30-hy41-tp2a; engine/tests/resend_check.py at world 2 checks
+# each against the calls it replaces, bitwise):
+#   checkpoint_last    a prompt read alone reads its last rows in its LAST step and P146's prompt-end checkpoint (len − 1)
+#                      is saved after it (the binding's ckpt_save_at: the SWA rings keep 64 rows beyond their window, the
+#                      IndexPool tails 16 raw keys for an open group of ≤ 3) — one step a cold prompt instead of a fill to
+#                      len − 1 and a 1-row step (~35 ms)
+#   checkpoint_resend  the same prompt sent again restores the state its LAST step left (the binding's last_save /
+#                      last_load: the draft source kept, the head on that one row) — no step for its last row
+#   prefill_pack       prompts of at most 64 tokens (server/model.py PACK_MAX_POS) waiting at a step boundary share its
+#                      calls: P4875 gives such a step the decode-bits attention each prompt gets read alone (≤ 64 rows) —
+#                      packed rows = alone, bitwise
+#   prefill_gather_idle_ms / prefill_gather_ms  a burst's prompts in one read: two requests reaching the front in the
+#                      same ms were read one after the other (the first placed before the second's handler ran: 12-30
+#                      tp2a x2 156 / 352 ms) — an idle server holds a fresh prompt's first read 3 ms for them (a lone
+#                      cold request waits those 3 ms too), then while a request the front is making could still join
+#                      (≤ 30 ms; a lone request does not wait for that) — Mistral 5 Flash's values (12-30 m5f-sd: x2 490 → 316)
+checkpoint_last = true
+checkpoint_resend = true
+prefill_pack = true
+prefill_gather_idle_ms = 3
+prefill_gather_ms = 30
 
 [prefix]
 # Idle conversations' prefixes on each node's disk, restored instead of prefilled (common serve.toml explains it). On:

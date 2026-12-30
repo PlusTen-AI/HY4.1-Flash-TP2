@@ -10,9 +10,10 @@
 // the decode chain at any M (attn_dec_step on). Any other step runs the decode chain up to 64 rows and the prefill
 // attention from 65 (kernels/attn: M ≤ 64 decode bits; the linears give the same bits at any M). So
 // PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
-// point before it) is a decode-bits row. Because a row's bits follow
-// the step's rows, server.prefill_pack (rows of several prompts in one step, §1.3) stays off for Hy4, as the optional
-// fill_ckpt (server.checkpoint_inside) is not bound here. A verify step keeps the decode bits at any M (batch-invariant:
+// point before it) is a decode-bits row. A prompt step of several sequences each of ≤ 64 rows (server.prefill_pack,
+// prompts ≤ server/model.py PACK_MAX_POS 64) takes the decode-bits attention too (P4875 pack_dec): its rows get the
+// bits each prompt gets alone (§1.3; engine/tests/resend_check.py). The optional fill_ckpt (server.checkpoint_inside)
+// is not bound here; ckpt_save_at (checkpoint_last) and last_save / last_load (checkpoint_resend) are. A verify step keeps the decode bits at any M (batch-invariant:
 // docs/design.md), so spec_round_copy (decode.copy_shared) is: a copy's rows beside the others' leave their bits as
 // they are.
 #include <c10/cuda/CUDAStream.h>
@@ -474,6 +475,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_init", [](int n) { g_e->ckpt_init(n); }, nogil());
   m.def("ckpt_save", [](int s, int id) { return g_e->ckpt_save(s, id); }, nogil());
   m.def("ckpt_restore", [](int s, int id) { g_sq.erase(s); return g_e->ckpt_restore(s, id); }, nogil());
+  // *opt* server.checkpoint_last (docs/iface.md): after a prompt's LAST step, the state at q (≤ 12 rows back) — model.h
+  m.def("ckpt_save_at", [](int s, int id, long q) { return g_e->ckpt_save_at(s, id, q); }, nogil());
+  // *opt* server.checkpoint_resend (docs/iface.md): right after a prompt's LAST step (before spec_begin) its state at the
+  // prompt's end + the draft source (model.h last_save); last_load restores it with logit row 0 as that step left it —
+  // spec_begin(slot, …, lrow 0) next, as after the cold read's step
+  m.def("last_save", [](int s, int id) { return g_e->last_save(s, id); }, nogil());
+  m.def("last_load", [](int s, int id) {
+    const long q = g_e->last_load(s, id);
+    if (q >= 0) g_sq.erase(s);
+    return q;
+  }, nogil());
   m.def("ckpt_share", [](int d, int id) { g_sq.erase(d); return g_e->ckpt_share(d, id); }, nogil());
   m.def("ckpt_drop", [](int id) { g_e->ckpt_drop(id); }, nogil());
   m.def("ckpt_need", [](long pos) { return g_e->ckpt_need(pos); });
