@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.15 — 2026-12-31
+- common: less memory: EXL3 library loaded on first use, NCCL set up lazily (off by default), engine built uncompressed
+- image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.14 — 2026-12-30
 - prompts: the planned checkpoint before a prompt's end is saved inside the step that reads past it (`server.checkpoint_inside`, on), and odd-length steps split across both ranks (P4897): a cold 2K prompt 835 → 629 ms, 8K 2,042 → 1,863, 32K 7,634 → 7,421; bitwise.
 - common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
