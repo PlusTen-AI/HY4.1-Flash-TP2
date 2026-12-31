@@ -1,4 +1,4 @@
-<h1 align="center">Hy4.1 flash on two DGX Sparks</h1>
+<p align="center"><img src="docs/banner.svg" alt="Hy4.1 flash on two DGX Sparks" width="100%"></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-Hy4.1%20flash-ffffff?style=flat-square&labelColor=000000">
@@ -47,7 +47,34 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 2.0.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+
+## Performance
+
+Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
+Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
+
+<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (decode: engine 2.0.13, 2026-12-30); the
+     prefill table from a prefill run on engine 2.0.14 (2026-12-30) on a fresh start of the same pair; the needle line from checks/server_check.py. -->
+| Decode (bench_lite · 8K context · effort max · T 0.9 (served default) · seed 1) | tok/s | accepted drafts |
+| :--- | ---: | ---: |
+| 1 agent writing code | 72.1 | 53 % |
+| 4 at once writing code (total) | **152.6** | 60 % |
+| 1 agent writing prose | **83.1** | 62 % |
+| 4 at once writing prose (total) | **178.9** | 67 % |
+
+| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
+| :--- | ---: | ---: | ---: |
+| 8K | 8,192 | 4,099 | 2.00 s |
+| 32K | 32,768 | **4,340** | 7.55 s |
+| 64K | 65,536 | 4,271 | 15.34 s |
+| 128K | 131,071 | 4,150 | 31.58 s |
+| 256K | 262,144 | 3,963 | 66.16 s |
+
+The next turn, after the 128K read (+9,053 new tokens, 94 % reused): first token in **3.04 s**.
+
+A prompt near the 1M limit (998,919 tokens) is read and answered in 288 s on two Sparks (engine 2.0.0), with three facts placed at
+10 / 50 / 90 % of it all found.
 
 ## Why this engine
 
@@ -108,33 +135,6 @@ The DFly2.1 drafter and the vision tower are in the checkpoint.
   own scales. It is a 1.0 GB sidecar shard with its index. `./start.sh download --ablit` makes
   `<paths.weights>-ablit` on both nodes (the checkpoint's files hard-linked, the sidecar from Hugging Face, sha256
   checked). Refusals are removed: what you generate and how you use it is your own responsibility (see that repo's card).
-
-## Performance
-
-Every number here is measured the way the engine is used: served defaults, **reasoning always at max**, full replies.
-Benchmark figures that mean nothing in real use, such as short runs with reasoning turned off, are not shown.
-
-<!-- NUMBERS (continued): server/bench_lite.py, the same runs as the summary table (decode: engine 2.0.13, 2026-12-30); the
-     prefill table from a prefill run on engine 2.0.14 (2026-12-30) on a fresh start of the same pair; the needle line from checks/server_check.py. -->
-| Decode (bench_lite · 8K context · effort max · T 0.9 (served default) · seed 1) | tok/s | accepted drafts |
-| :--- | ---: | ---: |
-| 1 agent writing code | 72.1 | 53 % |
-| 4 at once writing code (total) | **152.6** | 60 % |
-| 1 agent writing prose | **83.1** | 62 % |
-| 4 at once writing prose (total) | **178.9** | 67 % |
-
-| Prefill (a cold prompt · one request) | tokens read | tok/s | first token |
-| :--- | ---: | ---: | ---: |
-| 8K | 8,192 | 4,099 | 2.00 s |
-| 32K | 32,768 | **4,340** | 7.55 s |
-| 64K | 65,536 | 4,271 | 15.34 s |
-| 128K | 131,071 | 4,150 | 31.58 s |
-| 256K | 262,144 | 3,963 | 66.16 s |
-
-The next turn, after the 128K read (+9,053 new tokens, 94 % reused): first token in **3.04 s**.
-
-A prompt near the 1M limit (998,919 tokens) is read and answered in 288 s on two Sparks (engine 2.0.0), with three facts placed at
-10 / 50 / 90 % of it all found.
 
 ## Requirements
 

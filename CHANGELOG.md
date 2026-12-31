@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.21 — 2026-12-31
+- common: README: banner at the top, Performance right after the summary
+- image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.20 — 2026-12-31
 - fix: a prompt step of 65–1,023 new tokens starting at a multiple of 512 (the last chunk of a long prompt, or a cached prefix plus a short new part) read stale attention rows of the other rank in the sparse-attention (DSA) layers: the rows it needed were fetched only by long (lanes) prompt steps, so its output followed whatever an earlier step left there (a worse continuation, or NaN logits after a decode or a position-split step). Such a step now fetches them first. Also, the 1–16-token last piece of a long prompt step (e.g. 1,025 tokens) took a merge of partials the head-split attention never wrote at layer 0. Other prompt steps and decoding are unchanged (same bits)
 
