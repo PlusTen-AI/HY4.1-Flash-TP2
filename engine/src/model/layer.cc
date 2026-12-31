@@ -133,15 +133,25 @@ void Engine::build_program() {
   // launch —, not P4780's path, not the debug layer of a tapped step: its o dump):
   // attn.out folds the partials itself, the dsa.merge op launches nothing
   auto pring = [this](const PCtx& c) { return !is_dsa(c.layer) && patch::on(patch::attn_prep_ring) && c.n <= ring_ - kWindow; };
-  auto outmg = [this, oq8](const PCtx& c) {
-    return is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) &&
-           !(!taps_.empty() && c.layer == dbg_layer);
-  };
-  // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
   // P4803 for this call: the step's (hs_on_), or its lane's in ckpt_inside's one step over two pieces (lane_hs_)
   auto hsc = [this](const PCtx& c) {
     return c.lane >= 0 && size_t(c.lane) < lane_hs_.size() ? lane_hs_[size_t(c.lane)] != 0 : hs_on_;
   };
+  // (not a head-split call: its core writes o itself and leaves no partials — a prompt chunk's last lane of ≤ 16 rows,
+  // e.g. 1,025 rows = 512 + 512 + 1, at layer 0, the BF16 DSA layer outside P4780's path)
+  auto outmg = [this, oq8, hsc](const PCtx& c) {
+    return is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) && !hsc(c) &&
+           !(!taps_.empty() && c.layer == dbg_layer);
+  };
+  // P4803: the peer's cache rows of the positions before the chunk (its local rows 0 … p0 / 2 − 1 of the slot) → recv_
+  auto hs_peer = [this](const PCtx& c, bool async) -> int {
+    const size_t bytes = size_t(hs_p0_ / 2) * kKvRow * 2;
+    const bf16* send = dkv_[dsa_of_[c.layer]] + size_t(hs_slot_) * drows_ * kKvRow;
+    if (async) return flat_gather_async(*comm_, send, recv_, bytes, c.s);
+    comm_->all_gather_f32(reinterpret_cast<const float*>(send), recv_, bytes / 4, c.s);
+    return -1;
+  };
+  // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
   auto hs_lane_off = [](const PCtx& c) { return size_t(c.r0 / 3 + std::max(c.lane, 0)) * (attn_core_hs_ws(3) / 4); };
   auto yq = [this](const PCtx& c, int h) { return reinterpret_cast<uint8_t*>(y_) + size_t(c.r0) * h * kVDim; };
   auto yqs = [this](const PCtx& c, int h) {
@@ -454,13 +464,9 @@ void Engine::build_program() {
       POp o = op("dsa.ctx", {}, {}, Rows::kCols);
       o.coll.kind = PColl::kCustom, o.coll.reads = {}, o.coll.writes = {b.HSP}, o.coll.window = 0;
       o.coll.on = [] { return false; };
-      o.coll.custom = [this](const PCtx& c, PComm&, bool async) -> int {
+      o.coll.custom = [this, hs_peer](const PCtx& c, PComm&, bool async) -> int {
         if (!hs_on_ || hs_p0_ == 0 || c.r0 != 0) return -1;
-        const size_t bytes = size_t(hs_p0_ / 2) * kKvRow * 2;
-        const bf16* send = dkv_[dsa_of_[c.layer]] + size_t(hs_slot_) * drows_ * kKvRow;
-        if (async) return flat_gather_async(*comm_, send, recv_, bytes, c.s);
-        comm_->all_gather_f32(reinterpret_cast<const float*>(send), recv_, bytes / 4, c.s);
-        return -1;
+        return hs_peer(c, async);
       };
       o.hoist = true;
       v.push_back(o);
@@ -556,6 +562,10 @@ void Engine::build_program() {
         AttnW& a = W(c).a;
         dbg(c, "q", q_, 32 * kQkDim * 2), dbg(c, "q576", q576_, 32 * kKvRow * 2);
         if (hsc(c)) {  // P4803: this rank's 16 heads over every listed key → o directly (no partials, no merge)
+          // a head-split step outside lanes (eager: 65 … 1,023 rows) runs core/program build_dec's plan, which never
+          // issues dsa.ctx (its PColl::on is false: it stays out of decode plans) — the peer's rows fetched here, the
+          // same gather on the step's stream right before the core (recv_ holds one layer's rows: no earlier batch)
+          if (lanes_.empty() && hs_p0_ > 0 && c.r0 == 0) hs_peer(c, false);
           const int r = c_.rank;
           attn_core_hs(q576_ + size_t(c.r0) * 32 * kKvRow, 32, 16 * r, a.sink + 16 * r, d_idx_ + size_t(c.r0) * kIdxTop,
                        kIdxTop, krow_ + size_t(c.r0) * kKvRow, hs_p0_,
