@@ -48,7 +48,16 @@ memory_hard_floor_gib = 2.0
 #                      tp2a x2 156 / 352 ms) — an idle server holds a fresh prompt's first read 3 ms for them (a lone
 #                      cold request waits those 3 ms too), then while a request the front is making could still join
 #                      (≤ 30 ms; a lone request does not wait for that) — Mistral 5 Flash's values (12-30 m5f-sd: x2 490 → 316)
+#   checkpoint_inside  P146's planned checkpoint (1,024 tokens before a prompt's end, the last message's start) saved
+#                      inside the step that reads past it (the binding's fill_ckpt / last_ckpt, model.h ckpt_inside /
+#                      ci_merge): ONE step whose lanes are the two pieces' own, each lane P4803's rule of its piece, the
+#                      buffer's SWA rings and IndexPool tails written from the step's rows; where that one step could
+#                      not give the pieces' bits (P4803 on only in the second piece, an odd first piece under P261) the
+#                      binding runs the two pieces itself. Bitwise against the two pieces (engine/tests/
+#                      ckpt_inside_check.py, C–D 12-30: both checkpoints' bytes, logit row, first token, drafts — from 0
+#                      at 7,168 and 7,000, from 4,096 at 7,000); a cold 8K prompt 2,010 → 1,832 ms
 checkpoint_last = true
+checkpoint_inside = true
 checkpoint_resend = true
 prefill_pack = true
 prefill_gather_idle_ms = 3

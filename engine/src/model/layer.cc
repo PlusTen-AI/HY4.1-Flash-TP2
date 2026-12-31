@@ -138,6 +138,10 @@ void Engine::build_program() {
            !(!taps_.empty() && c.layer == dbg_layer);
   };
   // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
+  // P4803 for this call: the step's (hs_on_), or its lane's in ckpt_inside's one step over two pieces (lane_hs_)
+  auto hsc = [this](const PCtx& c) {
+    return c.lane >= 0 && size_t(c.lane) < lane_hs_.size() ? lane_hs_[size_t(c.lane)] != 0 : hs_on_;
+  };
   auto hs_lane_off = [](const PCtx& c) { return size_t(c.r0 / 3 + std::max(c.lane, 0)) * (attn_core_hs_ws(3) / 4); };
   auto yq = [this](const PCtx& c, int h) { return reinterpret_cast<uint8_t*>(y_) + size_t(c.r0) * h * kVDim; };
   auto yqs = [this](const PCtx& c, int h) {
@@ -318,7 +322,7 @@ void Engine::build_program() {
       }
       if (qf8(c)) {  // P4781: c_q's e8b bytes from attn.prep; q_b + absorb + RoPE in one kernel (q not stored)
         // P4891 q_hs: a head-split prompt chunk's DSA core reads this rank's 16 heads only — the q op makes just those
-        const bool hq = a.dsa && hs_on_ && patch::on(patch::q_hs);
+        const bool hq = a.dsa && hsc(c) && patch::on(patch::q_hs);
         attn_q_fused(a.gqb.w, a.gqb.s, cq8_ + size_t(c.r0) * kQLora, cqs_ + size_t(c.r0) * (kQLora / 128), kQLora, c.n,
                      a.uk, d_arow_ + c.r0, a.dsa ? kDsaTheta : kSwaTheta, q576_ + size_t(c.r0) * 32 * kKvRow, c.s,
                      hq ? 16 * c_.rank : 0, hq ? 16 : 0);
@@ -431,6 +435,9 @@ void Engine::build_program() {
     {  // P759: the step rows into the ring beside q_b … the core (they read the step rows from krow_)
       POp o = op("swa.ring", {b.KROW}, {b.SWAN}, Rows::kRep);
       o.run = [=](const PCtx& c) {
+        if (ci_id_ >= 0)  // server.checkpoint_inside: the ring rows a fill ending at d keeps → the buffer's ring
+          ci_copy(krow_, c.r0, c.n, ring_, size_t(kKvRow) * 2,
+                  ck_[ci_id_].buf + size_t(swa_of_[c.layer]) * ring_ * kKvRow * 2, c.s);
         if (pring(c)) return;  // P2039: stored by the prep
         attn_ring_store(krow_ + size_t(c.r0) * kKvRow, d_arow_ + c.r0, c.n, cache(c), c.s);
       };
@@ -472,6 +479,9 @@ void Engine::build_program() {
         lin_forward_f32(a.iproj, inp_ + size_t(c.r0) * kHidden, y, c.n, c.s);
         idx_proj_epi(y, c.n, a.idx, kt, hw_ + size_t(c.r0) * kIdxHeads, c.s);
         idx_pool(kt, iseq(c), nseq(c), c.n, a.idx, ic_[d], c.s);
+        if (ci_id_ >= 0)  // server.checkpoint_inside: the raw keys a fill ending at d keeps → the buffer's tail (k_tail)
+          ci_copy(kt_, c.r0, c.n, kIdxRing, size_t(kIdxDim) * 2,
+                  ck_[ci_id_].buf + skv_.size() * size_t(ring_) * kKvRow * 2 + size_t(d) * kIdxRing * kIdxDim * 2, c.s);
         if (kt_keep_)  // P168 long copy rounds: the step's raw keys kept (spec_commit)
           CUDA_CHECK(cudaMemcpyAsync(kt_st_ + (size_t(d) * c_.logit_rows + c.r0) * kIdxDim, kt, size_t(c.n) * kIdxDim * 2,
                                      cudaMemcpyDeviceToDevice, c.s));
@@ -545,7 +555,7 @@ void Engine::build_program() {
       o.run = [=](const PCtx& c) {
         AttnW& a = W(c).a;
         dbg(c, "q", q_, 32 * kQkDim * 2), dbg(c, "q576", q576_, 32 * kKvRow * 2);
-        if (hs_on_) {  // P4803: this rank's 16 heads over every listed key → o directly (no partials, no merge)
+        if (hsc(c)) {  // P4803: this rank's 16 heads over every listed key → o directly (no partials, no merge)
           const int r = c_.rank;
           attn_core_hs(q576_ + size_t(c.r0) * 32 * kKvRow, 32, 16 * r, a.sink + 16 * r, d_idx_ + size_t(c.r0) * kIdxTop,
                        kIdxTop, krow_ + size_t(c.r0) * kKvRow, hs_p0_,
@@ -559,8 +569,8 @@ void Engine::build_program() {
       };
       o.pdl = pdl();
       o.coll.kind = PColl::kCustom, o.coll.reads = {b.PART}, o.coll.writes = {b.RECV}, o.coll.window = 3;
-      o.coll.custom = [this](const PCtx& c, PComm&, bool async) {
-        if (hs_on_) return -1;  // P4803: no partials to exchange
+      o.coll.custom = [this, hsc](const PCtx& c, PComm&, bool async) {
+        if (hsc(c)) return -1;  // P4803: no partials to exchange
         const float* s = part_ + size_t(2) * c.r0 * kAttnSlab + size_t(1 - c.rank) * c.n * kAttnSlab;
         float* r = recv_ + size_t(2) * c.r0 * kAttnSlab;
         if (async) return flat_gather_async(*comm_, s, r, size_t(c.n) * kAttnSlab * 4, c.s);
@@ -572,7 +582,7 @@ void Engine::build_program() {
     {
       POp o = op("dsa.merge", {b.PART, b.RECV}, {b.O}, Rows::kHeads);
       o.run = [=](const PCtx& c) {
-        if (outmg(c) || hs_on_) return;  // P2041: folded by attn.out; P4803: o written by the core
+        if (outmg(c) || hsc(c)) return;  // P2041: folded by attn.out; P4803: o written by the core
         const int r = c.rank;
         const float* pb = part_ + size_t(2) * c.r0 * kAttnSlab;
         const float* rb = recv_ + size_t(2) * c.r0 * kAttnSlab;

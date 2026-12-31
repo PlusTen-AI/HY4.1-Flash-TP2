@@ -969,6 +969,18 @@ void Engine::ckpt_move(int slot, uint8_t* p, bool save) {
   p += skv_.size() * rb;
   for (size_t d = 0; d < ic_.size(); d++) cp(p + d * tb, reinterpret_cast<uint8_t*>(ic_[d].tail) + size_t(slot) * tb, tb);
 }
+// server.checkpoint_inside: rows [r0, r0 + n) of the step (B 1, positions p0 + row) that a fill ending at d leaves in
+// a ring of `keep` rows — positions [max(p0, d − keep), d) — copied to dst's rows at position % keep (≤ 2 runs a call)
+void Engine::ci_copy(const void* src, int r0, int n, long keep, size_t w, uint8_t* dst, cudaStream_t s) const {
+  long a = std::max<long>(r0, std::max<long>(0, ci_d_ - keep - ci_p0_));
+  const long b = std::min<long>(long(r0) + n, ci_d_ - ci_p0_);
+  while (a < b) {
+    const long sl = (ci_p0_ + a) % keep, k = std::min(b - a, keep - sl);
+    CUDA_CHECK(cudaMemcpyAsync(dst + size_t(sl) * w, static_cast<const uint8_t*>(src) + size_t(a) * w, size_t(k) * w,
+                               cudaMemcpyDeviceToDevice, s));
+    a += k;
+  }
+}
 bool Engine::ckpt_save(int slot, int id) { return ckpt_save_at(slot, id, hist_.at(slot)); }
 bool Engine::ckpt_save_at(int slot, int id, long q) {
   if (disk_guard) disk_guard(-1, id, 0);
@@ -1175,7 +1187,26 @@ namespace {
 constexpr int kGraphs = 32, kGraphsBig = 256;  // P201 step graphs kept (P531 graph_cache: kGraphsBig)
 constexpr int kGraphBucket = 2048;
 constexpr int kPfLaneMin = 1024, kPfLaneRows = 1024;
+int pf_lanes_want(int n, int most) {  // P260: the lanes a prefill step of n rows plans (HY41_PF_LANES, else n / 1024 in 2 … 4)
+  const char* e = std::getenv("HY41_PF_LANES");
+  return std::clamp(e && *e ? std::atoi(e) : std::clamp(n / kPfLaneRows, 2, 4), 1, most);
+}
 }  // namespace
+
+bool Engine::hs_at(long ps, long n) const {  // P4803's rule for a prompt step of one sequence from ps (n ≥ 65 rows)
+  return patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) && ps % 512 == 0 && ps <= hs_max_p0_ &&
+         ps + n <= c_.ctx;
+}
+bool Engine::ci_merge(long p0, long d, long end) const {
+  const long nA = d - p0, nB = end - d;
+  if (nA < 65 || nB < 65 || end - p0 > c_.max_rows || sync_mode() || !taps_.empty() || kt_keep_ || verify_) return false;
+  // P4803 the same in both, or on in the first only — its lanes then head split, the second's as a later chunk's
+  // (lane_hs_) — when the first needs no peer rows below p0 in recv_ where the second's partials land (p0 0, or room)
+  const bool a = hs_at(p0, nA), b = hs_at(d, nB);
+  if (a != b && !(a && size_t(p0) * kKvRow * 2 <= size_t(2) * nA * kSlab * 4)) return false;
+  if (pf_lanes_want(int(nA), kPfMaxLanes) + pf_lanes_want(int(nB), kPfMaxLanes) > kPfMaxLanes) return false;
+  return !(nA % 2 && patch::on(patch::pf_sp));
+}
 
 bf16* Engine::ep_of(int e) const {  // (decode-path steps: each layer its own rows, so the lookups may run early)
   return M_ <= c_.logit_rows ? ep4_ + size_t(e) * M_ * kEngramProjN : ep_;
@@ -1304,6 +1335,8 @@ void Engine::engram_rows(const std::vector<int>& ids, const std::vector<int>& ss
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   const int M = int(ids.size()), B = int(slot.size());
+  const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
+  ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1;
   if (!eng_ready_) qlog::fail("engine", "step before engram_init");
   if (B < 1 || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M || M > c_.max_rows)
     qlog::fail("engine", "step: %d rows, %d sequences (max_rows %d)", M, B, c_.max_rows);
@@ -1361,9 +1394,14 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // chunk — up to min(logit_rows, 128) rows, the side streams' workspaces sized for that many; ≤ 64 rows whatever the
   // kind): the decode path's side streams, prefetches and step graph; else one prefill sequence in lanes; else eager
   const bool dec_kind = verify_ || M == B;  // a verify (spec_round / spec_copy) or one row a sequence
+  // server.checkpoint_inside (ckpt_inside): this step's save at d in the one-step form (ci_merge) — rows of [p0, d)
+  const int ci_seg = ciq.id >= 0 && ckpt_on() && B == 1 && slot[0] == ciq.slot && !dec_kind &&
+                             ci_merge(pos[0], ciq.at, end[0])
+                         ? int(ciq.at - pos[0])
+                         : 0;
   PMode pm;
   bool graph = false;
-  lanes_.clear();
+  lanes_.clear(), lanes_.odd_last = false;
   if (!nt && decode_path(M, dec_kind, std::min(c_.logit_rows, kDecodeRows), patch::on(patch::conc_rows),
                          std::min(c_.logit_rows, kDecRowsMax))) {
     pm.sides = true, pm.nside = kSides;
@@ -1374,14 +1412,30 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       pm.cuts = parse_cuts(e && *e ? e : "2,10,24", kLayers);
     }
     graph = patch::on(patch::step_graph) && vruns_.empty();  // (a step with given rows runs eagerly)
-  } else if (B == 1 && M >= kPfLaneMin && !nt && !kt_keep_ && !verify_ && !sync_mode() && patch::on(patch::pf_lanes)) {
+  } else if (B == 1 && !nt && !kt_keep_ && !verify_ && !sync_mode() &&
+             ((M >= kPfLaneMin && patch::on(patch::pf_lanes)) || ci_seg > 0)) {
     // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
-    // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane
-    const char* e = std::getenv("HY41_PF_LANES");
-    const int want = std::clamp(e && *e ? std::atoi(e) : std::clamp(M / kPfLaneRows, 2, 4), 1, kPfMaxLanes);
-    lanes_.plan(M, want, 256);
+    // (each lane a sub-step: r0 0, p0 / pend its first / last position) and one IdxSeq a lane. ckpt_inside's one-step
+    // form (ci_merge): the two segments' own lanes, each planned as its step would plan it (one lane where that step
+    // would run without lanes)
+    if (ci_seg > 0) {
+      lanes_.b.clear();
+      for (const auto [a, n] : {std::pair<int, int>{0, ci_seg}, {ci_seg, M - ci_seg}}) {
+        Lanes t;
+        if (n >= kPfLaneMin && patch::on(patch::pf_lanes)) t.plan(n, pf_lanes_want(n, kPfMaxLanes), 256);
+        if (t.empty()) lanes_.b.push_back(a);
+        for (int k = 0; k < t.n(); k++) lanes_.b.push_back(a + t.off(k));
+      }
+      lanes_.b.push_back(M);
+    } else {
+      lanes_.plan(M, pf_lanes_want(M, kPfMaxLanes), 256);
+    }
     if (!lanes_.empty()) {
       pm.lanes = &lanes_, pm.sp = patch::on(patch::pf_sp);
+      // P4897 pf_odd_sp: an odd M's last lane is odd — Lanes::odd_last, rank 1's SP part running one scratch row past
+      // the step (row M < max_rows of every buffer the SP ops touch: computed from whatever is there, never read) —
+      // Flash / Nano / ERNIE's form; without it an odd chunk runs with no SP at all (core/program: Lanes::even)
+      lanes_.odd_last = pm.sp && M % 2 && M < c_.max_rows && patch::on(patch::pf_odd_sp);
       for (int k = 0; k < lanes_.n(); k++) {
         const int a0 = lanes_.off(k), a1 = a0 + lanes_.rows(k);
         for (int i = a0; i < a1; i++) ar[i] = AttnRow{pos[i], slot[0], 0, pos[a0], pos[a1 - 1]};
@@ -1436,6 +1490,23 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   hs_on_ = !dec_kind && B == 1 && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) &&
            pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ && pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
   hs_p0_ = pos[0], hs_slot_ = slot[0];
+  lane_hs_.clear();  // ckpt_inside's one step (ci_merge): each lane P4803's rule of the piece it belongs to
+  if (const bool hb = ci_seg > 0 && hs_at(pos[0] + ci_seg, M - ci_seg); ci_seg > 0 && hs_on_ != hb)
+    for (int k = 0; k < lanes_.n(); k++) lane_hs_.push_back(lanes_.off(k) < ci_seg ? hs_on_ : hb);
+  // server.checkpoint_inside (ckpt_inside): the buffer takes the state at p0 before the step's kernels; the swa.ring and
+  // idx.proj ops then write the rows of [p0, d) a fill ending at d keeps (ci_copy) — not on a decode-path step
+  if (ciq.id >= 0 && ciq.id < ckpt_cap()) {
+    const long d = ciq.at;
+    const bool ok = ci_seg > 0 && ci_seg == d - pos[0] && !pm.sides && lanes_.n() >= 2;
+    if (disk_guard) disk_guard(-1, ciq.id, 0);
+    auto& e = ck_[ciq.id];
+    if (e.pos >= 0) ckpt_drop(ciq.id);  // (another slot's too, as ckpt_save_at)
+    if (size_t(ciq.id) < last_.size()) last_[ciq.id].L = -1;
+    if (ok && ckpt_need(d) <= kv_free()) {
+      ckpt_move(slot[0], e.buf, true);
+      ci_id_ = ciq.id, ci_d_ = d, ci_p0_ = pos[0];
+    }
+  }
   chk_begin(s_);
   chk_layer(-1);
   const auto& P = prog_.plan(M, pm);
@@ -1450,6 +1521,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                  c_.rank, graphs_.made(), M, B, R, max_pos, nodes, graphs_.last_ms(), graphs_.all_ms());
   } else {
     prog_.exec(P);
+  }
+  if (ci_id_ >= 0) {  // server.checkpoint_inside: the buffer holds the state at d (its copies are queued)
+    ck_[ci_id_].pos = ci_d_, ck_[ci_id_].slot = slot[0];
+    ci_done_ = ci_d_, ci_id_ = -1;
   }
   if (tl_ && !tl_->idle()) {  // *opt* logit_bias / tok_lp (kernels/lp/tok_lp.h): before anything draws from the rows
     std::vector<int> rs(static_cast<size_t>(R));  // (logit row r: step row lr[r], of the sequence whose rows hold it)

@@ -12,8 +12,9 @@
 // PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
 // point before it) is a decode-bits row. A prompt step of several sequences each of ≤ 64 rows (server.prefill_pack,
 // prompts ≤ server/model.py PACK_MAX_POS 64) takes the decode-bits attention too (P4875 pack_dec): its rows get the
-// bits each prompt gets alone (§1.3; engine/tests/resend_check.py). The optional fill_ckpt (server.checkpoint_inside)
-// is not bound here; ckpt_save_at (checkpoint_last) and last_save / last_load (checkpoint_resend) are. A verify step keeps the decode bits at any M (batch-invariant:
+// bits each prompt gets alone (§1.3; engine/tests/resend_check.py). The optional fill_ckpt / last_ckpt
+// (server.checkpoint_inside: Engine::ckpt_inside), ckpt_save_at (checkpoint_last) and last_save / last_load
+// (checkpoint_resend) are bound. A verify step keeps the decode bits at any M (batch-invariant:
 // docs/design.md), so spec_round_copy (decode.copy_shared) is: a copy's rows beside the others' leave their bits as
 // they are.
 #include <c10/cuda/CUDAStream.h>
@@ -141,6 +142,58 @@ void fill_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, 
   (void)nxt;
   hy41::ifb::check_kind(kind, hy41::ifb::kFillKinds, "fill");
   fill(ids, pos, slot, ss);
+}
+std::vector<int> sub(const std::vector<int>& v, int a, int b) { return std::vector<int>(v.begin() + a, v.begin() + b); }
+// fill_ckpt / last_ckpt: rows of the first split step when the one step would not give the split steps' bits
+// (Engine::ci_merge false: P4803's head split differs between the two, or an odd first piece under P261), else 0 —
+// a point outside the rows: 0 too (the one step then saves nothing: −1, buffer empty)
+int split_at(bool kind_ok, const std::vector<int>& pos, const std::vector<int>& slot, long at) {
+  if (!kind_ok || slot.size() != 1 || pos.empty() || at <= pos[0] || at > pos.back() || !g_e->ckpt_on()) return 0;
+  return g_e->ci_merge(pos[0], at, pos.back() + 1) ? 0 : int(at - pos[0]);
+}
+// *opt* server.checkpoint_inside (docs/iface.md): fill of one sequence (PROMPT) that also saves its state at `at`,
+// inside its rows, into checkpoint buffer id (Engine::ckpt_inside: the bytes ckpt_save stores after a fill that ends
+// there) → the position saved, or −1 (buffer id empty — also when the fill throws, e.g. KV pool full)
+long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+               const std::vector<int>& ss, const std::vector<int>& nxt, long at, int id) {
+  hy41::ifb::check_kind(kind, hy41::ifb::kFillKinds, "fill_ckpt");
+  if (const int n = split_at(kind == hy41::kPrompt, pos, slot, at); n > 0) {  // the split steps themselves
+    fill(sub(ids, 0, n), sub(pos, 0, n), slot, {0, n});
+    const bool ok = g_e->ckpt_save(slot[0], id);
+    fill(sub(ids, n, int(ids.size())), sub(pos, n, int(pos.size())), slot, {0, int(ids.size()) - n});
+    return ok ? at : -1;
+  }
+  g_e->ckpt_inside(slot.size() == 1 && kind == hy41::kPrompt ? slot[0] : -1, at, id);
+  try {
+    fill_k(kind, ids, pos, slot, ss, nxt);
+  } catch (...) {
+    g_e->ckpt_inside(-1, 0, -1);  // (a throw before the step took it: no request left for a later one)
+    g_e->ckpt_drop(id);
+    throw;
+  }
+  return g_e->ckpt_inside_done();
+}
+// *opt* server.checkpoint_inside + checkpoint_last (docs/iface.md): a prompt's LAST step of one sequence (step(LAST, …,
+// false, {}): its last row's logits and draft source kept for spec_begin) that also saves its state at `at`, inside its
+// rows, into checkpoint buffer id — the same Engine::ckpt_inside as fill_ckpt → the position saved, or −1
+long last_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+               const std::vector<int>& ss, long at, int id) {
+  hy41::ifb::check_kind(kind, hy41::ifb::kStepKinds, "last_ckpt");
+  if (const int n = split_at(kind == hy41::kLast, pos, slot, at); n > 0) {  // the split steps themselves
+    fill(sub(ids, 0, n), sub(pos, 0, n), slot, {0, n});
+    const bool ok = g_e->ckpt_save(slot[0], id);
+    step(sub(ids, n, int(ids.size())), sub(pos, n, int(pos.size())), slot, {0, int(ids.size()) - n}, false, {});
+    return ok ? at : -1;
+  }
+  g_e->ckpt_inside(slot.size() == 1 && kind == hy41::kLast ? slot[0] : -1, at, id);
+  try {
+    step(ids, pos, slot, ss, false, {});
+  } catch (...) {
+    g_e->ckpt_inside(-1, 0, -1);
+    g_e->ckpt_drop(id);
+    throw;
+  }
+  return g_e->ckpt_inside_done();
 }
 
 // A step, then one token per sequence from its last row. Per sequence b: temp (0 = greedy), top_k (0 = off), top_p,
@@ -477,6 +530,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_restore", [](int s, int id) { g_sq.erase(s); return g_e->ckpt_restore(s, id); }, nogil());
   // *opt* server.checkpoint_last (docs/iface.md): after a prompt's LAST step, the state at q (≤ 12 rows back) — model.h
   m.def("ckpt_save_at", [](int s, int id, long q) { return g_e->ckpt_save_at(s, id, q); }, nogil());
+  m.def("fill_ckpt", &fill_ckpt, nogil());  // *opt* server.checkpoint_inside
+  m.def("last_ckpt", &last_ckpt, nogil());  // *opt* server.checkpoint_inside + checkpoint_last
   // *opt* server.checkpoint_resend (docs/iface.md): right after a prompt's LAST step (before spec_begin) its state at the
   // prompt's end + the draft source (model.h last_save); last_load restores it with logit row 0 as that step left it —
   // spec_begin(slot, …, lrow 0) next, as after the cold read's step
@@ -536,6 +591,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_cap", []() { return g_e->ckpt_cap(); });
   m.def("ckpt_bytes", [](long pos) { return g_e->ckpt_bytes(pos); });
   m.def("ckpt_held", [](int s) { return g_e->ckpt_held(s); });
+  // tests (ckpt_inside_check): FNV-1a 64 of buffer id's bytes (every byte ckpt_save copies), 16 hex digits; "" empty
+  m.def("ckpt_hash", [](int id) {
+    py::gil_scoped_release rel;
+    const uint8_t* p = g_e->ckpt_buf(id);
+    if (!p) return std::string();
+    std::vector<uint8_t> h(g_e->ckpt_bytes(0));
+    CUDA_CHECK(cudaStreamSynchronize(g_e->stream()));
+    CUDA_CHECK(cudaMemcpy(h.data(), p, h.size(), cudaMemcpyDeviceToHost));
+    uint64_t f = 1469598103934665603ull;
+    for (uint8_t b : h) f = (f ^ b) * 1099511628211ull;
+    char s[17];
+    std::snprintf(s, sizeof s, "%016llx", (unsigned long long)f);
+    return std::string(s);
+  });
   m.def("set_taps", [](const std::vector<int>& rows) { g_e->set_taps(rows); });
   m.def("taps", &taps, py::arg("layers") = std::vector<int>{});
   m.def("dbg_layer", [](int L) { g_e->dbg_layer = L; });

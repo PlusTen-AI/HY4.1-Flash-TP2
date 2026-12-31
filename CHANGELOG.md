@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.14 — 2026-12-30
+- prompts: the planned checkpoint before a prompt's end is saved inside the step that reads past it (`server.checkpoint_inside`, on), and odd-length steps split across both ranks (P4897): a cold 2K prompt 835 → 629 ms, 8K 2,042 → 1,863, 32K 7,634 → 7,421; bitwise.
+- common: the server's start objects are frozen out of Python's garbage collector (`gc.freeze`, as vLLM and SGLang do): no ~35 ms collector pauses between prompt chunks or inside a round.
+- common: `serve.local.toml` `[patches]` now reach the engine (they were read but not passed on; `XX_PATCHES` was the only way).
+- common: `bench_lite` sizes each prompt to the exact token count (an "8K" prompt was about 10.6K before).
+
 ## 2.0.13 — 2026-12-30
 - prompts: 12-bit and FP8 block prompt GEMMs warp-specialized (P781, P1030), DSA query on this rank's heads and a faster DSA core (P4891, P2080, P2085), prefill experts (P2735, P2736): an 8K chunk 1,782 → 1,744 ms, bitwise.
 - decode: kv_b in 12 bits (P2023/P2060), router and shared expert in fewer launches (P4896, P790, P791), DSA tile buffers (P2097, P2098): a 1-stream round −1.4 ms, bitwise.

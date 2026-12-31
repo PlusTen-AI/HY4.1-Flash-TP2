@@ -180,6 +180,27 @@ class Engine {
   // window a later step from q reads (the SWA core reads positions ≥ q − 511 from the ring, the tails q's open group)
   static constexpr long kSaveAtMax = 12;
   bool ckpt_save_at(int slot, int id, long q);
+  // *opt* server.checkpoint_inside (the binding's fill_ckpt / last_ckpt, docs/iface.md): the next step — a prompt piece
+  // of slot's sequence alone, not a decode-path step — also saves the slot's state at d = `at` into buffer id when
+  // p0 < d < its end; ckpt_inside_done() after it: d, or −1 (buffer id empty). The bytes ckpt_save stores after a fill
+  // that ends at d: before the step's kernels the buffer takes the state at p0 (ckpt_move), then each SWA layer's
+  // swa.ring op also copies the step's krow_ rows of positions [max(p0, d − ring), d) into the buffer's ring
+  // (position % ring — the rows k_ring_store of a fill ending at d keeps) and each DSA layer's idx.proj its raw keys of
+  // [max(p0, d − 16), d) into the buffer's tail (k_tail's rows). Every other cache is one row a position written by its
+  // own row (the DSA rows, the IndexPool pages: a group open at d is written again by the step that reads on from d,
+  // as after ckpt_save_at): the step's own state at d, byte for byte. = the split steps' (a fill ending at d, then
+  // from d) where a row's bits do not follow the split — P4803 dsa_hsplit off (engine/tests/ckpt_inside_check.py nohs:
+  // bitwise); with it on a DSA row's bits follow the step's split (attn_core_hs: three adjacent rows of the step a
+  // key stream), so the one step's last bits differ from the split steps' (as any other split of the prompt)
+  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}, ci_done_ = -1; }
+  // ckpt_inside's one-step form for a step of positions [p0, end) saving at d: true when that step gives every row the
+  // bits of the split steps it replaces (a fill [p0, d), then [d, end)) — its lanes are the two steps' own (each
+  // segment planned as that step would plan it, every lane a sub-step: P260), both segments ≥ 65 rows (the prefill
+  // rule), and P4803's head split the same for both (its key streams are a call's rows: attn_core_hs) and the first
+  // segment even under P261 (an odd lane before the last would turn SP off for the whole step). false: the binding
+  // runs the split steps themselves (fill_ckpt / last_ckpt)
+  bool ci_merge(long p0, long d, long end) const;
+  long ckpt_inside_done() const { return ci_done_; }
   // *opt* server.checkpoint_resend (docs/iface.md): last_save right after a prompt's LAST step (the slot's sequence
   // ending its prompt at L, its draft source kept from row L − 1): the state at L into buffer id (ckpt_save) with the
   // source (the head input row src_h_, the 5 layers' selections src_sel_) on the host; false: the buffer is empty.
@@ -320,6 +341,17 @@ class Engine {
   };
   std::vector<LastHeld> last_;  // [ckpt_cap()]; L −1: none (dropped with its buffer: ckpt_save / ckpt_drop)
   void ckpt_move(int slot, uint8_t* buf, bool save);
+  // server.checkpoint_inside (ckpt_inside): the request for the next step; this step's save (ci_id_ −1: none)
+  struct CiReq {
+    int slot = -1;
+    long at = 0;
+    int id = -1;
+  };
+  CiReq ci_req_;
+  long ci_done_ = -1, ci_d_ = 0, ci_p0_ = 0;
+  int ci_id_ = -1;
+  // the step's rows [r0, r0 + n) of positions [max(p0, d − keep), d) → buffer rows at position % keep (each row w bytes)
+  void ci_copy(const void* src, int r0, int n, long keep, size_t w, uint8_t* dst, cudaStream_t s) const;
 
   // images
   std::unique_ptr<Vision> vis_;
@@ -370,6 +402,8 @@ class Engine {
   // slot; attn_core_hs's workspace; the peer's rows before the chunk land in recv_ (free in such a step)
   bool hs_on_ = false;
   int hs_p0_ = 0, hs_slot_ = 0, hs_max_p0_ = 0;
+  std::vector<char> lane_hs_;  // (ci_merge) a lane's P4803 when its pieces differ (empty: hs_on_ for every call)
+  bool hs_at(long ps, long n) const;
   int* hs_ws_ = nullptr;  // attn_core_hs's union records (lanes side by side)
   static constexpr int kHsMaxP0 = 131072;  // chunks starting later keep the position split
   uint8_t* q8_ = nullptr;
