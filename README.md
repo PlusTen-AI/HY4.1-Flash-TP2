@@ -47,7 +47,7 @@ cp serve.local.toml.example serve.local.toml   # worker, its CX7 address, checkp
 
 > Cloned before 2026-12-28? The repository history was rewritten that day (how the engine works is unchanged), so `git pull` stops with "unrelated histories". Run `git fetch origin && git reset --hard origin/main` once. Your git-ignored local files (`serve.local.toml`, `tools/site.local.sh`, …) stay.
 
-**Engine: Plus 2.0.23** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
+**Engine: Plus 2.0.24** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model.
 
 ## Performance
 
@@ -227,8 +227,8 @@ with `top_logprobs`.
 
 `response_format` (`json_object` / `json_schema`; `/v1/responses` `text.format`) holds the answer to the schema by a
 grammar (xgrammar, vLLM's structured-output backend): with thinking on, the thinking stays free and the grammar starts
-after its close. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place of the calls (TensorFold's
-rule); with `required` or a named function it is a 400. vLLM's `stop_token_ids` and `min_tokens` are served too.
+after its close. Beside `tools`, `tool_choice` `auto` puts the schema's grammar in the place of the calls (this model has
+no call grammar to offer beside it); with `required` or a named function the call is forced as without it. vLLM's `stop_token_ids` and `min_tokens` are served too.
 
 Design and checks: [docs/design.md](docs/design.md), the model's math: [docs/model.md](docs/model.md).
 

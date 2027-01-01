@@ -262,6 +262,16 @@ class Engine {
   const float* spec_logits(int* rows) const;   // the last verify step's logits [rows, V]
   const float* draft_logits(int* rows) const;  // the last drafting's logits [drafts][B][V] (tests)
   SpecStats spec_stats(bool reset);
+  // HY41_GRAPH_CTR=1 (measurement, dev; read at load — off: nothing counted, nothing recorded): the verify steps' host
+  // and graph counters — steps (decode-path graph verifies), eager (a shape's first sight: run eagerly), capt (its
+  // second: captured then launched), host ms from step() entry to the graph call (pre) and of the graph call itself
+  // (run: a launch, or the eager run / capture), GPU ms from the graph call's start to the step's end (cudaEvents)
+  struct GraphCtr {
+    long steps = 0, eager = 0, capt = 0, gpu_n = 0;
+    double pre_ms = 0, run_ms = 0, gpu_ms = 0;
+    double run_k[3] = {0, 0, 0}, gpu_k[3] = {0, 0, 0};  // by kind: 0 replay, 1 first sight (eager), 2 capture
+  };
+  GraphCtr graph_ctr(bool reset);
   // per sequence of the last spec_round / spec_copy, the drafts (copied tokens) it verified (iface 1 spec_verified)
   const std::vector<int>& spec_verified() const;
   // the verify lengths' round cost table (rule ③): ms of a round of B = 1 … nb sequences and R = 0 … rmax verify rows,
@@ -462,6 +472,11 @@ class Engine {
   static constexpr int kPfMaxLanes = 8;
   int M_ = 0, B_ = 0, NR_ = 0, maxpos_ = 0;  // the step: rows, sequences, logit rows, max position (graph: bucketed)
   bool dn_ = false;                 // P2412: the sublayers' output norms folded into the next iHC pre
+  GraphCtr gctr_;                      // HY41_GRAPH_CTR (above)
+  cudaEvent_t gev_[2] = {nullptr, nullptr};
+  bool gev_pend_ = false;
+  int gev_kind_ = 0;
+  void gctr_read();  // the pending verify's GPU ms (its events complete)
   bool epost_ = false;              // P2802: the Engram layers' iHC post step folded into engram.update
   struct Bufs {
     int R, INP, AOUT, FOUT, ZB, PA, PF, CQ, KROW, Q, Q576, O, G, Y, KT, HW, QI, Q8, WQ, CAND, CAND2, IDX,

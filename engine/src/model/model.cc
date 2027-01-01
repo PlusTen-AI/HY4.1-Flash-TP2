@@ -532,6 +532,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
 
 Engine::~Engine() {
   cudaDeviceSynchronize();
+  for (cudaEvent_t e : gev_)
+    if (e) cudaEventDestroy(e);
   for (auto& l : L_) ihc_free(l->ha), ihc_free(l->hf);
   ihc_free(head_);
   for (auto& e : eng_) {
@@ -1332,8 +1334,40 @@ void Engine::engram_rows(const std::vector<int>& ids, const std::vector<int>& ss
   ehash_m_ = M;
 }
 
+namespace {
+bool gctr_on() {  // HY41_GRAPH_CTR (model.h Engine::GraphCtr)
+  static const bool on = [] { const char* e = std::getenv("HY41_GRAPH_CTR"); return e && *e == '1'; }();
+  return on;
+}
+// HY41_GRAPH_BUCKET=<power of two> (measurement, dev; read at load): the graphs' position bucket instead of kGraphBucket
+// — a test that wants the bucket changes a long serve sees in a short run (the lists are the same at any bucket)
+int graph_bucket() {
+  static const int b = [] {
+    const char* e = std::getenv("HY41_GRAPH_BUCKET");
+    const int v = e && *e ? std::atoi(e) : kGraphBucket;
+    return v >= 64 && (v & (v - 1)) == 0 ? v : kGraphBucket;
+  }();
+  return b;
+}
+}  // namespace
+void Engine::gctr_read() {
+  if (!gev_pend_) return;
+  CUDA_CHECK(cudaEventSynchronize(gev_[1]));
+  float ms = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, gev_[0], gev_[1]));
+  gctr_.gpu_ms += ms, gctr_.gpu_n++, gctr_.gpu_k[gev_kind_] += ms;
+  gev_pend_ = false;
+}
+Engine::GraphCtr Engine::graph_ctr(bool reset) {
+  gctr_read();
+  const GraphCtr g = gctr_;
+  if (reset) gctr_ = GraphCtr{};
+  return g;
+}
+
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                           const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
+  const auto tq0 = std::chrono::steady_clock::now();  // (HY41_GRAPH_CTR)
   const int M = int(ids.size()), B = int(slot.size());
   const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
   ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1;
@@ -1447,7 +1481,14 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     lsq.push_back(IdxSeq{slot[0], pos[lanes_.off(k)], 0, lanes_.rows(k)});
   // idx_select's grids are sized by max_pos (any value ≥ every row's position gives the same lists: each row selects
   // among its own groups), so a graph takes max_pos rounded up to a bucket of kGraphBucket positions
-  if (graph) max_pos = int(std::min<long>(long(max_pos) | (kGraphBucket - 1), cap_pos_ - 1));
+  // P762 graph_pos2: the bucket is the next power of two (at least the bucket above) — a shape's graph key changes at
+  // 16,384, 32,768, … positions instead of every 2,048 (each change: every verify shape eager once, captured once)
+  if (graph) {
+    long b = long(max_pos) | (graph_bucket() - 1);
+    if (patch::on(patch::graph_pos2))
+      while (b & (b + 1)) b |= b >> 1;  // (all ones up to the top bit: the next power of two minus one)
+    max_pos = int(std::min<long>(b, cap_pos_ - 1));
+  }
   M_ = M, B_ = B, NR_ = R, maxpos_ = max_pos;
   vpart_ = verify_ && spec_ && spec_->part_only;  // P812: the round's accept from the parts (target() part)
   r_post_ = nt != 0;  // (taps: the head op posts R_ in place — prompt_lp then reads it posted)
@@ -1512,10 +1553,34 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   const auto& P = prog_.plan(M, pm);
   if (graph) {
     const long pid = long(std::hash<std::string>{}(pm.l2pf ? prog_.l2().env() : std::string()));  // (P350 budgets)
+    const bool gc = gctr_on() && verify_;  // (HY41_GRAPH_CTR: verify steps)
+    const long k0 = long(graphs_.keys()), m0 = graphs_.made();
+    auto tq1 = tq0;
+    if (gc) {
+      gctr_read();
+      if (!gev_[0]) {
+        CUDA_CHECK(cudaEventCreate(&gev_[0]));
+        CUDA_CHECK(cudaEventCreate(&gev_[1]));
+      }
+      tq1 = std::chrono::steady_clock::now();
+      CUDA_CHECK(cudaEventRecord(gev_[0], s_));
+    }
     const size_t nodes =
         graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P), long(vpart_)}, prog_.parts(P),
                     patch::on(patch::graph_cache) ? kGraphsBig : kGraphs, s_, [&] { prog_.exec(P); },
                     [&](int q) { prog_.exec(P, q); });
+    if (gc) {  // (a first sight adds a key — at the cache's cap it replaces one: counted by made / keys only)
+      const auto tq2 = std::chrono::steady_clock::now();
+      CUDA_CHECK(cudaEventRecord(gev_[1], s_));
+      gev_pend_ = true;
+      gctr_.steps++;
+      gev_kind_ = graphs_.made() > m0 ? 2 : long(graphs_.keys()) > k0 ? 1 : 0;
+      if (gev_kind_ == 2) gctr_.capt++;
+      else if (gev_kind_ == 1) gctr_.eager++;
+      const double rm = std::chrono::duration<double, std::milli>(tq2 - tq1).count();
+      gctr_.pre_ms += std::chrono::duration<double, std::milli>(tq1 - tq0).count();
+      gctr_.run_ms += rm, gctr_.run_k[gev_kind_] += rm;
+    }
     if (nodes && (graphs_.made() & (graphs_.made() - 1)) == 0)
       qlog::info("graph", "rank%d · step graph %ld (M %d, B %d, R %d, max_pos ≤ %d): %zu nodes, %.1f ms (%.0f ms in all)",
                  c_.rank, graphs_.made(), M, B, R, max_pos, nodes, graphs_.last_ms(), graphs_.all_ms());

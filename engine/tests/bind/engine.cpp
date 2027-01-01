@@ -282,9 +282,17 @@ torch::Tensor draft_logits() {  // the last drafting's [drafts · B, V] (draft-m
 }
 std::map<std::string, double> spec_stats(bool reset) {
   const hy41::SpecStats s = g_e->spec_stats(reset);
-  return {{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit}, {"ms_draft", s.ms_draft},
-          {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)}, {"rows", double(s.rows)},
-          {"verified", double(s.verified)}, {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+  std::map<std::string, double> m{{"ms_verify", s.ms_verify}, {"ms_accept", s.ms_accept}, {"ms_commit", s.ms_commit},
+                                  {"ms_draft", s.ms_draft}, {"rounds", double(s.rounds)}, {"seqs", double(s.seqs)},
+                                  {"rows", double(s.rows)}, {"verified", double(s.verified)},
+                                  {"accepted", double(s.accepted)}, {"emitted", double(s.emitted)}};
+  const hy41::Engine::GraphCtr g = g_e->graph_ctr(reset);  // HY41_GRAPH_CTR (model.h): conc_prof's [graph] line
+  if (g.steps) {
+    m["g_steps"] = double(g.steps), m["g_eager"] = double(g.eager), m["g_capt"] = double(g.capt);
+    m["g_pre_ms"] = g.pre_ms, m["g_run_ms"] = g.run_ms, m["g_gpu_ms"] = g.gpu_ms, m["g_gpu_n"] = double(g.gpu_n);
+    for (int k = 0; k < 3; k++) m["g_run" + std::to_string(k)] = g.run_k[k], m["g_gpu" + std::to_string(k)] = g.gpu_k[k];
+  }
+  return m;
 }
 
 void sync_device() {
