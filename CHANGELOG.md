@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.23 — 2027-01-01
+- common: server: a re-sent request with logprobs or logit_bias reuses the prompt's saved end state, so it gets the same reply as the first send (it recomputed the last prompt token in another step form)
+- image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.22 — 2026-12-31
 - common: link: the worker's awake child process removed — no second CPU core kept spinning while serving (only engines with server.link_spin_ms on had it)
 - image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
