@@ -469,8 +469,13 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   post_a_ = dmalloc<float>(size_t(MR) * 4), post_f_ = dmalloc<float>(size_t(MR) * 4);
   ihc_ws_ = dmalloc<float>(ihc_ws_floats(MR));
   part_ = dmalloc<float>(size_t(2) * MR * kSlab), recv_ = dmalloc<float>(size_t(2) * MR * kSlab);
-  hs_ws_ = dmalloc<int>(attn_core_hs_ws(MR + 3 * (kPfMaxLanes + 1)) / 4);  // P4803 (a chunk start p0: p0 · 1152 B of recv_)
-  hs_max_p0_ = int(std::min<size_t>(kHsMaxP0, size_t(2) * MR * kSlab * 4 / (kKvRow * 2)) / 512 * 512);
+  // P4803's union records (P4898: an item a pair or a lone row — at most M / 2 + one a sequence and a lane, + 1)
+  hs_imax_ = MR / 2 + S + kPfMaxLanes + 2;
+  hs_ws_ = dmalloc<int>(std::max(attn_core_hs_ws(MR + 3 * (kPfMaxLanes + 1)), attn_core_hs_ws(3 * hs_imax_)) / 4);
+  d_poff_ = dmalloc<long>(size_t(S));  // P4968 (several sequences)
+  d_items_ = dmalloc<int>(size_t(2) * hs_imax_);  // P4898
+  // (P4968: a start p0 below it gathers 2 · hs_rows0(p0) ≤ p0 + 512 rows into recv_)
+  hs_max_p0_ = int(std::min<size_t>(kHsMaxP0, size_t(2) * MR * kSlab * 4 / (kKvRow * 2) - 512) / 512 * 512);
   idx_y_ = dmalloc<float>(size_t(MR) * kIdxProjN), wq_ = dmalloc<float>(size_t(MR) * kIdxHeads);
   z32_ = dmalloc<float>(size_t(MR) * kHidden), mw_ = dmalloc<float>(size_t(MR) * kTopK);
   cand_ = dmalloc<IdxCand>(size_t(MR) * kIdxList), cand2_ = dmalloc<IdxCand>(size_t(2) * MR * kIdxList);
@@ -1195,7 +1200,15 @@ int pf_lanes_want(int n, int most) {  // P260: the lanes a prefill step of n row
 }
 }  // namespace
 
+bool Engine::hs_pos() const {  // P4803 by position (P4898 hs_pairs or P4968 hs_rows, P4979 prompt_pf): a prompt row
+  return patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) && patch::on(patch::prompt_pf) &&  // below hs_max_p0_
+         (patch::on(patch::hs_pairs) || patch::on(patch::hs_rows));
+}
+long Engine::hs_rows0(long p0) {  // rank 0's positions below p0 (≥ rank 1's): the peer rows a step from p0 gathers
+  return (p0 >> 9) * 256 + std::min<long>(p0 & 511, 256);
+}
 bool Engine::hs_at(long ps, long n) const {  // P4803's rule for a prompt step of one sequence from ps (n ≥ 65 rows)
+  if (hs_pos()) return ps + n <= hs_max_p0_;  // (by position: every row below the bound)
   return patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) && ps % 512 == 0 && ps <= hs_max_p0_ &&
          ps + n <= c_.ctx;
 }
@@ -1204,8 +1217,9 @@ bool Engine::ci_merge(long p0, long d, long end) const {
   if (nA < 65 || nB < 65 || end - p0 > c_.max_rows || sync_mode() || !taps_.empty() || kt_keep_ || verify_) return false;
   // P4803 the same in both, or on in the first only — its lanes then head split, the second's as a later chunk's
   // (lane_hs_) — when the first needs no peer rows below p0 in recv_ where the second's partials land (p0 0, or room)
+  if (hs_pos() && p0 < hs_max_p0_ && end > hs_max_p0_ && d != hs_max_p0_) return false;  // (a piece across the bound)
   const bool a = hs_at(p0, nA), b = hs_at(d, nB);
-  if (a != b && !(a && size_t(p0) * kKvRow * 2 <= size_t(2) * nA * kSlab * 4)) return false;
+  if (a != b && !(a && size_t(2) * hs_rows0(p0) * kKvRow * 2 <= size_t(2) * nA * kSlab * 4)) return false;
   if (pf_lanes_want(int(nA), kPfMaxLanes) + pf_lanes_want(int(nB), kPfMaxLanes) > kPfMaxLanes) return false;
   return !(nA % 2 && patch::on(patch::pf_sp));
 }
@@ -1374,6 +1388,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (!eng_ready_) qlog::fail("engine", "step before engram_init");
   if (B < 1 || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M || int(pos.size()) != M || M > c_.max_rows)
     qlog::fail("engine", "step: %d rows, %d sequences (max_rows %d)", M, B, c_.max_rows);
+  // P4968: a prompt step of one sequence across P4803's bound — as two steps, each row its position's form
+  if (B == 1 && ciq.id < 0 && hs_pos() && !verify_ && !(rk_ < 0 ? M == B : rk_ == 0) && pos[0] < hs_max_p0_ &&
+      pos[M - 1] >= hs_max_p0_)
+    return step_cut(int(hs_max_p0_ - pos[0]), ids, pos, slot, all_logits, rows);
   std::vector<AttnRow> ar(M);
   std::vector<IdxSeq> is(B);
   std::vector<int> look(size_t(B) * 2);
@@ -1407,7 +1425,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       const int r = given[k];
       if (r < 0 || r >= M || (k && r <= given[k - 1])) qlog::fail("vision", "given row %d of a %d-row step (ascending)", r, M);
       if (!vruns_.empty() && vruns_.back()[0] + vruns_.back()[2] == r) vruns_.back()[2]++;
-      else vruns_.push_back({r, int(k), 1});
+      else vruns_.push_back({r, int(k) + vbase_, 1});  // (vbase_: step_cut's second step)
     }
   }
   if (eng_mmap_) engram_rows(ids, ss, look);  // (form bf16: this step's Engram rows on both ranks, before the step)
@@ -1428,11 +1446,49 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // chunk — up to min(logit_rows, 128) rows, the side streams' workspaces sized for that many; ≤ 64 rows whatever the
   // kind): the decode path's side streams, prefetches and step graph; else one prefill sequence in lanes; else eager
   const bool dec_kind = verify_ || M == B;  // a verify (spec_round / spec_copy) or one row a sequence
+  // P4979 prompt_pf: the rows' kind (row_kind(): the binding's iface kind) — generated rows (a verify, DECODE) take the
+  // decode-bits attention, prompt rows (PROMPT / LAST / INJECT) the prefill rule, at any M, on any path (eager, the
+  // decode path's ≤ 64 rows, lanes, packed). dec_kind above stays the scheduling's (same bits: the kernels are chosen
+  // per call by the kind, attn_dec_step)
+  const bool gen_rows = verify_ || (rk_ < 0 ? M == B : rk_ == 0);
   // server.checkpoint_inside (ckpt_inside): this step's save at d in the one-step form (ci_merge) — rows of [p0, d)
   const int ci_seg = ciq.id >= 0 && ckpt_on() && B == 1 && slot[0] == ciq.slot && !dec_kind &&
                              ci_merge(pos[0], ciq.at, end[0])
                          ? int(ciq.at - pos[0])
                          : 0;
+  // P4803 dsa_hsplit — P4968 on (hs_pos): by POSITION, every prompt row below hs_max_p0_ head split whatever the step
+  // (any start, any M, several sequences — each slot's peer block), a step across it split above (step_cut); off: the
+  // 12-28 rule, a prompt chunk of one sequence from 65 rows starting at a multiple of 512 ≤ kHsMaxP0. Its DSA cores take
+  // this rank's 16 heads over every listed key (layer.cc dsa.ctx / dsa.core); the peer's rows before each sequence's
+  // first row in the step (its local rows 0 … hs_rows0(p0) − 1) are gathered into recv_
+  hs_pc_.clear(), hs_G_ = 0;
+  if (hs_pos()) {
+    int below = 0;
+    for (int b = 0; b < B; b++) below += pos[ss[b + 1] - 1] < hs_max_p0_;
+    if (!gen_rows && below && below < B)
+      qlog::fail("engine", "step: %d of %d prompt sequences below P4803's bound %d", below, B, hs_max_p0_);
+    hs_on_ = !gen_rows && below == B;
+  } else {
+    hs_on_ = !dec_kind && B == 1 && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) &&
+             pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ && pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
+  }
+  hs_p0_ = pos[0], hs_slot_ = slot[0];
+  if (B == 1) hs_G_ = int(hs_rows0(pos[0]));  // (also ckpt_inside's head-split lanes: lane_hs_ below)
+  if (hs_on_) {
+    if (B > 1) {  // several sequences: slot s's peer rows at poff[s] (rows) of recv_, each block [rank][G][576]
+      long off = 0;
+      hs_poff_.assign(size_t(c_.slots), 0);
+      for (int b = 0; b < B; b++) {
+        const long G = hs_rows0(pos[ss[b]]);
+        if (G) hs_pc_.push_back({long(slot[b]), G, off});
+        hs_poff_[size_t(slot[b])] = off + (1 - c_.rank) * G;
+        off += 2 * G;
+      }
+      if (off * kKvRow * 2 > long(2) * c_.max_rows * kSlab * 4)
+        qlog::fail("engine", "step: P4803 peer rows of %d sequences (%ld rows) past recv_", B, off);
+      CUDA_CHECK(cudaMemcpyAsync(d_poff_, hs_poff_.data(), size_t(c_.slots) * sizeof(long), cudaMemcpyHostToDevice, s_));
+    }
+  }
   PMode pm;
   bool graph = false;
   lanes_.clear(), lanes_.odd_last = false;
@@ -1445,7 +1501,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       const char* e = std::getenv("HY41_GRAPH_SPLIT");
       pm.cuts = parse_cuts(e && *e ? e : "2,10,24", kLayers);
     }
-    graph = patch::on(patch::step_graph) && vruns_.empty();  // (a step with given rows runs eagerly)
+    // (a step with given rows runs eagerly; a head-split one too: its peer gathers are sized by the step's start)
+    graph = patch::on(patch::step_graph) && vruns_.empty() && !hs_on_;
   } else if (B == 1 && !nt && !kt_keep_ && !verify_ && !sync_mode() &&
              ((M >= kPfLaneMin && patch::on(patch::pf_lanes)) || ci_seg > 0)) {
     // P260 pf_lanes: one prefill sequence of ≥ kPfLaneMin rows in lanes (multiples of 256 rows): lane-relative AttnRows
@@ -1517,23 +1574,44 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // P4875 pack_dec: a prompt step of several sequences (server.prefill_pack: server/model.py PACK_MAX_POS) each of ≤ 64
   // rows takes the decode-bits attention as each of them would read alone (M ≤ 64) — not the prefill rule its M
   // would pick: a packed prompt row gets the bits it gets alone (docs/iface.md §1.3; engine/tests/resend_check.py)
+  // P4979 prompt_pf on: the attention by row kind (above) — a packed prompt row takes the prefill rule as it does alone,
+  // so P4875 has nothing to do; off: the 12-25 shape rule (M ≤ 64 or one row a sequence: decode bits) with P4875
   bool pack_dec = false;
-  if (!dec_kind && B > 1 && patch::on(patch::pack_dec)) {
+  if (!patch::on(patch::prompt_pf) && !dec_kind && B > 1 && patch::on(patch::pack_dec)) {
     int mx = 0;
     for (int b = 0; b < B; b++) mx = std::max(mx, ss[b + 1] - ss[b]);
     pack_dec = mx <= 64;
   }
-  attn_dec_step(dec_kind || pack_dec);
+  dec_attn_ = patch::on(patch::prompt_pf) ? gen_rows : dec_kind || pack_dec;
+  attn_dec_step(dec_attn_);
   gkind_ = dec_kind ? kGemmDec : kGemmPrefill;
-  // P4803 dsa_hsplit: a prompt chunk of one sequence from 65 rows (the prefill rule's calls) starting at a multiple of
-  // 512 positions ≤ kHsMaxP0 — its DSA cores take this rank's 16 heads over every listed key (layer.cc dsa.ctx /
-  // dsa.core); the peer's rows before the chunk (its local rows 0 … p0 / 2 − 1) are gathered into recv_
-  hs_on_ = !dec_kind && B == 1 && M >= 65 && patch::on(patch::dsa_hsplit) && patch::on(patch::attn_pf3) &&
-           pos[0] % 512 == 0 && pos[0] <= hs_max_p0_ && pos[M - 1] == pos[0] + M - 1 && pos[0] + M <= c_.ctx;
-  hs_p0_ = pos[0], hs_slot_ = slot[0];
   lane_hs_.clear();  // ckpt_inside's one step (ci_merge): each lane P4803's rule of the piece it belongs to
-  if (const bool hb = ci_seg > 0 && hs_at(pos[0] + ci_seg, M - ci_seg); ci_seg > 0 && hs_on_ != hb)
-    for (int k = 0; k < lanes_.n(); k++) lane_hs_.push_back(lanes_.off(k) < ci_seg ? hs_on_ : hb);
+  if (ci_seg > 0) {
+    const bool ha = hs_pos() ? hs_at(pos[0], ci_seg) : hs_on_, hb = hs_at(pos[0] + ci_seg, M - ci_seg);
+    if (ha != hb)
+      for (int k = 0; k < lanes_.n(); k++) lane_hs_.push_back(lanes_.off(k) < ci_seg ? ha : hb);
+    if (hs_pos()) hs_on_ = ha || hb;  // (dsa.ctx gathers for the head-split lanes)
+  }
+  // P4898 hs_pairs: each head-split call's items — rows of one sequence's positions 2j, 2j + 1 both in the call, else a
+  // row alone — call-relative, lane by lane (hs_ioff_[k]: lane k's first item; a call without lanes: lane 0)
+  hs_items_.clear(), hs_ioff_.assign(1, 0);
+  if (hs_on_ && hs_pos() && patch::on(patch::hs_pairs)) {
+    std::vector<int> sqb(static_cast<size_t>(M));
+    for (int b = 0; b < B; b++)
+      for (int i = ss[b]; i < ss[b + 1]; i++) sqb[size_t(i)] = b;
+    const int nl = std::max(1, lanes_.n());
+    for (int k = 0; k < nl; k++) {
+      const int a0 = lanes_.empty() ? 0 : lanes_.off(k), a1 = lanes_.empty() ? M : a0 + lanes_.rows(k);
+      for (int i = a0; i < a1;) {
+        const bool two = i + 1 < a1 && pos[i] % 2 == 0 && sqb[size_t(i + 1)] == sqb[size_t(i)];
+        hs_items_.push_back(i - a0), hs_items_.push_back(two ? i + 1 - a0 : -1);
+        i += two ? 2 : 1;
+      }
+      hs_ioff_.push_back(int(hs_items_.size() / 2));
+    }
+    if (hs_ioff_.back() > hs_imax_) qlog::fail("engine", "P4898: %d items > %d", hs_ioff_.back(), hs_imax_);
+    CUDA_CHECK(cudaMemcpyAsync(d_items_, hs_items_.data(), hs_items_.size() * 4, cudaMemcpyHostToDevice, s_));
+  }
   // server.checkpoint_inside (ckpt_inside): the buffer takes the state at p0 before the step's kernels; the swa.ring and
   // idx.proj ops then write the rows of [p0, d) a fill ending at d keeps (ci_copy) — not on a decode-path step
   if (ciq.id >= 0 && ciq.id < ckpt_cap()) {
@@ -1566,7 +1644,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       CUDA_CHECK(cudaEventRecord(gev_[0], s_));
     }
     const size_t nodes =
-        graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P), long(vpart_)}, prog_.parts(P),
+        graphs_.run({M, B, R, n_st_, long(kt_keep_), max_pos, pid, prog_.key(P), long(vpart_), long(dec_attn_)},
+                    prog_.parts(P),
                     patch::on(patch::graph_cache) ? kGraphsBig : kGraphs, s_, [&] { prog_.exec(P); },
                     [&](int q) { prog_.exec(P, q); });
     if (gc) {  // (a first sight adds a key — at the cache's cap it replaces one: counted by made / keys only)
@@ -1624,6 +1703,49 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   last_rows_ = R, last_M_ = M;
   last_lrows_ = lr;
   if (sync_mode()) CHK("step end");
+  return lg_;
+}
+
+const float* Engine::step_cut(int k, const std::vector<int>& ids, const std::vector<int>& pos,
+                              const std::vector<int>& slot, bool all_logits, const std::vector<int>& rows) {
+  const int M = int(ids.size());
+  if (!taps_.empty()) qlog::fail("engine", "step: taps on a prompt step across P4803's bound %d", hs_max_p0_);
+  std::vector<int> want;  // the logit rows asked for (step-local, ascending)
+  if (!rows.empty()) want = rows;
+  else if (all_logits) for (int i = 0; i < M; i++) want.push_back(i);
+  else want = {M - 1};
+  for (size_t j = 1; j < want.size(); j++)
+    if (want[j] <= want[j - 1]) qlog::fail("engine", "step across P4803's bound: logit rows not ascending");
+  std::vector<int> ra, rb, ga, gb, given;
+  for (int r : want) (r < k ? ra : rb).push_back(r < k ? r : r - k);
+  given.swap(vgiven_);
+  for (int g : given) (g < k ? ga : gb).push_back(g < k ? g : g - k);
+  const auto sub = [](const std::vector<int>& v, int a, int b) { return std::vector<int>(v.begin() + a, v.begin() + b); };
+  vgiven_ = ga, vbase_ = 0;
+  step(sub(ids, 0, k), sub(pos, 0, k), slot, {0, k}, false, ra);  // (no rows asked there: its last row, unused)
+  const int RA = int(ra.size());
+  if (RA) {
+    if (!lg_cut_) lg_cut_ = dmalloc<float>(size_t(c_.logit_rows) * kVocab);
+    CUDA_CHECK(cudaMemcpyAsync(lg_cut_, lg_, size_t(RA) * kVocab * 4, cudaMemcpyDeviceToDevice, s_));
+  }
+  vgiven_ = gb, vbase_ = int(ga.size());
+  const bool b_asked = !rb.empty() || !RA;  // (nothing asked of it: its last row, then the first's rows alone)
+  try {
+    step(sub(ids, k, M), sub(pos, k, M), slot, {0, M - k}, false, rb);
+  } catch (...) {
+    vbase_ = 0;
+    throw;
+  }
+  vbase_ = 0;
+  if (RA) {
+    const int RB = b_asked ? int(rb.size()) : 0;
+    if (RB)
+      CUDA_CHECK(cudaMemcpyAsync(lg_cut_ + size_t(RA) * kVocab, lg_, size_t(RB) * kVocab * 4, cudaMemcpyDeviceToDevice,
+                                 s_));
+    CUDA_CHECK(cudaMemcpyAsync(lg_, lg_cut_, size_t(RA + RB) * kVocab * 4, cudaMemcpyDeviceToDevice, s_));
+    last_rows_ = RA + RB, NR_ = RA + RB;
+  }
+  last_lrows_ = want, last_M_ = M;
   return lg_;
 }
 

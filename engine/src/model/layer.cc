@@ -143,16 +143,37 @@ void Engine::build_program() {
     return is_dsa(c.layer) && patch::on(patch::attn_out_mg) && c.n <= 16 && !oq8(c) && !hsc(c) &&
            !(!taps_.empty() && c.layer == dbg_layer);
   };
-  // P4803: the peer's cache rows of the positions before the chunk (its local rows 0 … p0 / 2 − 1 of the slot) → recv_
+  // P4803: the peer's cache rows of the positions before the chunk (its local rows 0 … hs_G_ − 1 of the slot: every
+  // rank-0 position below p0, a whole rank-1 page past the last — rows that exist, never read) → recv_ [rank][G][576];
+  // P4968, several sequences (hs_pc_): one such block a slot at its offset (synchronous, small: prompts of ≤ 64 rows)
   auto hs_peer = [this](const PCtx& c, bool async) -> int {
-    const size_t bytes = size_t(hs_p0_ / 2) * kKvRow * 2;
-    const bf16* send = dkv_[dsa_of_[c.layer]] + size_t(hs_slot_) * drows_ * kKvRow;
+    const bf16* dk = dkv_[dsa_of_[c.layer]];
+    if (!hs_pc_.empty()) {
+      for (const auto& [sl, G, off] : hs_pc_)
+        comm_->all_gather_f32(reinterpret_cast<const float*>(dk + size_t(sl) * drows_ * kKvRow),
+                              reinterpret_cast<float*>(reinterpret_cast<bf16*>(recv_) + size_t(off) * kKvRow),
+                              size_t(G) * kKvRow / 2, c.s);
+      return -1;
+    }
+    const size_t bytes = size_t(hs_G_) * kKvRow * 2;
+    const bf16* send = dk + size_t(hs_slot_) * drows_ * kKvRow;
     if (async) return flat_gather_async(*comm_, send, recv_, bytes, c.s);
     comm_->all_gather_f32(reinterpret_cast<const float*>(send), recv_, bytes / 4, c.s);
     return -1;
   };
   // P4803: a lane's union records (attn_core_hs's workspace) after the earlier lanes' (r0 / 3 + lane: no overlap)
-  auto hs_lane_off = [](const PCtx& c) { return size_t(c.r0 / 3 + std::max(c.lane, 0)) * (attn_core_hs_ws(3) / 4); };
+  // (P4898: by item — a lane's first item + the lane)
+  auto hs_lane_off = [this](const PCtx& c) {
+    const int k = std::max(c.lane, 0);
+    if (!hs_items_.empty()) return size_t(hs_ioff_[size_t(k)] + k) * (attn_core_hs_ws(3) / 4);
+    return size_t(c.r0 / 3 + k) * (attn_core_hs_ws(3) / 4);
+  };
+  // P4898: a call's items (device, call-relative rows) and count; none: the patches' other forms
+  auto hs_it = [this](const PCtx& c) -> std::pair<const int*, int> {
+    if (hs_items_.empty()) return {nullptr, 0};
+    const size_t k = size_t(std::max(c.lane, 0));
+    return {d_items_ + size_t(2) * hs_ioff_[k], hs_ioff_[k + 1] - hs_ioff_[k]};
+  };
   auto yq = [this](const PCtx& c, int h) { return reinterpret_cast<uint8_t*>(y_) + size_t(c.r0) * h * kVDim; };
   auto yqs = [this](const PCtx& c, int h) {
     return reinterpret_cast<uint8_t*>(y_) + size_t(c_.max_rows) * 32 * kVDim + size_t(c.r0) * (h * kVDim / 128);
@@ -465,7 +486,7 @@ void Engine::build_program() {
       o.coll.kind = PColl::kCustom, o.coll.reads = {}, o.coll.writes = {b.HSP}, o.coll.window = 0;
       o.coll.on = [] { return false; };
       o.coll.custom = [this, hs_peer](const PCtx& c, PComm&, bool async) -> int {
-        if (!hs_on_ || hs_p0_ == 0 || c.r0 != 0) return -1;
+        if (!hs_on_ || hs_G_ == 0 || !hs_pc_.empty() || c.r0 != 0) return -1;
         return hs_peer(c, async);
       };
       o.hoist = true;
@@ -565,12 +586,14 @@ void Engine::build_program() {
           // a head-split step outside lanes (eager: 65 … 1,023 rows) runs core/program build_dec's plan, which never
           // issues dsa.ctx (its PColl::on is false: it stays out of decode plans) — the peer's rows fetched here, the
           // same gather on the step's stream right before the core (recv_ holds one layer's rows: no earlier batch)
-          if (lanes_.empty() && hs_p0_ > 0 && c.r0 == 0) hs_peer(c, false);
+          if (lanes_.empty() && (hs_G_ > 0 || !hs_pc_.empty()) && c.r0 == 0) hs_peer(c, false);
           const int r = c_.rank;
+          const bool many = B_ > 1;  // (P4968: each row's keys from its sequence's start, each slot's peer block)
           attn_core_hs(q576_ + size_t(c.r0) * 32 * kKvRow, 32, 16 * r, a.sink + 16 * r, d_idx_ + size_t(c.r0) * kIdxTop,
-                       kIdxTop, krow_ + size_t(c.r0) * kKvRow, hs_p0_,
-                       reinterpret_cast<const bf16*>(recv_) + size_t(1 - r) * (hs_p0_ / 2) * kKvRow, d_arow_ + c.r0, c.n,
-                       cache(c), o_ + size_t(c.r0) * 16 * kKvLora, hs_ws_ + hs_lane_off(c), c.s, exact_p());
+                       kIdxTop, krow_ + size_t(c.r0) * kKvRow, many ? -1 : hs_p0_,
+                       reinterpret_cast<const bf16*>(recv_) + (many ? 0 : size_t(1 - r) * hs_G_ * kKvRow),
+                       d_arow_ + c.r0, c.n, cache(c), o_ + size_t(c.r0) * 16 * kKvLora, hs_ws_ + hs_lane_off(c), c.s,
+                       exact_p(), many ? d_poff_ : nullptr, hs_it(c).first, hs_it(c).second);
           return;
         }
         attn_core(q576_ + size_t(c.r0) * 32 * kKvRow, 32, 0, 32, a.sink, d_idx_ + size_t(c.r0) * kIdxTop, kIdxTop,

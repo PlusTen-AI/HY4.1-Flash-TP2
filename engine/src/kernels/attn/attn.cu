@@ -838,9 +838,14 @@ struct CoreP {
   // P4803 dsa_hsplit (attn_core_hs: a DSA prompt chunk's own 16 heads over every listed key): positions ≥ kp0 are the
   // chunk's rows (krow, both ranks), earlier ones this rank's cache rows or the peer's (peer: its local rows 0 …),
   // cnt [M] the valid entries of each list row (lists ascending, −1 after)
+  // (P4968 hs_rows: kp0 −1 = each row's own sequence start rows[r].p0 — a step of several sequences; poff [slots]:
+  // each slot's peer rows at peer + poff[slot] rows, null: one block at peer)
   int kp0;
   const bf16* peer;
   const int* cnt;
+  const long* poff;
+  const int* items;  // P4898 hs_pairs: [nitems][2] rows of each item (a pair of positions 2j, 2j + 1, or −1); null: 3·it …
+  int nitems;
 };
 // P4803's union of three adjacent rows' lists (k_union): a record of kUniRec ints an item — ≤ kUniLd entries (global
 // position | the rows' mask << 29, ascending), the count at [kUniLd]
@@ -885,10 +890,10 @@ __device__ __forceinline__ const bf16* key_ptr(const CoreP& P, const AttnRow& rw
 // first row, rw.p0 its position), this rank's cache (split 2: t on rank (t >> 8) & 1 at local row (t >> 9)·256 +
 // (t & 255)), or the peer's rows gathered for this chunk (the same local row)
 __device__ __forceinline__ const bf16* hs_ptr(const CoreP& P, const AttnRow& rw, int t) {
-  if (t >= P.kp0) return P.krow + (long)(rw.r0 + t - rw.p0) * kKvRow;
+  if (t >= (P.kp0 >= 0 ? P.kp0 : rw.p0)) return P.krow + (long)(rw.r0 + t - rw.p0) * kKvRow;
   const size_t lr = (size_t)((t >> 9) << 8) + (t & 255);
   if (((t >> 8) & 1) == P.c.rank) return P.c.kv + ((size_t)rw.slot * P.c.rows + lr) * kKvRow;
-  return P.peer + lr * kKvRow;
+  return P.peer + ((P.poff ? size_t(P.poff[rw.slot]) : 0) + lr) * kKvRow;
 }
 
 // grid: DEC: (row, head set, chunk) row-major; else (row, head set). 256 threads, 8 warps.
@@ -1494,7 +1499,7 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
   P.nch = cdiv(P.ld, kAttnChunk), P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = o32, P.part = part, P.M = M;
   P.ctr = static_cast<int*>(ws);
   P.wsp = reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kCtrBytes);
-  P.kp0 = 0, P.peer = nullptr, P.cnt = nullptr;
+  P.kp0 = 0, P.peer = nullptr, P.cnt = nullptr, P.poff = nullptr, P.items = nullptr, P.nitems = 0;
   const int smem = int(sizeof(CoreSmem));
   static bool attr = false;
   if (!attr) {
@@ -1506,16 +1511,18 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
     attr = true;
   }
   const int rs = M * P.nhs;
-  const bool dec = M <= 64 || g_dec_step;  // decode bits (M ≥ 65 outside a decode step: a prefill chunk)
-  if (dec && ws && patch::on(patch::attn_mrow) && M <= 128 &&  // P2026
-      p561::run(P, exact_p, reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kMrowOff), s)) {
+  // decode bits: a decode / verify step's rows (P4979 prompt_pf: by row kind, at any M — a prompt row takes the prefill
+  // rule at any M); P4979 off: also any call of ≤ 64 rows (the 12-25 shape rule)
+  const bool dec = g_dec_step || (M <= 64 && !patch::on(patch::prompt_pf));
+  if (!dec && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) {  // P2025 (prefill rule), any M
+  } else if (dec && ws && patch::on(patch::attn_mrow) && M <= 128 &&  // P2026
+             p561::run(P, exact_p, reinterpret_cast<float*>(static_cast<uint8_t*>(ws) + kMrowOff), s)) {
   } else if (rs < kDecCtas) {
     if (!ws) qlog::fail("attn", "core: no workspace");
     if (patch::on(patch::attn_dec) && p290::run(P, rs, exact_p, s)) {
     } else if (exact_p) k_core<true, true><<<rs * P.nch, kT, smem, s>>>(P);
     else k_core<true, false><<<rs * P.nch, kT, smem, s>>>(P);
-  } else if (!(!dec && patch::on(patch::attn_pf3) && p520::run(P, rs, exact_p, s)) &&  // P2025 (prefill rule)
-             !(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
+  } else if (!(patch::on(patch::attn_pf2) && p280::run(P, rs, exact_p, s)) &&
              !(patch::on(patch::attn_core_pf) && p184::run(P, rs, exact_p, s))) {
     if (exact_p) k_core<false, true><<<rs, kT, smem, s>>>(P);
     else k_core<false, false><<<rs, kT, smem, s>>>(P);
@@ -1527,15 +1534,17 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
 // (each entry at i + Σ_{j<k} #(L_j ≤ x) + Σ_{j>k} #(L_j < x)), then the first of each run of equal positions kept with
 // the run's masks OR'ed, by an exclusive scan — ascending distinct positions with bit 29 + k = row k lists it
 constexpr int kUniThr = 512, kUniSmem = (3 * 2048 + kUniLd + 64) * 4;
-__global__ void __launch_bounds__(kUniThr) k_union(const int* __restrict__ list, int ld, int M, int* __restrict__ uni) {
+__global__ void __launch_bounds__(kUniThr) k_union(const int* __restrict__ list, int ld, int M, int* __restrict__ uni,
+                                                   const int* __restrict__ items = nullptr) {
   extern __shared__ int su[];
   int* L = su;                  // [3][2048]
   int* mv = su + 3 * 2048;      // [kUniLd] merged entries (position | 1 << (29 + k))
   int* sc = mv + kUniLd;        // [32] warp totals, [32 + k] the counts
   const int it = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   for (int k = 0; k < 3; k++) {
-    const int r = 3 * it + k;
-    for (int i = tid; i < 2048; i += kUniThr) L[k * 2048 + i] = r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
+    const int r = items ? (k < 2 ? __ldg(items + 2 * it + k) : -1) : 3 * it + k;  // (P4898: the item table's pair)
+    for (int i = tid; i < 2048; i += kUniThr)
+      L[k * 2048 + i] = r >= 0 && r < M && i < ld ? __ldg(list + (size_t)r * ld + i) : -1;
   }
   __syncthreads();
   if (tid < 3) {
@@ -1602,11 +1611,22 @@ __global__ void __launch_bounds__(kUniThr) k_union(const int* __restrict__ list,
   }
   if (tid == kUniThr - 1) out[kUniLd] = sc[kUniThr / 32 - 1];
 }
+// P4968 hs_rows: cnt[r] = the valid entries of list row r (a prefix: ascending, −1 after) — one warp a row
+__global__ void k_count(const int* __restrict__ list, int ld, int M, int* __restrict__ cnt) {
+  const int w = int((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
+  if (w >= M) return;
+  const int* L = list + (size_t)w * ld;
+  int n = 0;
+  for (int i = lane; i < ld; i += 32) n += __ldg(L + i) >= 0;
+#pragma unroll
+  for (int d = 16; d; d >>= 1) n += __shfl_xor_sync(0xffffffffu, n, d);
+  if (lane == 0) cnt[w] = n;
+}
 size_t attn_core_hs_ws(int M) { return (size_t)cdiv(M, 3) * kUniRec * 4; }
 void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
                   const bf16* peer, const AttnRow* rows, int M, AttnCache c, bf16* o, int* ws, cudaStream_t s,
-                  bool exact_p) {
-  if (M <= 0) return;
+                  bool exact_p, const long* poff, const int* items, int nitems) {
+  if (M <= 0 || (items && nitems <= 0)) return;
   if (h0 + kNH > H || !list || ld <= 0 || ld > 2048 || !krow || c.ring || c.split != 2)
     qlog::fail("attn", "core_hs: heads %d of %d, list width %d, ring %d split %d", h0, H, ld, c.ring, c.split);
   static bool attr = false;
@@ -1614,14 +1634,20 @@ void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int*
     CUDA_CHECK(cudaFuncSetAttribute(k_union, cudaFuncAttributeMaxDynamicSharedMemorySize, kUniSmem));
     attr = true;
   }
-  k_union<<<cdiv(M, 3), kUniThr, kUniSmem, s>>>(list, ld, M, ws);
+  // P4898 (items): the union of each item's pair; P4968: each row its own key stream (no union); else three adjacent rows
+  const bool pr = !items && patch::on(patch::hs_rows);
+  if (pr) k_count<<<cdiv(M * 32, 256), 256, 0, s>>>(list, ld, M, ws);
+  else if (items) k_union<<<nitems, kUniThr, kUniSmem, s>>>(list, ld, M, ws, items);
+  else k_union<<<cdiv(M, 3), kUniThr, kUniSmem, s>>>(list, ld, M, ws);
 #ifdef HY41_PFPROBE
   if (p2043::probe_arm() == 18) return;  // (probe: k_union alone)
 #endif
   CoreP P;
-  P.q = q576, P.H = H, P.h0 = h0, P.nhs = 1, P.sink = sink, P.list = ws, P.ld = kUniLd, P.nch = 1;
+  P.q = q576, P.H = H, P.h0 = h0, P.nhs = 1, P.sink = sink, P.list = pr ? list : ws, P.ld = pr ? ld : kUniLd, P.nch = 1;
   P.krow = krow, P.rows = rows, P.c = c, P.o = o, P.o32 = nullptr, P.part = nullptr, P.M = M;
-  P.ctr = nullptr, P.wsp = nullptr, P.kp0 = kp0, P.peer = peer, P.cnt = nullptr;
+  P.ctr = nullptr, P.wsp = nullptr, P.kp0 = kp0, P.peer = peer, P.cnt = pr ? ws : nullptr, P.poff = poff;
+  P.items = items, P.nitems = nitems;
+  if (!pr && !items && (kp0 < 0 || poff)) qlog::fail("attn", "core_hs: several sequences need P4898 / P4968");
   if (!p2043::run_hs(P, exact_p, s)) qlog::fail("attn", "core_hs: shared memory short");
   CUDA_CHECK(cudaGetLastError());
 }

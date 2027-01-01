@@ -29,6 +29,10 @@ ap.add_argument("--hs", action="store_true", help="P4803 dsa_hsplit: attn_core_h
                 "listed key) against the position split (two ranks' partials + merge2) and an fp32 reference on sampled "
                 "rows, @0 and @8K; ms of each rank's form; with --patch: each variant's hs outputs (both ranks) bitwise "
                 "against the defaults' and the ms of rank 0's hs core per arm (interleaved) instead")
+ap.add_argument("--hs-rows", action="store_true", help="P4968 hs_rows: attn_core_hs per row (each row its own key "
+                "stream) vs the union form at @0 and @120K (8192 rows): pieces of 1 / 17 / 64 / 65 / 300 rows read alone "
+                "(their own start as kp0, and kp0 −1) bitwise = the same rows of the whole call; rank 0's ms of the "
+                "per-row form, the union form and the position split (core + merge2)")
 ap.add_argument("--at", default="0,131072", help="the cases' first positions (SWA / DSA part; --hs: always 0, 8192)")
 ap.add_argument("--reps", type=int, default=15)
 ap.add_argument("--log", default="/tmp/build-attn-pf.log")
@@ -290,6 +294,84 @@ def hs_test():
     sys.exit(1 if bad else 0)
 
 
+def hs_rows_test():
+    ws2 = torch.zeros(m.ws_bytes(NR, 32, 2304) // 4 + 1, device=dev)
+    PIECES = [(4097, 1), (5000, 17), (6001, 64), (7000, 65), (3001, 300)]
+    for p0 in (0, 122880):
+        tag = f"@{p0 // 1024}K" if p0 else "@0"
+        ctx = p0 + NR
+        q = randn(NR, 32, KR, sc=0.15)
+        q[::7] *= 12
+        kvf = randn(ctx, KR, sc=0.7)
+        t = torch.arange(ctx, device=dev)
+        crows = (ctx + 511) // 512 * 256
+        caches = []
+        for rk in (0, 1):
+            c = torch.zeros(crows, KR, dtype=BF, device=dev)
+            sel = ((t >> 8) & 1) == rk
+            c[((t[sel] >> 9) << 8) + (t[sel] & 255)] = kvf[sel]
+            caches.append(c)
+        lst = dsa_lists(p0, NR, 0.9)
+        rows = rows_of(p0, NR)
+        sink = torch.randn(32, device=dev, generator=g)
+        cnt = torch.zeros(m.hs_ws(NR) // 4, dtype=torch.int32, device=dev)
+
+        def hs(a0, n, kp0, out, pr):
+            m.patch("hs_rows", pr)
+            rw = rows_of(p0 + a0, n) if a0 else rows
+            m.core_hs(P(q[a0:]), 32, 0, P(sink), P(lst[a0:]), LD, P(kvf[p0 + a0:]), kp0, P(caches[1]), P(rw), n,
+                      P(caches[0]), crows, 0, P(out), P(cnt), False)
+
+        full = {pr: torch.empty(NR, 16, 512, dtype=BF, device=dev) for pr in (True, False)}
+        for pr in (True, False):
+            hs(0, NR, p0, full[pr], pr)
+        torch.cuda.synchronize()
+        for pr in (True, False):
+            for a0, n in PIECES:
+                for kp in ((p0 + a0), -1) if pr else ((p0 + a0),):
+                    o = torch.empty(n, 16, 512, dtype=BF, device=dev)
+                    o.view(torch.uint8).fill_(0xA5)
+                    hs(a0, n, kp, o, pr)
+                    torch.cuda.synchronize()
+                    same = torch.equal(o.view(torch.int16), full[pr][a0:a0 + n].view(torch.int16))
+                    nm = f"hs {'per-row' if pr else 'union'} {tag} piece {n:>3} rows @+{a0} kp0 {kp}"
+                    print(f"[attn_pf] {nm}: {'same as the whole call' if same else 'DIFFERENT'}", flush=True)
+                    if pr and not same:
+                        bad.append(nm)
+        if torch.isnan(full[True].float()).any().item():
+            bad.append(f"per-row {tag} NaN")
+        d = (full[True].float() - full[False].float()).abs().max() / full[False].float().abs().max()
+        part = torch.empty(2, NR, SLAB, device=dev)
+        oref = torch.empty(NR, 16, 512, dtype=BF, device=dev)
+        arms = {"per-row": lambda: hs(0, NR, p0, full[True], True), "union": lambda: hs(0, NR, p0, full[False], False),
+                "split core + merge2": lambda: (m.core(P(q), 32, 0, 32, P(sink), P(lst), LD, 0, P(rows), NR, P(caches[0]),
+                                                       crows, 0, 2, 0, 0, 0, P(part), P(ws2), False),
+                                                m.merge2(P(part[0]), P(part[0]), P(sink), NR, P(oref), 0))}
+        tm = {k: [] for k in arms}
+        for f in arms.values():
+            f(), f()
+        torch.cuda.synchronize()
+        for _ in range(a.reps):
+            for k, f in arms.items():
+                s0, e0 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                s0.record()
+                f()
+                e0.record()
+                e0.synchronize()
+                tm[k].append(s0.elapsed_time(e0))
+        md = {k: statistics.median(v) for k, v in tm.items()}
+        print(f"[attn_pf] hs-rows {tag} rank 0 ms (8192 rows, median of {a.reps}): " +
+              " · ".join(f"{k} {v:.3f}" for k, v in md.items()) + f" · per-row vs union max |Δ| / max |o| {d:.2e}",
+              flush=True)
+        m.patch("hs_rows", True)
+        del q, kvf, caches, lst, part, oref, full
+        torch.cuda.empty_cache()
+    print(f"[attn_pf] hs-rows {'ok' if not bad else 'FAIL: ' + ', '.join(bad)}", flush=True)
+    sys.exit(1 if bad else 0)
+
+
+if a.hs_rows:
+    hs_rows_test()
 if a.hs:
     hs_test()
 ws = torch.zeros(m.ws_bytes(NR, 32, 2304) // 4 + 1, device=dev)

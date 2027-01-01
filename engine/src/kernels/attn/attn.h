@@ -134,8 +134,9 @@ void attn_q_absorb(const bf16* q, const AttnWkvb& w, const AttnRow* rows, int M,
 // default). With bf16 P the rounding of p = e^(s − m) depends on each chunk's max m, so differently cut key sets (the
 // DSA split vs one rank) agree only to the bf16-P level (~1e-3 rel); exact_p brings that to fp32 order. 2× P·V MMAs.
 size_t attn_core_ws_bytes(int M, int nh, int ld);
-// The engine marks a decode / verify step (each sequence a few rows): attn_core then keeps the decode bits at any M (no
-// prefill-rule P2025 at M ≥ 65). Unmarked, M ≥ 65 is a prefill chunk. Host state, read when a call is issued.
+// The engine marks a step of generated rows (decode / verify / draft): attn_core then keeps the decode bits at any M.
+// Unmarked, the rows are prompt rows: the prefill rule (P2025) at any M (P4979 prompt_pf; off: from 65 rows only, the
+// 12-25 shape rule). Host state, read when a call is issued.
 void attn_dec_step(bool on);
 void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const int* list, int ld, const bf16* krow,
                const AttnRow* rows, int M, AttnCache c, bf16* o, float* o32, float* part, void* ws, cudaStream_t s,
@@ -147,9 +148,16 @@ void attn_core(const bf16* q576, int H, int h0, int nh, const float* sink, const
 // (c: split 2) or the peer's (peer: its local rows, (t >> 9)·256 + (t & 255)). Three adjacent rows a CTA item share
 // one key stream (the union of their lists, each row's keys masked); ws: attn_core_hs_ws(M) bytes.
 size_t attn_core_hs_ws(int M);
+// P4968 hs_rows (default): no union — each row its own list's entries in 16-key tiles from its first (its bits follow
+// its own list only: any split of a prompt, any neighbours, the same); kp0 −1: each row's keys from its own sequence's
+// start rows[r].p0 on from krow (a step of several sequences), poff [slots] (device, rows): slot s's peer rows at
+// peer + poff[s] rows (null: one sequence, one block at peer). ws: attn_core_hs_ws(M) bytes either way.
+// P4898 hs_pairs (items [nitems][2], device, call-relative rows): each item a pair of one sequence's positions 2j, 2j + 1
+// both in the call, or one row alone (−1) — the union of the item's lists in 16-key tiles; fixed by position, so any
+// split at even positions gives the same items. ws: attn_core_hs_ws(3 · nitems) bytes.
 void attn_core_hs(const bf16* q576, int H, int h0, const float* sink, const int* list, int ld, const bf16* krow, int kp0,
                   const bf16* peer, const AttnRow* rows, int M, AttnCache c, bf16* o, int* ws, cudaStream_t s,
-                  bool exact_p = false);
+                  bool exact_p = false, const long* poff = nullptr, const int* items = nullptr, int nitems = 0);
 
 // DSA position split: fold(pa, pb) + sink for one 16-head set → o [M, 16, 512] bf16 (and/or o32). pa / pb: that set's
 // [M][kAttnSlab] partials of the two ranks (either order: the same bits). sink[16].

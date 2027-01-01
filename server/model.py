@@ -16,10 +16,13 @@ WORLDS = (2,)
 # for slots × 8 rows.
 DRAFTS = 7
 DRAFTER = "dfly"  # the binding's draft_init kind (model/dfly.cc: model.dfly_layers.* of the checkpoint)
-# server.prefill_pack takes only prompts of at most this many tokens into a shared call: their pieces are then ≤ 64 rows,
-# which P4875 pack_dec reads with the decode-bits attention a prompt of ≤ 64 rows gets alone (a step of more rows of one
-# prompt takes the prefill rule) — packed = alone, bitwise (engine/tests/resend_check.py at world 2)
+# server.prefill_pack takes only prompts of at most this many tokens into a shared call; every prompt row takes the
+# prefill-rule attention at any M (P4979 prompt_pf: by row kind) — packed = alone, bitwise (engine/tests/warm_check.py)
 PACK_MAX_POS = 64
+# P4803 dsa_hsplit in P4898's form: a DSA prompt row's key stream is shared with its position pair (2j, 2j + 1) when both
+# are in one call — so every prompt cut (chunk ends, decode_chunk pieces, the prompt-end checkpoint, planned points) is at
+# an even position (a restore reads on from a pair's start: at most one extra row)
+CKPT_ALIGN = 2
 
 # rows of one sequence in one verify step at most: a copy round's (P168) — the penalty kernels count ≤ 64 extra tokens
 # a row (kernels/sample kPenMaxX), the SWA rings hold 512 + logit_rows rows

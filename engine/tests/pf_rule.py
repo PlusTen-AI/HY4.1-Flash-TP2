@@ -14,6 +14,7 @@ import re
 PF_RULE = (
     "attn_pf3",  # P2025: prefill attn_core, one online softmax over 16-key tiles (kernels/attn p520_core_pf.cuh)
     "dsa_hsplit",  # P4803: DSA prompt cores head-split, each rank's 16 heads over every listed key in one pass
+    "prompt_pf",  # P4979: P2025 for every prompt row at any M (by row kind) — off: from 65 rows only
 )
 REF_CHANGE = ()
 HERE = os.path.dirname(os.path.abspath(__file__))

@@ -83,6 +83,10 @@ class Engine {
   int history(int slot) const { return hist_.at(slot); }
   void set_history(int slot, int n);  // test hook: the caller vouches for the caches (and the token history)
   void test_verify(bool v) { verify_ = v; }  // test hook: the next step()s are verify-kind (decode bits at any M)
+  // P4979 prompt_pf: the row kind of the next step()s, set by the binding from the iface kind (1 prompt rows: PROMPT /
+  // LAST / INJECT; 0 generated rows: DECODE; −1 not given — the pre-iface test forms: one row a sequence = generated,
+  // else prompt). A verify step's rows are generated whatever this says.
+  void row_kind(int k) { rk_ = k; }
   // Gate taps: rows (of the next steps, step-local indices) whose states are kept (device): resid [42][n][4][3072]
   // (after each layer), attn / ffn [42][n][3072] (sublayer outputs after their post norm), route [42][n][16] (expert
   // ids, slot order; layer 0 unset), engram [4][n][4][3072] (residual after the Engram update of layers 1, 11, 21,
@@ -412,6 +416,21 @@ class Engine {
   // slot; attn_core_hs's workspace; the peer's rows before the chunk land in recv_ (free in such a step)
   bool hs_on_ = false;
   int hs_p0_ = 0, hs_slot_ = 0, hs_max_p0_ = 0;
+  int hs_G_ = 0;  // P4803: the peer rows a step of one sequence gathers (hs_rows0(its start))
+  std::vector<std::array<long, 3>> hs_pc_;  // P4968, several sequences: (slot, peer rows G, block offset) each
+  std::vector<long> hs_poff_;               //   its host table (slot → its peer rows' first row in recv_) → d_poff_
+  long* d_poff_ = nullptr;
+  std::vector<int> hs_items_, hs_ioff_;  // P4898: the step's head-split items (pairs by position), each lane's first
+  int* d_items_ = nullptr;
+  int hs_imax_ = 0;
+  float* lg_cut_ = nullptr;  // step_cut: the first step's logit rows (made at the first need)
+  int vbase_ = 0;            // step_cut: the second step's first staging row (set_input_embeds)
+  bool hs_pos() const;
+  static long hs_rows0(long p0);
+  // P4968: a prompt step of one sequence with rows below and from hs_max_p0_ as two steps (rows [0, k), [k, M)) —
+  // every prompt row's bits its own position's form; the logit rows asked for (ascending) gathered as one step's
+  const float* step_cut(int k, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
+                        bool all_logits, const std::vector<int>& rows);
   std::vector<char> lane_hs_;  // (ci_merge) a lane's P4803 when its pieces differ (empty: hs_on_ for every call)
   bool hs_at(long ps, long n) const;
   int* hs_ws_ = nullptr;  // attn_core_hs's union records (lanes side by side)
@@ -440,6 +459,8 @@ class Engine {
   int* d_st_ = nullptr;     // rows stashed (step-local) [logit_rows]
   int n_st_ = 0;
   bool verify_ = false;     // the step is a verify: all its rows stashed
+  int rk_ = -1;             // P4979: row_kind()
+  bool dec_attn_ = false;   // this step's attn_dec_step (the graph key holds it: a captured step keeps that host state)
   bool kt_keep_ = false;    // P168 long copy rounds: the step's raw IndexPool keys kept (kt_st_)
   bool vpart_ = false;      // P812 dist_sample: this verify keeps its head rows' vocabulary half (no gather; graph key)
   bf16* kt_st_ = nullptr;   // [12][logit_rows][128]

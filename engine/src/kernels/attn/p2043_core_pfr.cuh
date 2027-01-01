@@ -111,6 +111,12 @@ __device__ __forceinline__ bool key_in(int n, int i) {
   if constexpr (LIST) return (n >> i) & 1;
   else return i < n;
 }
+// LIST: item it's row k — P4898 hs_pairs (P.items): the item table's pair (rows of two positions 2j, 2j + 1 of one
+// sequence in the call, or one row alone; group 2 idle), else three adjacent rows 3·it … (−1: none)
+__device__ __forceinline__ int hs_row(const CoreP& P, int it, int k, int M) {
+  if (P.items) return k < 2 ? __ldg(P.items + 2 * it + k) : -1;
+  return 3 * it + k < M ? 3 * it + k : -1;
+}
 // item it → its 16-head set and the rows of its three groups (−1: past M)
 __device__ __forceinline__ void item_rows(int it, int nhs, int M, int& hs, int (&r)[NG]) {
   hs = it % nhs;
@@ -141,6 +147,10 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int nhs = P.nhs, M = P.M;
   const int i0 = blockIdx.x, di = gridDim.x;
+  // LIST, P4968 hs_rows (P.cnt given): each of the item's three rows its own segment — its own list's entries in
+  // tiles of 16 from its first (P.list [M][P.ld], P.cnt [M] the valid entries), no union: a row's tiles, softmax and
+  // bits follow its own list only, whatever rows share its item or its call (any split of a prompt the same)
+  const bool PR = LIST && P.cnt != nullptr;
   if (tid == 0) {
 #pragma unroll
     for (int b = 0; b < NBk; b++) mb_init(&S.full[b], 4), mb_init(&S.empty[b], NC);  // full: the 4 warps' expect_tx
@@ -162,10 +172,10 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       if constexpr (LIST) {
         hs = 0;
 #pragma unroll
-        for (int k = 0; k < NG; k++) rr[k] = 3 * it + k < M ? 3 * it + k : -1;
+        for (int k = 0; k < NG; k++) rr[k] = hs_row(P, it, k, M);
       }
       if constexpr (UPF) {  // P2085: the next item's union record → L2
-        if (pw == 1 && it + di < items) {
+        if (!PR && pw == 1 && it + di < items) {
           const uint8_t* un = reinterpret_cast<const uint8_t*>(P.list + (size_t)(it + di) * kUniRec);
           for (int x = lane; x < kUniRec * 4 / 128; x += 32) latent::pfp::l2_prefetch(un + 128 * x);
         }
@@ -176,7 +186,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         if constexpr (LIST) {
           hn = 0;
 #pragma unroll
-          for (int k = 0; k < NG; k++) rn[k] = 3 * (it + di) + k < M ? 3 * (it + di) + k : -1;
+          for (int k = 0; k < NG; k++) rn[k] = hs_row(P, it + di, k, M);
         }
         constexpr int LPH = kKvRow * 2 / 128;  // 9 lines a head
         for (int x = lane; x < NG * 16 * LPH; x += 32) {
@@ -194,10 +204,10 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
         if (rr[k] >= 0) {
           rw[k] = LatPol::row(P, rr[k]);
           int nk;
-          if constexpr (LIST) st[k] = 0, nk = __ldg(P.list + (size_t)it * kUniRec + kUniLd);  // (the union's length)
-          else LatPol::window(P, rw[k], st[k], nk);
+          if constexpr (LIST) st[k] = 0, nk = PR ? __ldg(P.cnt + rr[k]) : __ldg(P.list + (size_t)it * kUniRec + kUniLd);
+          else LatPol::window(P, rw[k], st[k], nk);  // (LIST: the row's own count, or the union's length)
           en[k] = st[k] + nk;
-          cls[k] = LIST ? 0 : k;
+          cls[k] = LIST && !PR ? 0 : k;
           if constexpr (!LIST) {
 #pragma unroll
             for (int j = 0; j < k; j++)  // the first earlier lead of the same key source with a window start ≡ mod 16
@@ -217,7 +227,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
       }
       const int* ul = P.list + (size_t)it * kUniRec;  // LIST: the item's union
       int pre = 0;  // LIST: lane l's entry of the next tile (loaded a tile ahead: the read's latency under the copies)
-      if constexpr (LIST) pre = lane < KT && lane < sen[0] ? __ldg(ul + lane) : 0;
+      if constexpr (LIST) pre = !PR && lane < KT && lane < sen[0] ? __ldg(ul + lane) : 0;
       for (;;) {
         bool any = false;
 #pragma unroll
@@ -228,13 +238,17 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
           cur[j] += KT;
           int tc = 0;
           if constexpr (LIST) {
-            tc = pre;
-            pre = lane < KT && cur[j] + lane < sen[j] ? __ldg(ul + cur[j] + lane) : 0;
+            if (PR) {  // (P4968: segment j's row's own entries, its mask bit only)
+              tc = lane < nu ? (__ldg(P.list + (size_t)rr[j] * P.ld + ks + lane) | (1 << (29 + j))) : 0;
+            } else {
+              tc = pre;
+              pre = lane < KT && cur[j] + lane < sen[j] ? __ldg(ul + cur[j] + lane) : 0;
+            }
           }
           if (ti >= NBk) mb_wait(&S.empty[b], ((ti / NBk) - 1) & 1);
           const bf16* mine = lane >= nu ? P.q
                              : (KO & 32)  ? P.krow + (size_t)((3 * it + ks + lane) % M) * kKvRow  // (probe)
-                             : LIST       ? hs_ptr(P, rw[0], tc & kUniPos)
+                             : LIST       ? hs_ptr(P, rw[PR ? j : 0], tc & kUniPos)
                                           : static_cast<const bf16*>(LatPol::key(P, rw[j], ks + lane));
           const int kk = pw + 4 * (lane & 3), nmine = nu > pw ? (nu - pw + 3) / 4 : 0;
           if constexpr (LIST) {  // each row's keys in the tile as a mask (bit i: key i)
@@ -308,7 +322,7 @@ __global__ void __launch_bounds__(kThr, 1) k_pfr(CoreP P, int items) {
   int ti = 0;
   for (int it = i0; it < items; it += di) {
     const int hs = it % nhs, hb = 16 * hs;
-    int r = LIST ? 3 * it + grp : kBlk * (it / nhs / 16) + (it / nhs) % 16 + 16 * grp;  // (item_rows' row grp)
+    int r = LIST ? hs_row(P, it, grp, M) : kBlk * (it / nhs / 16) + (it / nhs) % 16 + 16 * grp;  // (item_rows' row grp)
     if (r >= M) r = -1;
     uint32_t qb[2][KS][2];
     if (r >= 0) {
@@ -680,7 +694,7 @@ inline void launch(const CoreP& P, cudaStream_t s) {
     CUDA_CHECK(cudaFuncSetAttribute(k_pfr<XP, kRC, SP, LIST, VAR, KO, NBV>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
   }
-  const int items = LIST ? cdiv(P.M, 3) : cdiv(P.M, kBlk) * 16 * P.nhs;
+  const int items = LIST ? (P.items ? P.nitems : cdiv(P.M, 3)) : cdiv(P.M, kBlk) * 16 * P.nhs;
   k_pfr<XP, kRC, SP, LIST, VAR, KO, NBV><<<std::min(items, pf_sms(nsm, P.M)), kThr, smem, s>>>(P, items);  // (P4800)
 }
 

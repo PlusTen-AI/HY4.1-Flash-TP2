@@ -5,15 +5,15 @@
 // src/). Every rank makes the same calls (the server mirrors rank 0's to the others, positional arguments only); rank
 // 0's results are used.
 //
-// Kind table (iface 1 §1.3) — Hy4.1 keeps HY4's rule: the engine picks the kernels by the step's shape, not by the
-// kind (model.cc step: dec_kind = a verify, or M == B). A verify step, or one row a sequence, is a decode step:
-// the decode chain at any M (attn_dec_step on). Any other step runs the decode chain up to 64 rows and the prefill
-// attention from 65 (kernels/attn: M ≤ 64 decode bits; the linears give the same bits at any M). So
-// PROMPT / LAST / INJECT / DECODE all take that rule — a prompt's last row as a step of its own (the server's P146
-// point before it) is a decode-bits row. A prompt step of several sequences each of ≤ 64 rows (server.prefill_pack,
-// prompts ≤ server/model.py PACK_MAX_POS 64) takes the decode-bits attention too (P4875 pack_dec): its rows get the
-// bits each prompt gets alone (§1.3; engine/tests/resend_check.py). The optional fill_ckpt / last_ckpt
-// (server.checkpoint_inside: Engine::ckpt_inside), ckpt_save_at (checkpoint_last) and last_save / last_load
+// Kind table (iface 1 §1.3) — by row kind (P4979 prompt_pf, 2027-01-01): PROMPT / LAST / INJECT are prompt rows, the
+// prefill-rule attention (P2025) at any M and on any path (eager, the decode path's ≤ 64 rows, packed prompts, lanes);
+// DECODE and a verify (spec_round / spec_copy / VERIFY) are generated rows, the decode chain at any M (attn_dec_step
+// on). The linears, experts, IndexPool and iHC give the same bits at any M. So a prompt row gets one form whatever
+// piece it is read in — a prompt's last row as a step of its own (a restore at the P146 point before it), a short
+// piece after a restored prefix, a packed prompt (server.prefill_pack, prompts ≤ server/model.py PACK_MAX_POS 64):
+// the cold read's bits. The pre-iface forms without a kind (engine/tests) keep the shape rule (one row a sequence =
+// generated). The optional fill_ckpt / last_ckpt (server.checkpoint_inside: Engine::ckpt_inside), ckpt_save_at
+// (checkpoint_last) and last_save / last_load
 // (checkpoint_resend) are bound. A verify step keeps the decode bits at any M (batch-invariant:
 // docs/design.md), so spec_round_copy (decode.copy_shared) is: a copy's rows beside the others' leave their bits as
 // they are.
@@ -113,10 +113,17 @@ torch::Tensor step(const std::vector<int>& ids, const std::vector<int>& pos, con
   const float* lg = g_e->step(ids, pos, slot, seq_start, all_logits, rows);
   return rows_out(lg, g_e->logit_rows_last());
 }
-// iface 1 step: kind VERIFY = a verify step (test_verify), the others the shape rule (the kind table above)
+// P4979 prompt_pf: the iface kind → the rows' kind for the engine's attention form (Engine::row_kind) while the call
+// runs: PROMPT / LAST / INJECT prompt rows, DECODE generated rows (VERIFY: test_verify)
+struct RowKind {
+  explicit RowKind(int kind) { g_e->row_kind(kind == hy41::kDecode ? 0 : kind == hy41::kVerify ? -1 : 1); }
+  ~RowKind() { g_e->row_kind(-1); }
+};
+// iface 1 step: kind VERIFY = a verify step (test_verify), the others by row kind (P4979; the kind table above)
 torch::Tensor step_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                      const std::vector<int>& ss, bool all_logits, const std::vector<int>& rows) {
   hy41::ifb::check_kind(kind, hy41::ifb::kStepKinds, "step");
+  RowKind rk(kind);
   if (kind != hy41::kVerify) return step(ids, pos, slot, ss, all_logits, rows);
   g_e->test_verify(true);
   try {
@@ -141,6 +148,7 @@ void fill_k(int kind, const std::vector<int>& ids, const std::vector<int>& pos, 
             const std::vector<int>& ss, const std::vector<int>& nxt) {
   (void)nxt;
   hy41::ifb::check_kind(kind, hy41::ifb::kFillKinds, "fill");
+  RowKind rk(kind);
   fill(ids, pos, slot, ss);
 }
 std::vector<int> sub(const std::vector<int>& v, int a, int b) { return std::vector<int>(v.begin() + a, v.begin() + b); }
@@ -157,6 +165,7 @@ int split_at(bool kind_ok, const std::vector<int>& pos, const std::vector<int>& 
 long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                const std::vector<int>& ss, const std::vector<int>& nxt, long at, int id) {
   hy41::ifb::check_kind(kind, hy41::ifb::kFillKinds, "fill_ckpt");
+  RowKind rk(kind);
   if (const int n = split_at(kind == hy41::kPrompt, pos, slot, at); n > 0) {  // the split steps themselves
     fill(sub(ids, 0, n), sub(pos, 0, n), slot, {0, n});
     const bool ok = g_e->ckpt_save(slot[0], id);
@@ -179,6 +188,7 @@ long fill_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& po
 long last_ckpt(int kind, const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                const std::vector<int>& ss, long at, int id) {
   hy41::ifb::check_kind(kind, hy41::ifb::kStepKinds, "last_ckpt");
+  RowKind rk(kind);
   if (const int n = split_at(kind == hy41::kLast, pos, slot, at); n > 0) {  // the split steps themselves
     fill(sub(ids, 0, n), sub(pos, 0, n), slot, {0, n});
     const bool ok = g_e->ckpt_save(slot[0], id);
@@ -227,6 +237,7 @@ std::vector<int> run_k(int kind, const std::vector<int>& ids, const std::vector<
                        const std::vector<double>& rep, const std::vector<double>& freq,
                        const std::vector<double>& pres) {
   hy41::ifb::check_kind(kind, hy41::ifb::kRunKinds, "run");
+  RowKind rk(kind);
   return run(ids, pos, slot, ss, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres);
 }
 
