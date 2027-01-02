@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 2.0.26 — 2027-01-02
+- common: common-1.6.61 (additive prefill kernels, default off here)
+- image `hy41-plus:5c3daa4b` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 2.0.25 — 2027-01-01
 - fix: the same request gives the same bits after a cache hit — every prompt row takes the prefill attention whatever piece it is read in (P4979 prompt_pf: a short follow-up, a resent prompt's last row and packed prompts now equal the cold read); the DSA head split runs in a position-fixed form (P4898: key streams of position pairs, CKPT_ALIGN 2) instead of following the step's start
 - prefill: about equal to 2.0.24 at the start of a prompt (an 8,192-token chunk +11 ms) and ~2 % slower near 128K; a short prompt step near 128K +~50 ms
